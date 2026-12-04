@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Slack 授权回调 - Antigravity Slack Sidebar</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #f5f6f8;
+      color: #181a1f;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      body {
+        background: #13151a;
+        color: #f1f3f5;
+      }
+      .card {
+        background: #1c1f26 !important;
+        border-color: #2c313c !important;
+      }
+      .desc {
+        color: #a6adbb !important;
+      }
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      padding: 28px 24px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid #e2e5ec;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+      text-align: center;
+      box-sizing: border-box;
+    }
+    .badge {
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 14px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 20px;
+      font-weight: 700;
+      color: #ffffff;
+      background: #4A154B;
+    }
+    .badge.err {
+      background: #dc2626;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .desc {
+      margin: 0 0 18px;
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: #525866;
+      word-break: break-word;
+    }
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 8px;
+      background: #4A154B;
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+    .btn:hover {
+      opacity: 0.92;
+    }
+    .hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div id="status-badge" class="badge">↗</div>
+    <h1 id="status-title">正在返回 Antigravity 完成登录...</h1>
+    <p id="status-desc" class="desc">Slack 授权码已接收，正在安全转发至本机回环回调端口。</p>
+    <a id="open-local" class="btn hidden" href="#">返回 Antigravity 完成登录</a>
+  </main>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search || '');
+      var state = params.get('state') || '';
+      var code = params.get('code') || '';
+      var err = params.get('error') || '';
+      var errDesc = params.get('error_description') || '';
+
+      var port = 29481;
+      var m = /^[a-f0-9]{16,128}\.(\d{4,5})$/.exec(state);
+      if (m) {
+        var parsed = Number(m[1]);
+        if (parsed >= 1024 && parsed <= 65535) {
+          port = parsed;
+        }
+      }
+
+      var search = window.location.search || '';
+      var localUrl = 'http://127.0.0.1:' + String(port) + '/oauth/callback' + search;
+
+      var badgeEl = document.getElementById('status-badge');
+      var titleEl = document.getElementById('status-title');
+      var descEl = document.getElementById('status-desc');
+      var btnEl = document.getElementById('open-local');
+
+      if (!code && !err && !state) {
+        badgeEl.textContent = '✓';
+        titleEl.textContent = 'Antigravity Slack Sidebar OAuth 回调页';
+        descEl.textContent = '此页面仅用于接收 Slack OAuth 授权码并转发回本机 Antigravity 客户端，不会保存任何凭证。';
+        return;
+      }
+
+      btnEl.href = localUrl;
+      btnEl.classList.remove('hidden');
+
+      if (err) {
+        badgeEl.textContent = '!';
+        badgeEl.classList.add('err');
+        titleEl.textContent = 'Slack 授权未完成';
+        descEl.textContent = errDesc
+          ? 'Slack 返回错误：' + err + ' (' + errDesc + ')。即将返回 Antigravity，如未自动跳转请点击下方按钮。'
+          : 'Slack 返回错误：' + err + '。即将返回 Antigravity，如未自动跳转请点击下方按钮。';
+      } else {
+        descEl.textContent = '如果浏览器未自动跳转回 Antigravity，请点击下方按钮手动完成。';
+      }
+
+      try {
+        window.location.replace(localUrl);
+      } catch (_) {
+        // Fallback button remains visible
+      }
+    })();
+  </script>
+</body>
+</html>
