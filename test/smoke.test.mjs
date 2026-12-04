@@ -559,13 +559,22 @@ test('Per-pane active-pane wakeup triggers ONLY for the pane selecting that chan
     });
     assert.equal(pollB.structuredContent.pendingWakeups.length, 0);
 
-    // Pane A (watching DEMO_ENG_INCIDENTS) gets 1 wakeup with read instruction
+    // Pane A (watching DEMO_ENG_INCIDENTS) gets 1 compact wakeup
     const pollA = await rpc.request('tools/call', {
       name: 'app_poll_updates',
       arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: baseA },
     });
     assert.equal(pollA.structuredContent.pendingWakeups.length, 1);
-    assert.ok(pollA.structuredContent.pendingWakeups[0].prompt.includes('slack_read_messages'));
+    assert.ok(pollA.structuredContent.pendingWakeups[0].prompt.includes('[Slack] #eng-incidents |'));
+    assert.ok(
+      pollA.structuredContent.pendingWakeups[0].prompt.includes(
+        `ref: channel=DEMO_ENG_INCIDENTS ts=${injectedTs}`
+      )
+    );
+    assert.equal(
+      pollA.structuredContent.pendingWakeups[0].prompt.includes('slack_read_messages'),
+      false
+    );
 
     // Claim & deduplicate
     const claim1 = await rpc.request('tools/call', {
@@ -824,9 +833,11 @@ test('Active-pane wakeup delivers neutral Slack event for top-level & thread rep
     });
     assert.equal(pollA.structuredContent.pendingWakeups.length, 1);
     const m1Event = pollA.structuredContent.pendingWakeups[0];
-    assert.ok(m1Event.prompt.includes('[Slack Event:'));
-    assert.ok(m1Event.prompt.includes(`threadTs="${m1.ts}"`));
-    assert.ok(m1Event.prompt.includes('自行决定'));
+    assert.ok(m1Event.prompt.includes('[Slack] #eng-incidents |'));
+    assert.ok(m1Event.prompt.includes(`ref: channel=DEMO_ENG_INCIDENTS ts=${m1.ts}`));
+    assert.equal(m1Event.prompt.includes('thread='), false);
+    assert.equal(m1Event.prompt.includes('右侧 Slack 侧边栏'), false);
+    assert.equal(m1Event.prompt.includes('slack_read_messages'), false);
     assert.equal(m1Event.prompt.includes('开始处理'), false);
     assert.equal(m1Event.prompt.includes('处理完成'), false);
     assert.equal(m1Event.prompt.includes('请勿重复回复'), false);
@@ -870,9 +881,12 @@ test('Active-pane wakeup delivers neutral Slack event for top-level & thread rep
     const r1Event = pollR1.structuredContent.pendingWakeups[0];
     assert.equal(r1Event.threadTs, m1.ts);
     assert.equal(r1Event.replyThreadTs, m1.ts);
-    assert.ok(r1Event.prompt.includes('[Slack Event:'));
-    assert.ok(r1Event.prompt.includes(`threadTs="${m1.ts}"`));
-    assert.ok(r1Event.prompt.includes('自行决定'));
+    assert.ok(r1Event.prompt.includes('[Slack] #eng-incidents (线程回复) | Andy'));
+    assert.ok(
+      r1Event.prompt.includes(`ref: channel=DEMO_ENG_INCIDENTS thread=${m1.ts} ts=${r1.ts}`)
+    );
+    assert.equal(r1Event.prompt.includes('右侧 Slack 侧边栏'), false);
+    assert.equal(r1Event.prompt.includes('slack_read_thread'), false);
     assert.equal(r1Event.prompt.includes('开始处理'), false);
     assert.equal(r1Event.prompt.includes('处理完成'), false);
 
@@ -982,9 +996,9 @@ console.log('ok');
 
     const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(calls.length, 1);
-    assert.ok(calls[0][3].includes('[Slack Event:'));
-    assert.ok(calls[0][3].includes('threadTs="600.001"'));
-    assert.ok(calls[0][3].includes('自行决定'));
+    assert.ok(calls[0][3].includes('[Slack] #dev-channel (线程回复) | Bob'));
+    assert.ok(calls[0][3].includes('ref: channel=C_THREAD thread=600.001 ts=600.005'));
+    assert.equal(calls[0][3].includes('右侧 Slack 侧边栏'), false);
     assert.equal(calls[0][3].includes('开始处理'), false);
     assert.equal(calls[0][3].includes('处理完成'), false);
     assert.equal(calls[0][3].includes('请勿重复回复'), false);
@@ -1913,6 +1927,134 @@ test('v2.0.0 supports message quoting, chat.delete recall, db.deleteMessage repl
       arguments: { channelId: chId, ts: sent2.structuredContent.message.ts },
     });
     assert.equal(slackDel.structuredContent.deleted, true);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpMcp, { recursive: true, force: true });
+  }
+});
+
+test('Compact wakeup prompt formatting, always-on plugin rule, and MCP server instructions work cleanly', async () => {
+  const { buildWakeupPrompt } = await import('../src/shared/wakeup-matcher.mjs');
+
+  // 1. Top-level channel message with real Unix epoch shows (HH:mm), cleans Slack mrkdwn, no self_mention noise or bottom prose
+  const topPrompt = buildWakeupPrompt(
+    {
+      channel_id: 'C0CPF5AQ2LE',
+      ts: '1796396875.793469',
+      user_name: 'Andy',
+      text: '@lihx 看下 <https://github.com/org/repo/issues/79|Issue #79> 和 <https://example.com> 通知 <#C01OPS|ops> <!here> &amp; 检查 A &lt; B &gt; C',
+    },
+    { id: 'C0CPF5AQ2LE', name: 'hiweixiu-dev', kind: 'public_channel' },
+    'self_mention:<@U0CQB9KNULQ>'
+  );
+  const topLines = topPrompt.split('\n');
+  assert.match(topLines[0], /^\[Slack\] #hiweixiu-dev \| Andy \(\d{2}:\d{2}\)$/);
+  assert.equal(
+    topLines[1],
+    '@lihx 看下 Issue #79 (https://github.com/org/repo/issues/79) 和 https://example.com 通知 #ops @here & 检查 A < B > C'
+  );
+  assert.equal(topLines[2], '');
+  assert.equal(topLines[3], 'ref: channel=C0CPF5AQ2LE ts=1796396875.793469');
+  assert.equal(topPrompt.includes('self_mention'), false);
+  assert.equal(topPrompt.includes('右侧 Slack'), false);
+  assert.equal(topPrompt.includes('·'), false);
+
+  // 2. Thread reply includes (线程回复) and both thread= and ts= in ref
+  const threadPrompt = buildWakeupPrompt(
+    {
+      channel_id: 'C0CPF5AQ2LE',
+      ts: '1796395899.281709',
+      thread_ts: '1796384395.618729',
+      user_name: 'Andy',
+      text: '@yuec main 已恢复全绿',
+    },
+    { id: 'C0CPF5AQ2LE', name: 'hiweixiu-dev', kind: 'public_channel' },
+    'self_mention:<@U0CQB9KNULQ>'
+  );
+  assert.match(
+    threadPrompt.split('\n')[0],
+    /^\[Slack\] #hiweixiu-dev \(线程回复\) \| Andy \(\d{2}:\d{2}\)$/
+  );
+  assert.ok(
+    threadPrompt.endsWith(
+      '\n\nref: channel=C0CPF5AQ2LE thread=1796384395.618729 ts=1796395899.281709'
+    )
+  );
+
+  // 3. Parent message with thread_ts === ts must be treated as top-level (no (线程回复) or thread=)
+  const parentSameTsPrompt = buildWakeupPrompt(
+    {
+      channel_id: 'C0CPF5AQ2LE',
+      ts: '1796384395.618729',
+      thread_ts: '1796384395.618729',
+      user_name: 'Andy',
+      text: '主贴本身带 replies 时 Slack 会把 thread_ts 设为等于 ts',
+    },
+    { id: 'C0CPF5AQ2LE', name: 'hiweixiu-dev', kind: 'public_channel' },
+    'all_messages'
+  );
+  assert.equal(parentSameTsPrompt.includes('(线程回复)'), false);
+  assert.equal(parentSameTsPrompt.includes('thread='), false);
+  assert.ok(parentSameTsPrompt.endsWith('\n\nref: channel=C0CPF5AQ2LE ts=1796384395.618729'));
+
+  // 4. 1:1 DM & group DM labels avoid #DM:
+  const dmPrompt = buildWakeupPrompt(
+    {
+      channel_id: 'D_ANDY',
+      ts: '700.001',
+      user_name: 'Andy',
+      text: '在吗',
+    },
+    { id: 'D_ANDY', name: 'DM: Andy', kind: 'im' },
+    'direct_message'
+  );
+  assert.equal(dmPrompt, '[Slack] 私信 | Andy\n在吗\n\nref: channel=D_ANDY ts=700.001');
+
+  const mpimPrompt = buildWakeupPrompt(
+    {
+      channel_id: 'G_OPS',
+      ts: '700.002',
+      user_name: 'Bob',
+      text: '紧急排查',
+    },
+    { id: 'G_OPS', name: '核心应急群', kind: 'mpim' },
+    'keyword:P0'
+  );
+  assert.equal(
+    mpimPrompt,
+    '[Slack] 群聊 核心应急群 | Bob [关键词: P0]\n紧急排查\n\nref: channel=G_OPS ts=700.002'
+  );
+
+  // 5. Plugin rule rules/AGENTS.md exists with no frontmatter and contains core guidance
+  const rulePath = path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md');
+  assert.ok(fs.existsSync(rulePath), 'rules/AGENTS.md must exist');
+  const ruleText = fs.readFileSync(rulePath, 'utf8');
+  assert.equal(ruleText.startsWith('---'), false, 'plugin rule must not have YAML frontmatter');
+  assert.ok(ruleText.includes('[Slack]'));
+  assert.ok(ruleText.includes('slack_read_messages'));
+  assert.ok(ruleText.includes('slack_send_message'));
+  assert.equal(ruleText.includes('·'), false);
+
+  // 6. MCP initialize returns instructions mentioning [Slack] and slack_send_message
+  const tmpMcp = makeTempDir('slack-sidebar-instr-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpMcp },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    const initRes = await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'instr-test', version: '1.0.0' },
+    });
+    assert.ok(typeof initRes.instructions === 'string' && initRes.instructions.length > 0);
+    assert.ok(initRes.instructions.includes('[Slack]'));
+    assert.ok(initRes.instructions.includes('slack_send_message'));
+    assert.equal(initRes.instructions.includes('·'), false);
   } finally {
     child.kill('SIGTERM');
     await new Promise((resolve) => child.once('exit', resolve));

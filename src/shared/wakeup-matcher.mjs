@@ -80,25 +80,73 @@ export function evaluateWakeupMatch(
   return { matched: false, reason: 'no_rule_matched' };
 }
 
+function formatWakeupClock(ts) {
+  const sec = Number(String(ts || '').split('.')[0]);
+  if (!Number.isFinite(sec) || sec < 1e9) return '';
+  return new Date(sec * 1000).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function decodeSlackEntities(str) {
+  return String(str || '').replace(/&(amp|lt|gt);/g, (m, entity) => {
+    if (entity === 'amp') return '&';
+    if (entity === 'lt') return '<';
+    if (entity === 'gt') return '>';
+    return m;
+  });
+}
+
+function cleanSlackWakeupText(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return '(empty message)';
+  const cleaned = raw
+    .replace(/<(https?:\/\/[^|>\s]+)\|([^>]+)>/g, (_, url, label) =>
+      label.trim() === url.trim() ? url : `${label} (${url})`
+    )
+    .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
+    .replace(/<#[A-Z0-9_]+\|([^>]+)>/g, '#$1')
+    .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/gi, (_, kind) => `@${kind.toLowerCase()}`);
+  return decodeSlackEntities(cleaned);
+}
+
+function formatWakeupChannelLabel(channel, channelId) {
+  if (channel?.kind === 'im') return '私信';
+  if (channel?.kind === 'mpim') {
+    const cleanGroup = String(channel.name || channelId || '')
+      .replace(/^DM:\s*/i, '')
+      .trim();
+    return `群聊 ${cleanGroup || channelId}`;
+  }
+  const rawName = String(channel?.name || channelId || '').trim();
+  if (/^DM:\s*/i.test(rawName)) return '私信';
+  return rawName.startsWith('#') ? rawName : `#${rawName}`;
+}
+
 export function buildWakeupPrompt(msg, channel, rule) {
-  const channelLabel = channel?.name || msg.channel_id;
+  const channelLabel = formatWakeupChannelLabel(channel, msg.channel_id);
   const sender = msg.user_name || msg.user_id || 'Unknown';
-  const replyThreadTs = String(msg.thread_ts || msg.ts);
-  const threadLine = msg.thread_ts
-    ? `Thread: ${msg.thread_ts} (thread reply)`
-    : `Thread: ${msg.ts} (top-level message)`;
-  const readHint = msg.thread_ts
-    ? `如需查看完整上下文，可调用 slack_read_messages(channelId="${msg.channel_id}", refresh=true) 和 slack_read_thread(channelId="${msg.channel_id}", threadTs="${replyThreadTs}", refresh=true)。`
-    : `如需查看完整上下文，可调用 slack_read_messages(channelId="${msg.channel_id}", refresh=true)。`;
-  return [
-    `[Slack Event: ${rule}]`,
-    `Channel: #${channelLabel} (${msg.channel_id})`,
-    threadLine,
-    `Sender: ${sender}`,
-    `Timestamp: ${msg.ts}`,
-    `Message:`,
-    msg.text,
-    ``,
-    `右侧 Slack 侧边栏当前选中频道收到一条新消息。${readHint}是否回复以及如何回复由你自行决定（若需在对应消息下回复，可调用 slack_send_message 并指定 channelId="${msg.channel_id}" 与 threadTs="${replyThreadTs}"）。`,
-  ].join('\n');
+  const isThreadReply = Boolean(msg.thread_ts && String(msg.thread_ts) !== String(msg.ts));
+  const clock = formatWakeupClock(msg.ts);
+
+  const leftPart = isThreadReply
+    ? `[Slack] ${channelLabel} (线程回复)`
+    : `[Slack] ${channelLabel}`;
+  const rightPart = clock ? `${sender} (${clock})` : sender;
+
+  let keywordBadge = '';
+  if (String(rule || '').startsWith('keyword:')) {
+    const kw = String(rule).slice('keyword:'.length).trim();
+    if (kw) keywordBadge = ` [关键词: ${kw}]`;
+  }
+
+  const header = `${leftPart} | ${rightPart}${keywordBadge}`;
+  const body = cleanSlackWakeupText(msg.text);
+  const refParts = [`channel=${msg.channel_id}`];
+  if (isThreadReply) refParts.push(`thread=${msg.thread_ts}`);
+  refParts.push(`ts=${msg.ts}`);
+
+  return `${header}\n${body}\n\nref: ${refParts.join(' ')}`;
 }

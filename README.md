@@ -27,7 +27,7 @@
   - **输入法组合态防误触**：内置 `compositionstart` / `compositionend` 与 `isComposing` / `keyCode === 229` 防护，修复切换中英文或输入法候选上屏时按 `Enter` 误发送的问题。
 - **与 Antigravity Agent 深度协同**
   - **一键上下文传递**：工具栏 **「附带」** 与 **「问 Agent」** 可快速将当前频道或 Thread 会话送入左侧对话。
-  - **事件驱动自动唤醒（绝不代答）**：支持 `active-pane`（侧边栏联动当前对话，推荐）、`send-message`（唤醒指定 Conversation ID）、`new-conversation`（新建对话）三种模式，支持 **被 `@我` 时**、**收到 1:1 私信（DM）时**、**当前频道所有消息** 与 **额外关键词 + 冷却时间** 规则。插件仅向 Agent 投递中立 `[Slack Event: ...]` 通知，是否回复及如何回复完全由模型与用户决定。
+  - **事件驱动自动唤醒（绝不代答）**：支持 `active-pane`（侧边栏联动当前对话，推荐）、`send-message`（唤醒指定 Conversation ID）、`new-conversation`（新建对话）三种模式，支持 **被 `@我` 时**、**收到 1:1 私信（DM）时**、**当前频道所有消息** 与 **额外关键词 + 冷却时间** 规则。插件仅向 Agent 投递精简的 `[Slack]` 事件通知（静态交互指令已沉入插件 `rules/AGENTS.md` 与 MCP `instructions`），是否回复及如何回复完全由模型与用户决定。
 - **开箱即用 Demo 模式**
   - 未登录前自动提供本地 Demo 演示数据，支持「模拟来信」与「模拟 `@我` 唤醒」按钮随时验证联动效果。
 
@@ -190,6 +190,7 @@ slack-sidebar/
 ├── docs/oauth-callback.html         # GitHub Pages 静态 HTTPS OAuth 回调转发页
 ├── slack-app-manifest.yaml          # 参考 Public PKCE Slack App Manifest 模板
 ├── assets/logo.svg                  # 插件图标
+├── rules/AGENTS.md                  # 常驻唤醒处理规范（避免在聊天中重复灌水提示词）
 ├── skills/slack-sidebar/SKILL.md    # 供 Agent 参考的插件工作流技能说明
 ├── scripts/build-ui.mjs             # esbuild 单文件 UI 构建脚本（输出 dist/app.html）
 ├── src/
