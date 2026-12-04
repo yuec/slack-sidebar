@@ -1,0 +1,1832 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createJsonRpcClient(child) {
+  let buffer = '';
+  let nextId = 1;
+  const pending = new Map();
+  const nonJsonStdout = [];
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    while (true) {
+      const idx = buffer.indexOf('\n');
+      if (idx === -1) break;
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        nonJsonStdout.push(line);
+        continue;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          reject(new Error(`JSON-RPC error ${msg.error.code}: ${msg.error.message}`));
+        } else {
+          resolve(msg.result);
+        }
+      }
+    }
+  });
+
+  function request(method, params = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 8000);
+      pending.set(id, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  function notify(method, params = {}) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+
+  return { request, notify, nonJsonStdout };
+}
+
+test('built UI bundle exists, is self-contained, and is under 10 MiB', () => {
+  const htmlPath = path.join(PLUGIN_ROOT, 'dist', 'app.html');
+  assert.ok(fs.existsSync(htmlPath), 'dist/app.html must exist');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.ok(html.includes('<style>') && html.includes('<script>'));
+  assert.ok(!html.includes('<script src='));
+  assert.ok(!html.includes('<link rel="stylesheet"'));
+  assert.ok(Buffer.byteLength(html, 'utf8') < 10 * 1024 * 1024);
+});
+
+test('SQLite WAL supports concurrent connections across MCP server and Sidecar', async () => {
+  const tmpData = makeTempDir('slack-sidebar-wal-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+
+  const db1 = openDatabase();
+  const db2 = openDatabase();
+  try {
+    db1.upsertChannels([{ id: 'C_WAL', name: 'wal-test', kind: 'public_channel', last_ts: '100.001' }]);
+    db2.upsertMessages([{ channel_id: 'C_WAL', ts: '100.002', user_name: 'Tester', text: 'Concurrent WAL OK', source: 'demo' }]);
+    const msgs = db1.listMessages('C_WAL');
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].text, 'Concurrent WAL OK');
+  } finally {
+    db1.close();
+    db2.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('MCP stdio server full protocol, metadata, tools, resources, and secret hygiene', async () => {
+  const tmpData = makeTempDir('slack-sidebar-mcp-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const rpc = createJsonRpcClient(child);
+  try {
+    const initRes = await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'smoke-test', version: '1.0.0' },
+    });
+    assert.ok(initRes.capabilities?.tools);
+    assert.ok(initRes.capabilities?.resources);
+    rpc.notify('notifications/initialized', {});
+
+    const toolsList = await rpc.request('tools/list', {});
+    const openTool = toolsList.tools.find((t) => t.name === 'open_slack_sidebar');
+    assert.ok(openTool, 'open_slack_sidebar must be registered');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://slack-sidebar/app.html');
+    const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.deepEqual(
+      entrypoints.map((e) => e.type),
+      ['aux_pane', 'global']
+    );
+
+    const appBootstrapTool = toolsList.tools.find((t) => t.name === 'app_get_bootstrap');
+    assert.deepEqual(appBootstrapTool._meta?.ui?.visibility, ['app']);
+
+    const appResource = await rpc.request('resources/read', { uri: 'ui://slack-sidebar/app.html' });
+    assert.equal(appResource.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(appResource.contents[0].text.includes('Slack Sidebar'));
+
+    const openRes = await rpc.request('tools/call', { name: 'open_slack_sidebar', arguments: {} });
+    assert.ok(!openRes.isError);
+    assert.ok(openRes.structuredContent.channels.length >= 4);
+
+    const chList = await rpc.request('tools/call', { name: 'slack_list_channels', arguments: {} });
+    assert.ok(chList.structuredContent.channels.some((c) => c.id === 'DEMO_DM_ALEX'));
+
+    const selectRes = await rpc.request('tools/call', {
+      name: 'app_select_view',
+      arguments: { channelId: 'DEMO_DM_ALEX', threadTs: null },
+    });
+    assert.equal(selectRes.structuredContent.activeChannel.id, 'DEMO_DM_ALEX');
+
+    const activeCtx = await rpc.request('tools/call', {
+      name: 'slack_get_active_context',
+      arguments: { limit: 10 },
+    });
+    assert.equal(activeCtx.structuredContent.channel.id, 'DEMO_DM_ALEX');
+    assert.ok(activeCtx.structuredContent.messages.length >= 2);
+
+    const activeRes = await rpc.request('resources/read', { uri: 'slack://active' });
+    assert.ok(activeRes.contents[0].text.includes('DEMO_DM_ALEX'));
+
+    const sentRes = await rpc.request('tools/call', {
+      name: 'slack_send_message',
+      arguments: { channelId: 'DEMO_DM_ALEX', text: 'Smoke reply from test' },
+    });
+    assert.equal(sentRes.structuredContent.message.text, 'Smoke reply from test');
+
+    const simRes = await rpc.request('tools/call', {
+      name: 'app_simulate_demo_message',
+      arguments: { channelId: 'DEMO_ENG_INCIDENTS', text: '@you urgent test', triggerWakeup: true },
+    });
+    assert.equal(simRes.structuredContent.injected.text, '@you urgent test');
+
+    // Save secret tokens via app-only tool and verify mode 0600 & zero token leakage in model-visible tool
+    const secretToken = 'xoxp-secret-smoke-1234567890-abcdef';
+    await rpc.request('tools/call', {
+      name: 'app_save_settings',
+      arguments: {
+        userToken: secretToken,
+        demoMode: true,
+        wakeup: { enabled: true, triggerKeywords: ['urgent'] },
+      },
+    });
+
+    const cfgStat = fs.statSync(path.join(tmpData, 'config.json'));
+    assert.equal(cfgStat.mode & 0o777, 0o600, 'config.json must be chmod 0600');
+
+    const statusRes = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
+    const statusJson = JSON.stringify(statusRes);
+    assert.ok(!statusJson.includes(secretToken), 'raw token must NEVER appear in model-visible tool output');
+    assert.equal(statusRes.structuredContent.config.hasUserToken, true);
+
+    // Inspect config & capabilities via slack_get_config + slack://config
+    const getCfgRes = await rpc.request('tools/call', { name: 'slack_get_config', arguments: {} });
+    assert.ok(!JSON.stringify(getCfgRes).includes(secretToken));
+    assert.ok(getCfgRes.structuredContent.schema.length >= 13);
+    assert.ok(getCfgRes.structuredContent.capabilities.tools.some((t) => t.name === 'slack_update_config'));
+
+    const cfgResource = await rpc.request('resources/read', { uri: 'slack://config' });
+    const cfgResJson = JSON.parse(cfgResource.contents[0].text);
+    assert.ok(!cfgResource.contents[0].text.includes(secretToken));
+    assert.equal(cfgResJson.config.values.hasUserToken, true);
+
+    // Update non-secret config via slack_update_config (must preserve existing secretToken)
+    const updCfgRes = await rpc.request('tools/call', {
+      name: 'slack_update_config',
+      arguments: {
+        sendAs: 'bot',
+        pollIntervalSec: 12,
+        wakeup: {
+          enabled: false,
+          triggerKeywords: ['p0', 'outage'],
+          watchedChannelsOnly: true,
+        },
+      },
+    });
+    assert.equal(updCfgRes.structuredContent.config.sendAs, 'bot');
+    assert.equal(updCfgRes.structuredContent.config.pollIntervalSec, 12);
+    assert.equal(updCfgRes.structuredContent.config.wakeup.enabled, false);
+    assert.deepEqual(updCfgRes.structuredContent.config.wakeup.triggerKeywords, ['p0', 'outage']);
+    assert.equal(updCfgRes.structuredContent.config.wakeup.watchedChannelsOnly, true);
+    assert.equal(updCfgRes.structuredContent.config.hasUserToken, true);
+    const storedDiskCfg = JSON.parse(fs.readFileSync(path.join(tmpData, 'config.json'), 'utf8'));
+    assert.equal(storedDiskCfg.userToken, secretToken, 'slack_update_config must preserve existing tokens');
+
+    // Toggle channel watched flag via slack_set_watch_channel
+    const watchRes = await rpc.request('tools/call', {
+      name: 'slack_set_watch_channel',
+      arguments: { channelName: 'supply-chain-ops', watched: true },
+    });
+    assert.equal(watchRes.structuredContent.channel.id, 'DEMO_SUPPLY_CHAIN');
+    assert.equal(watchRes.structuredContent.channel.watched, true);
+
+    assert.deepEqual(rpc.nonJsonStdout, [], 'MCP server must not emit non-JSON text to stdout');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar wake-up engine evaluates rules, deduplicates, prevents self-loops, and avoids shell injection', async () => {
+  const tmpData = makeTempDir('slack-sidebar-wake-');
+  const tmpMarker = path.join(tmpData, 'pwned');
+  const mockBin = path.join(tmpData, 'mock-agentapi.mjs');
+  const callsLog = path.join(tmpData, 'calls.jsonl');
+
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log('mock-conv-123');
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  process.env.SLACK_SIDEBAR_AGENTAPI_BIN = mockBin;
+
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { maybeWakeAgent } = await import('../src/sidecar/realtime-sidecar.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertChannels([{ id: 'C_WATCH', name: 'alerts', kind: 'public_channel', watched: true }]);
+    const cfg = {
+      wakeup: {
+        enabled: true,
+        mode: 'new-conversation',
+        targetConversationId: '',
+        triggerKeywords: ['urgent'],
+        watchedChannelsOnly: true,
+        cooldownSec: 0,
+      },
+    };
+
+    // 1. Self message must NOT wake
+    const selfRes = await maybeWakeAgent(db, cfg, {
+      channel_id: 'C_WATCH',
+      ts: '200.001',
+      user_id: 'UBOT_1',
+      user_name: 'Bot',
+      text: '@bot urgent self',
+      source: 'socket',
+    }, { botUserId: 'UBOT_1' });
+    assert.equal(selfRes.triggered, false);
+
+    // 2. Shell metacharacters must be passed literally via execFile argv, never executed
+    const payloadText = `urgent check $(touch ${tmpMarker}) ; rm -rf /`;
+    const wake1 = await maybeWakeAgent(db, cfg, {
+      channel_id: 'C_WATCH',
+      ts: '200.002',
+      user_id: 'U_ALICE',
+      user_name: 'Alice',
+      text: payloadText,
+      source: 'socket',
+    }, { botUserId: 'UBOT_1' });
+    assert.equal(wake1.triggered, true);
+    assert.equal(fs.existsSync(tmpMarker), false, 'Shell injection marker must NOT exist');
+
+    // 3. Duplicate (channel_id, ts) must be deduplicated
+    const wakeDup = await maybeWakeAgent(db, cfg, {
+      channel_id: 'C_WATCH',
+      ts: '200.002',
+      user_id: 'U_ALICE',
+      user_name: 'Alice',
+      text: payloadText,
+      source: 'socket',
+    }, { botUserId: 'UBOT_1' });
+    assert.equal(wakeDup.triggered, false);
+    assert.equal(wakeDup.reason, 'already_processed');
+
+    const recordedCalls = fs
+      .readFileSync(callsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(recordedCalls.length, 1);
+    assert.equal(recordedCalls[0][0], 'new-conversation');
+    assert.ok(recordedCalls[0][1].includes(payloadText));
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    delete process.env.SLACK_SIDEBAR_AGENTAPI_BIN;
+  }
+});
+
+test('Sidecar process boots in Demo Mode, writes heartbeat, and exits cleanly on SIGTERM', async () => {
+  const tmpData = makeTempDir('slack-sidebar-proc-');
+  const sidecarPath = path.join(PLUGIN_ROOT, 'src', 'sidecar', 'realtime-sidecar.mjs');
+
+  const child = spawn(process.execPath, [sidecarPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+
+  try {
+    let hb = null;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (fs.existsSync(path.join(tmpData, 'slack-cache.db'))) {
+        const db = openDatabase();
+        hb = db.getKv('sidecar_heartbeat', null);
+        db.close();
+        if (hb && hb.pid === child.pid) break;
+      }
+    }
+    assert.ok(hb, 'sidecar_heartbeat must be written to SQLite');
+    assert.equal(hb.pid, child.pid);
+    assert.equal(hb.mode, 'demo');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('Non-secret env var overrides apply in loadConfig without overwriting disk', async () => {
+  const tmpData = makeTempDir('slack-sidebar-env-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  process.env.SLACK_POLL_INTERVAL_SEC = '15';
+  process.env.SLACK_WAKEUP_ENABLED = 'true';
+  process.env.SLACK_SEND_AS = 'bot';
+  process.env.SLACK_WAKEUP_KEYWORDS = 'sev1, 紧急告警';
+
+  try {
+    const { loadConfig } = await import('../src/shared/config.mjs');
+    const cfg = loadConfig();
+    assert.equal(cfg.pollIntervalSec, 15);
+    assert.equal(cfg.wakeup.enabled, true);
+    assert.equal(cfg.sendAs, 'bot');
+    assert.deepEqual(cfg.wakeup.triggerKeywords, ['sev1', '紧急告警']);
+    assert.equal(fs.existsSync(path.join(tmpData, 'config.json')), false);
+  } finally {
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    delete process.env.SLACK_POLL_INTERVAL_SEC;
+    delete process.env.SLACK_WAKEUP_ENABLED;
+    delete process.env.SLACK_SEND_AS;
+    delete process.env.SLACK_WAKEUP_KEYWORDS;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('evaluateWakeupMatch supports @self raw user ID and renamed @alice handle while ignoring self-authored messages', async () => {
+  const { evaluateWakeupMatch } = await import('../src/shared/wakeup-matcher.mjs');
+  const cfg = {
+    wakeup: {
+      enabled: true,
+      mode: 'active-pane',
+      triggerOnSelfMention: true,
+      triggerOnDirectMessage: false,
+      triggerOnAllMessages: false,
+      triggerKeywords: [],
+      watchedChannelsOnly: false,
+      activeChannelOnly: true,
+      cooldownSec: 5,
+    },
+  };
+  const selfIdentity = { userId: 'U01SELFUSER', name: 'alice', displayName: 'alice', realName: 'alice' };
+
+  // 1. Matches raw <@U01SELFUSER> in raw_json even when display text differs
+  const m1 = evaluateWakeupMatch(
+    cfg,
+    {
+      channel_id: 'C01DEVCHAN',
+      ts: '300.001',
+      user_id: 'U01OTHERUSR',
+      user_name: 'Andy',
+      text: '@oldname 请看下PR',
+      raw_json: JSON.stringify({ text: '<@U01SELFUSER> 请看下PR' }),
+      source: 'poll',
+    },
+    { selfIdentity }
+  );
+  assert.equal(m1.matched, true);
+  assert.equal(m1.rule, 'self_mention:<@U01SELFUSER>');
+
+  // 2. Matches renamed @alice handle in text (including thread reply)
+  const m2 = evaluateWakeupMatch(
+    cfg,
+    {
+      channel_id: 'C01DEVCHAN',
+      ts: '300.002',
+      thread_ts: '300.000',
+      user_id: 'U01OTHERUSR',
+      user_name: 'Andy',
+      text: '你好 @alice，线程里同步一下进展',
+      source: 'thread_poll',
+    },
+    { selfIdentity }
+  );
+  assert.equal(m2.matched, true);
+  assert.equal(m2.rule, 'self_mention:@alice');
+
+  // 3. Does not match email-like foo@alice.com or self-authored messages
+  const mEmail = evaluateWakeupMatch(
+    cfg,
+    {
+      channel_id: 'C01DEVCHAN',
+      ts: '300.003',
+      user_id: 'U01OTHERUSR',
+      text: 'contact test@alice.com',
+      source: 'poll',
+    },
+    { selfIdentity }
+  );
+  assert.equal(mEmail.matched, false);
+
+  const mSelf = evaluateWakeupMatch(
+    cfg,
+    {
+      channel_id: 'C01DEVCHAN',
+      ts: '300.004',
+      user_id: 'U01SELFUSER',
+      text: '@alice test',
+      source: 'poll',
+    },
+    { selfIdentity }
+  );
+  assert.equal(mSelf.matched, false);
+  assert.equal(mSelf.reason, 'user_self_message');
+});
+
+test('Per-pane active-pane wakeup triggers ONLY for the pane selecting that channel and deduplicates claims', async () => {
+  const tmpData = makeTempDir('slack-sidebar-pane-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'pane-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    await rpc.request('tools/call', {
+      name: 'slack_update_config',
+      arguments: {
+        demoMode: true,
+        wakeup: {
+          enabled: true,
+          mode: 'active-pane',
+          triggerOnSelfMention: true,
+          triggerKeywords: ['@alice'],
+          activeChannelOnly: true,
+          cooldownSec: 5,
+        },
+      },
+    });
+
+    // Pane A selects DEMO_ENG_INCIDENTS; Pane B selects DEMO_SUPPLY_CHAIN
+    const bootA = await rpc.request('tools/call', {
+      name: 'app_select_view',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS' },
+    });
+    const baseA = bootA.structuredContent.latestChannelTs;
+
+    const bootB = await rpc.request('tools/call', {
+      name: 'app_select_view',
+      arguments: { paneId: 'pane-B', channelId: 'DEMO_SUPPLY_CHAIN' },
+    });
+    const baseB = bootB.structuredContent.latestChannelTs;
+
+    // Historical baseline must NOT trigger
+    const pollBefore = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: baseA },
+    });
+    assert.equal(pollBefore.structuredContent.pendingWakeups.length, 0);
+
+    // Inject @you message into DEMO_ENG_INCIDENTS
+    const sim = await rpc.request('tools/call', {
+      name: 'app_simulate_demo_message',
+      arguments: {
+        channelId: 'DEMO_ENG_INCIDENTS',
+        text: '@you 请看下这条线上告警',
+        triggerWakeup: false,
+      },
+    });
+    const injectedTs = sim.structuredContent.injected.ts;
+
+    // Pane B (watching DEMO_SUPPLY_CHAIN) gets ZERO wakeups
+    const pollB = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-B', channelId: 'DEMO_SUPPLY_CHAIN', wakeupSinceTs: baseB },
+    });
+    assert.equal(pollB.structuredContent.pendingWakeups.length, 0);
+
+    // Pane A (watching DEMO_ENG_INCIDENTS) gets 1 wakeup with read instruction
+    const pollA = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: baseA },
+    });
+    assert.equal(pollA.structuredContent.pendingWakeups.length, 1);
+    assert.ok(pollA.structuredContent.pendingWakeups[0].prompt.includes('slack_read_messages'));
+
+    // Claim & deduplicate
+    const claim1 = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: {
+        paneId: 'pane-A',
+        channelId: 'DEMO_ENG_INCIDENTS',
+        ts: injectedTs,
+        matchedRule: pollA.structuredContent.pendingWakeups[0].matchedRule,
+      },
+    });
+    assert.equal(claim1.structuredContent.claimed, true);
+
+    const claim2 = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: {
+        paneId: 'pane-A',
+        channelId: 'DEMO_ENG_INCIDENTS',
+        ts: injectedTs,
+        matchedRule: pollA.structuredContent.pendingWakeups[0].matchedRule,
+      },
+    });
+    assert.equal(claim2.structuredContent.claimed, false);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar send-message mode passes --as-user and enforces activeChannelOnly', async () => {
+  const tmpData = makeTempDir('slack-sidebar-sendmsg-');
+  const mockBin = path.join(tmpData, 'mock-agentapi.mjs');
+  const callsLog = path.join(tmpData, 'calls.jsonl');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log('ok');
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  process.env.SLACK_SIDEBAR_AGENTAPI_BIN = mockBin;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { maybeWakeAgent } = await import('../src/sidecar/realtime-sidecar.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertChannels([
+      { id: 'C_ACTIVE', name: 'dev-channel', kind: 'public_channel' },
+      { id: 'C_OTHER', name: 'other', kind: 'public_channel' },
+    ]);
+    db.touchPaneSession('pane-1', 'C_ACTIVE', null);
+    const cfg = {
+      wakeup: {
+        enabled: true,
+        mode: 'send-message',
+        targetConversationId: 'conv-xyz',
+        triggerOnSelfMention: true,
+        triggerKeywords: [],
+        watchedChannelsOnly: false,
+        activeChannelOnly: true,
+        cooldownSec: 0,
+      },
+    };
+    const selfIdentity = { userId: 'U01SELFUSER', name: 'alice', displayName: 'alice' };
+
+    const skipped = await maybeWakeAgent(
+      db,
+      cfg,
+      { channel_id: 'C_OTHER', ts: '400.001', user_id: 'U_BOB', text: '@alice hi', source: 'poll' },
+      { selfIdentity }
+    );
+    assert.equal(skipped.triggered, false);
+    assert.equal(skipped.reason, 'not_active_channel');
+
+    const sent = await maybeWakeAgent(
+      db,
+      cfg,
+      { channel_id: 'C_ACTIVE', ts: '400.002', user_id: 'U_BOB', text: '@alice please review', source: 'poll' },
+      { selfIdentity }
+    );
+    assert.equal(sent.triggered, true);
+    const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, 3), ['send-message', '--as-user', 'conv-xyz']);
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    delete process.env.SLACK_SIDEBAR_AGENTAPI_BIN;
+  }
+});
+
+test('Username rename propagates to cached message authors, thread @mentions, DM channels, and syncSeq', async () => {
+  const tmpData = makeTempDir('slack-sidebar-rename-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { handleSocketUserChangeEvent } = await import('../src/shared/slack-api.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertUsers([
+      { id: 'U_RENAME', name: 'oldhandle', display_name: 'OldName', is_bot: false },
+      { id: 'U_OTHER', name: 'andy', display_name: 'Andy', is_bot: false },
+    ]);
+    db.setKv('self_identity', { userId: 'U_RENAME', name: 'oldhandle', displayName: 'OldName', realName: 'OldName' });
+
+    db.upsertChannels([
+      { id: 'C_DEV', name: 'dev-channel', kind: 'public_channel', last_ts: '500.002' },
+      { id: 'D_RENAME', name: 'DM: OldName', kind: 'im', last_ts: '500.001' },
+    ]);
+
+    db.upsertMessages([
+      {
+        channel_id: 'C_DEV',
+        ts: '500.001',
+        user_id: 'U_RENAME',
+        user_name: 'OldName',
+        text: 'Hello everyone',
+        source: 'poll',
+      },
+      {
+        channel_id: 'C_DEV',
+        ts: '500.002',
+        thread_ts: '500.001',
+        user_id: 'U_OTHER',
+        user_name: 'Andy',
+        text: '@OldName check this thread',
+        source: 'thread_poll',
+        raw_json: JSON.stringify({ text: '<@U_RENAME> check this thread' }),
+      },
+    ]);
+
+    const seqBefore = db.getSyncSeq();
+    const res = handleSocketUserChangeEvent(db, {
+      id: 'U_RENAME',
+      name: 'oldhandle',
+      real_name: 'NewName',
+      profile: { display_name: 'NewName' },
+      is_bot: false,
+    });
+
+    assert.equal(res.renamed, true);
+    assert.equal(res.selfUpdated, true);
+    assert.ok(db.getSyncSeq() > seqBefore, 'syncSeq must bump on rename propagation');
+
+    const topMsgs = db.listMessages('C_DEV');
+    assert.equal(topMsgs[0].user_name, 'NewName');
+
+    const threadMsgs = db.listThreadMessages('C_DEV', '500.001');
+    assert.equal(threadMsgs[1].text, '@NewName check this thread');
+
+    const dm = db.getChannel('D_RENAME');
+    assert.equal(dm.name, 'DM: NewName');
+
+    const selfId = db.getKv('self_identity');
+    assert.equal(selfId.displayName, 'NewName');
+
+    // Also verify reconcileAllCachedUserNames heals any stale text when users table is already ahead
+    db.raw.prepare('UPDATE messages SET text = ? WHERE channel_id = ? AND ts = ?').run('@StaleName check this thread', 'C_DEV', '500.002');
+    const rec = db.reconcileAllCachedUserNames();
+    assert.ok(rec.updatedMessages >= 1);
+    const healed = db.listThreadMessages('C_DEV', '500.001');
+    assert.equal(healed[1].text, '@NewName check this thread');
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('Active-pane wakeup delivers neutral Slack event for top-level & thread replies with zero auto-replies and safe baseline', async () => {
+  const tmpData = makeTempDir('slack-sidebar-neutral-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'neutral-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    await rpc.request('tools/call', {
+      name: 'slack_update_config',
+      arguments: {
+        demoMode: true,
+        wakeup: {
+          enabled: true,
+          mode: 'active-pane',
+          triggerOnSelfMention: true,
+          triggerKeywords: [],
+          activeChannelOnly: true,
+          cooldownSec: 0,
+        },
+      },
+    });
+
+    const getCfgRes = await rpc.request('tools/call', { name: 'slack_get_config', arguments: {} });
+    assert.equal('autoAck' in getCfgRes.structuredContent.values.wakeup, false);
+    assert.equal('autoAckText' in getCfgRes.structuredContent.values.wakeup, false);
+    assert.equal('replyLifecycle' in getCfgRes.structuredContent.values.wakeup, false);
+    const schemaKeys = getCfgRes.structuredContent.schema.map((s) => s.key);
+    assert.equal(schemaKeys.includes('wakeup.autoAck'), false);
+    assert.equal(schemaKeys.includes('wakeup.replyLifecycle'), false);
+
+    const bootA = await rpc.request('tools/call', {
+      name: 'app_select_view',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS' },
+    });
+    const baseA = bootA.structuredContent.latestChannelTs;
+
+    // 1. Top-level message M1 mentioning @you
+    const simM1 = await rpc.request('tools/call', {
+      name: 'app_simulate_demo_message',
+      arguments: {
+        channelId: 'DEMO_ENG_INCIDENTS',
+        text: '@you 请帮忙定位供应链接口超时',
+        triggerWakeup: false,
+      },
+    });
+    const m1 = simM1.structuredContent.injected;
+
+    const pollA = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: baseA },
+    });
+    assert.equal(pollA.structuredContent.pendingWakeups.length, 1);
+    const m1Event = pollA.structuredContent.pendingWakeups[0];
+    assert.ok(m1Event.prompt.includes('[Slack Event:'));
+    assert.ok(m1Event.prompt.includes(`threadTs="${m1.ts}"`));
+    assert.ok(m1Event.prompt.includes('自行决定'));
+    assert.equal(m1Event.prompt.includes('开始处理'), false);
+    assert.equal(m1Event.prompt.includes('处理完成'), false);
+    assert.equal(m1Event.prompt.includes('请勿重复回复'), false);
+
+    const claimA = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: {
+        paneId: 'pane-A',
+        channelId: 'DEMO_ENG_INCIDENTS',
+        ts: m1.ts,
+        matchedRule: m1Event.matchedRule,
+      },
+    });
+    assert.equal(claimA.structuredContent.claimed, true);
+    assert.equal(claimA.structuredContent.ack, undefined);
+
+    // 2. Thread reply R1 under M1.ts mentioning @you
+    const db2 = openDatabase();
+    const m1Sec = Number(String(m1.ts).split('.')[0]);
+    const r1 = {
+      channel_id: 'DEMO_ENG_INCIDENTS',
+      ts: `${m1Sec + 1}.200001`,
+      thread_ts: m1.ts,
+      user_id: 'UDEMO_ALEX',
+      user_name: 'Andy',
+      text: '@you 补充了报错堆栈，线程里看下',
+      source: 'demo',
+    };
+    try {
+      db2.upsertMessages([r1], { incrementUnreadForInactive: false });
+      db2.bumpParentReplyCount('DEMO_ENG_INCIDENTS', m1.ts);
+    } finally {
+      db2.close();
+    }
+
+    const pollR1 = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: m1.ts },
+    });
+    assert.equal(pollR1.structuredContent.pendingWakeups.length, 1);
+    const r1Event = pollR1.structuredContent.pendingWakeups[0];
+    assert.equal(r1Event.threadTs, m1.ts);
+    assert.equal(r1Event.replyThreadTs, m1.ts);
+    assert.ok(r1Event.prompt.includes('[Slack Event:'));
+    assert.ok(r1Event.prompt.includes(`threadTs="${m1.ts}"`));
+    assert.ok(r1Event.prompt.includes('自行决定'));
+    assert.equal(r1Event.prompt.includes('开始处理'), false);
+    assert.equal(r1Event.prompt.includes('处理完成'), false);
+
+    const claimR1 = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: {
+        paneId: 'pane-A',
+        channelId: 'DEMO_ENG_INCIDENTS',
+        ts: r1.ts,
+        matchedRule: r1Event.matchedRule,
+      },
+    });
+    assert.equal(claimR1.structuredContent.claimed, true);
+
+    // Plugin MUST have sent zero automatic replies to Slack
+    const threadBeforeManual = await rpc.request('tools/call', {
+      name: 'slack_read_thread',
+      arguments: { channelId: 'DEMO_ENG_INCIDENTS', threadTs: m1.ts },
+    });
+    assert.equal(threadBeforeManual.structuredContent.messages.length, 2);
+
+    // 3. Simulate model deciding to reply explicitly via slack_send_message
+    await rpc.request('tools/call', {
+      name: 'slack_send_message',
+      arguments: {
+        channelId: 'DEMO_ENG_INCIDENTS',
+        threadTs: m1.ts,
+        text: '模型自主决定回复的结果',
+      },
+    });
+
+    const threadAfterManual = await rpc.request('tools/call', {
+      name: 'slack_read_thread',
+      arguments: { channelId: 'DEMO_ENG_INCIDENTS', threadTs: m1.ts },
+    });
+    assert.equal(threadAfterManual.structuredContent.messages.length, 3);
+
+    const pollAfterReply = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-A', channelId: 'DEMO_ENG_INCIDENTS', wakeupSinceTs: r1.ts },
+    });
+    assert.equal(pollAfterReply.structuredContent.latestChannelTs, r1.ts);
+    assert.equal(pollAfterReply.structuredContent.pendingWakeups.length, 0);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('Sidecar maybeWakeAgent dispatches neutral factual Slack event without posting to Slack', async () => {
+  const tmpData = makeTempDir('slack-sidebar-sidecar-neutral-');
+  const mockBin = path.join(tmpData, 'mock-agentapi.mjs');
+  const callsLog = path.join(tmpData, 'calls.jsonl');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log('ok');
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  process.env.SLACK_SIDEBAR_AGENTAPI_BIN = mockBin;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { maybeWakeAgent } = await import('../src/sidecar/realtime-sidecar.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertChannels([{ id: 'C_THREAD', name: 'dev-channel', kind: 'public_channel' }]);
+    db.touchPaneSession('pane-1', 'C_THREAD', null);
+    const selfIdentity = { userId: 'U01SELFUSER', name: 'alice', displayName: 'alice' };
+
+    const cfg = {
+      sendAs: 'auto',
+      wakeup: {
+        enabled: true,
+        mode: 'send-message',
+        targetConversationId: 'conv-neutral',
+        triggerOnSelfMention: true,
+        triggerKeywords: [],
+        watchedChannelsOnly: false,
+        activeChannelOnly: true,
+        cooldownSec: 0,
+      },
+    };
+
+    const res = await maybeWakeAgent(
+      db,
+      cfg,
+      {
+        channel_id: 'C_THREAD',
+        ts: '600.005',
+        thread_ts: '600.001',
+        user_id: 'U_BOB',
+        user_name: 'Bob',
+        text: '@alice 请处理线程任务',
+        source: 'thread_poll',
+      },
+      { selfIdentity }
+    );
+    assert.equal(res.triggered, true);
+    assert.equal(res.ack, undefined);
+
+    const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0][3].includes('[Slack Event:'));
+    assert.ok(calls[0][3].includes('threadTs="600.001"'));
+    assert.ok(calls[0][3].includes('自行决定'));
+    assert.equal(calls[0][3].includes('开始处理'), false);
+    assert.equal(calls[0][3].includes('处理完成'), false);
+    assert.equal(calls[0][3].includes('请勿重复回复'), false);
+
+    const msgCount = db.raw.prepare('SELECT COUNT(*) AS cnt FROM messages').get().cnt;
+    assert.equal(msgCount, 0, 'Sidecar wakeup must not insert outgoing Slack messages');
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    delete process.env.SLACK_SIDEBAR_AGENTAPI_BIN;
+  }
+});
+
+test('v1.10.0 exposes pluginVersion across polls, IME guard & quote/recall UI markers, and persists empty keywords / 0 cooldown', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+  const expectedVersion = manifest.version;
+  assert.equal(expectedVersion, '1.10.0');
+
+  const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+  assert.ok(html.includes('version-banner'));
+  assert.ok(html.includes('wake-send-msg-fields'));
+  assert.ok(html.includes('wake-bg-scope-fields'));
+  assert.ok(html.includes('wake-advanced-details'));
+  assert.ok(html.includes('settings-conn-details'));
+  assert.ok(html.includes('settings-compat-details'));
+  assert.ok(html.includes('wake-self-identity-pill'));
+  assert.ok(html.includes('set-wake-dm'));
+  assert.ok(html.includes('set-wake-all'));
+  assert.ok(html.includes('btn-clear-logs'));
+  assert.ok(html.includes('thread-progress'));
+  assert.ok(html.includes('thread-sync-status'));
+  assert.ok(html.includes('btn-thread-refresh'));
+  assert.ok(html.includes('msg-avatar'));
+  assert.ok(html.includes('msg-code-block'));
+  assert.ok(html.includes('msg-inline-code'));
+  assert.ok(html.includes('msg-mention-self'));
+  assert.ok(html.includes('msg-date-divider'));
+  assert.ok(html.includes('app_sync_thread'));
+  assert.ok(html.includes('settings-account-card'));
+  assert.ok(html.includes('btn-oauth-login'));
+  assert.ok(html.includes('btn-create-slack-app'));
+  assert.ok(html.includes('btn-sign-out'));
+  assert.ok(html.includes('oauth-waiting-box'));
+  assert.ok(html.includes('composer-mention-menu'));
+  assert.ok(html.includes('thread-mention-menu'));
+  assert.ok(html.includes('mention-option'));
+  assert.ok(html.includes('isComposing'));
+  assert.ok(html.includes('compositionend'));
+  assert.ok(html.includes('composer-quote-bar'));
+  assert.ok(html.includes('thread-quote-bar'));
+  assert.ok(html.includes('app_delete_message'));
+  assert.ok(html.includes(expectedVersion));
+  assert.equal(html.includes('set-wake-mention'), false);
+  assert.equal(html.includes('set-wake-auto-ack'), false);
+  assert.equal(html.includes('set-wake-reply-lifecycle'), false);
+  assert.equal(html.includes('自动回复闭环'), false);
+
+  const tmpData = makeTempDir('slack-sidebar-v140-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v140-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const boot = await rpc.request('tools/call', {
+      name: 'app_get_bootstrap',
+      arguments: { paneId: 'pane-v140' },
+    });
+    assert.equal(boot.structuredContent.pluginVersion, expectedVersion);
+
+    const pollChanged = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-v140', lastSeq: -1 },
+    });
+    assert.equal(pollChanged.structuredContent.changed, true);
+    assert.equal(pollChanged.structuredContent.pluginVersion, expectedVersion);
+
+    const pollSame = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-v140', lastSeq: pollChanged.structuredContent.seq },
+    });
+    assert.equal(pollSame.structuredContent.changed, false);
+    assert.equal(pollSame.structuredContent.pluginVersion, expectedVersion);
+
+    const upd = await rpc.request('tools/call', {
+      name: 'slack_update_config',
+      arguments: {
+        wakeup: { triggerKeywords: [], cooldownSec: 0 },
+      },
+    });
+    assert.deepEqual(upd.structuredContent.config.wakeup.triggerKeywords, []);
+    assert.equal(upd.structuredContent.config.wakeup.cooldownSec, 0);
+    assert.equal('triggerOnMention' in upd.structuredContent.config.wakeup, false);
+
+    const getCfg = await rpc.request('tools/call', {
+      name: 'slack_get_config',
+      arguments: {},
+    });
+    assert.deepEqual(getCfg.structuredContent.values.wakeup.triggerKeywords, []);
+    assert.equal(getCfg.structuredContent.values.wakeup.cooldownSec, 0);
+    assert.equal(getCfg.structuredContent.schema.some((s) => s.key === 'wakeup.triggerOnMention'), false);
+    assert.equal(getCfg.structuredContent.schema.some((s) => s.key === 'wakeup.triggerOnDirectMessage'), true);
+    assert.equal(getCfg.structuredContent.schema.some((s) => s.key === 'wakeup.triggerOnAllMessages'), true);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Pure user-identity Socket Mode handles user_events, selfUserId filtering, thread reply_count, and manifest user_events', async () => {
+  const tmpData = makeTempDir('slack-sidebar-user-socket-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { handleSocketMessageEvent } = await import('../src/shared/slack-api.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertUsers([
+      { id: 'U_SELF', name: 'alice', display_name: 'alice', is_bot: false },
+      { id: 'U_ANDY', name: 'andy', display_name: 'Andy', is_bot: false },
+    ]);
+    db.upsertChannels([
+      { id: 'C_DEV', name: 'dev-channel', kind: 'public_channel', unread_count: 0, last_ts: '100.000' },
+    ]);
+    // Set another channel active so C_DEV is inactive
+    db.setActiveView('C_OTHER', null);
+
+    // Pure user config without botToken or userToken (cached users used)
+    const cfg = { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' };
+
+    // 1. Incoming top-level message from U_ANDY
+    const res1 = await handleSocketMessageEvent(
+      db,
+      cfg,
+      { channel: 'C_DEV', ts: '100.001', user: 'U_ANDY', text: '<@U_SELF> hello' },
+      { selfUserId: 'U_SELF' }
+    );
+    assert.equal(res1.inserted, true);
+    assert.equal(res1.isFromSelf, false);
+    assert.equal(res1.msg.source, 'socket');
+    assert.equal(db.getChannel('C_DEV').unread_count, 1);
+    assert.equal(db.getLatestChannelTs('C_DEV'), '100.001');
+
+    // 2. Incoming thread reply from U_ANDY -> bumps parent reply_count
+    const res2 = await handleSocketMessageEvent(
+      db,
+      cfg,
+      {
+        channel: 'C_DEV',
+        ts: '100.002',
+        thread_ts: '100.001',
+        user: 'U_ANDY',
+        text: '<@U_SELF> follow-up',
+      },
+      { selfUserId: 'U_SELF' }
+    );
+    assert.equal(res2.inserted, true);
+    assert.equal(res2.isFromSelf, false);
+    assert.equal(db.getMessage('C_DEV', '100.001').reply_count, 1);
+    assert.equal(db.getChannel('C_DEV').unread_count, 2);
+
+    // 3. Self-authored message from Slack Desktop (U_SELF) -> source='sent', no unread increment, no baseline jump
+    const res3 = await handleSocketMessageEvent(
+      db,
+      cfg,
+      { channel: 'C_DEV', ts: '100.003', thread_ts: '100.001', user: 'U_SELF', text: '收到，我看下' },
+      { selfUserId: 'U_SELF' }
+    );
+    assert.equal(res3.inserted, true);
+    assert.equal(res3.isFromSelf, true);
+    assert.equal(res3.msg.source, 'sent');
+    assert.equal(db.getChannel('C_DEV').unread_count, 2);
+    assert.equal(db.getLatestChannelTs('C_DEV'), '100.002');
+    assert.equal(db.getMessage('C_DEV', '100.001').reply_count, 2);
+
+    // 4. Metadata-only & system subtypes return null
+    for (const subtype of ['message_replied', 'message_changed', 'message_deleted', 'channel_join', 'channel_leave']) {
+      const skipped = await handleSocketMessageEvent(
+        db,
+        cfg,
+        { channel: 'C_DEV', ts: '100.004', subtype, user: 'U_ANDY', text: 'meta' },
+        { selfUserId: 'U_SELF' }
+      );
+      assert.equal(skipped, null, `subtype ${subtype} must be ignored`);
+    }
+
+    // 5. Verify manifest defines pure user_events + redirect_urls without bot_user/bot_events
+    const manifestYaml = fs.readFileSync(path.join(PLUGIN_ROOT, 'slack-app-manifest.yaml'), 'utf8');
+    assert.ok(manifestYaml.includes('user_events:'));
+    assert.ok(manifestYaml.includes('redirect_urls:'));
+    assert.ok(manifestYaml.includes('http://localhost:29481/oauth/callback'));
+    assert.equal(manifestYaml.includes('bot_events:'), false);
+    assert.equal(manifestYaml.includes('bot_user:'), false);
+    for (const ev of ['message.channels', 'message.groups', 'message.im', 'message.mpim', 'user_change']) {
+      assert.ok(manifestYaml.includes(ev), `manifest must subscribe to ${ev}`);
+    }
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('v1.6.0 supports DM & all-messages triggers, ignores watchedChannelsOnly in active-pane, preserves cooldown 0, and clears wakeup logs', async () => {
+  const { evaluateWakeupMatch } = await import('../src/shared/wakeup-matcher.mjs');
+  const selfIdentity = { userId: 'U_SELF', name: 'alice', displayName: 'alice', realName: 'alice' };
+
+  const dmChannel = { id: 'D_ANDY', name: 'DM: Andy', kind: 'im', watched: false };
+  const pubUnwatched = { id: 'C_PUB', name: 'general', kind: 'public_channel', watched: false };
+
+  // 1. DM without @me matches when triggerOnDirectMessage=true, even if watchedChannelsOnly=true in active-pane mode
+  const dmOn = evaluateWakeupMatch(
+    {
+      wakeup: {
+        enabled: true,
+        mode: 'active-pane',
+        triggerOnSelfMention: true,
+        triggerOnDirectMessage: true,
+        triggerOnAllMessages: false,
+        triggerKeywords: [],
+        watchedChannelsOnly: true,
+        cooldownSec: 0,
+      },
+    },
+    { channel_id: 'D_ANDY', ts: '700.001', user_id: 'U_ANDY', text: '在吗，帮看个问题', source: 'socket' },
+    { channel: dmChannel, selfIdentity }
+  );
+  assert.equal(dmOn.matched, true);
+  assert.equal(dmOn.rule, 'direct_message');
+
+  // 2. DM skipped when triggerOnDirectMessage=false and no @me/keyword/allMessages
+  const dmOff = evaluateWakeupMatch(
+    {
+      wakeup: {
+        enabled: true,
+        mode: 'active-pane',
+        triggerOnSelfMention: true,
+        triggerOnDirectMessage: false,
+        triggerOnAllMessages: false,
+        triggerKeywords: [],
+        watchedChannelsOnly: false,
+        cooldownSec: 0,
+      },
+    },
+    { channel_id: 'D_ANDY', ts: '700.002', user_id: 'U_ANDY', text: '不带at的私信', source: 'socket' },
+    { channel: dmChannel, selfIdentity }
+  );
+  assert.equal(dmOff.matched, false);
+  assert.equal(dmOff.reason, 'no_rule_matched');
+
+  // 3. active-pane ignores watchedChannelsOnly=true on manually selected channel; background mode still enforces it
+  const activePaneUnwatched = evaluateWakeupMatch(
+    {
+      wakeup: {
+        enabled: true,
+        mode: 'active-pane',
+        triggerOnSelfMention: true,
+        triggerOnDirectMessage: true,
+        triggerOnAllMessages: true,
+        triggerKeywords: [],
+        watchedChannelsOnly: true,
+        cooldownSec: 0,
+      },
+    },
+    { channel_id: 'C_PUB', ts: '700.003', user_id: 'U_ANDY', text: '没有@任何人的群消息', source: 'socket' },
+    { channel: pubUnwatched, selfIdentity }
+  );
+  assert.equal(activePaneUnwatched.matched, true);
+  assert.equal(activePaneUnwatched.rule, 'all_messages');
+
+  // Self-authored message must still be ignored even with triggerOnAllMessages=true
+  const selfAll = evaluateWakeupMatch(
+    {
+      wakeup: {
+        enabled: true,
+        mode: 'active-pane',
+        triggerOnSelfMention: true,
+        triggerOnDirectMessage: true,
+        triggerOnAllMessages: true,
+        triggerKeywords: [],
+        watchedChannelsOnly: false,
+        cooldownSec: 0,
+      },
+    },
+    { channel_id: 'C_PUB', ts: '700.004', user_id: 'U_SELF', text: '我自己的回复', source: 'socket' },
+    { channel: pubUnwatched, selfIdentity }
+  );
+  assert.equal(selfAll.matched, false);
+  assert.equal(selfAll.reason, 'user_self_message');
+
+  const bgUnwatched = evaluateWakeupMatch(
+    {
+      wakeup: {
+        enabled: true,
+        mode: 'send-message',
+        triggerOnSelfMention: true,
+        triggerOnDirectMessage: true,
+        triggerOnAllMessages: true,
+        triggerKeywords: [],
+        watchedChannelsOnly: true,
+        cooldownSec: 0,
+      },
+    },
+    { channel_id: 'C_PUB', ts: '700.005', user_id: 'U_ANDY', text: '后台模式未加星标', source: 'socket' },
+    { channel: pubUnwatched, selfIdentity }
+  );
+  assert.equal(bgUnwatched.matched, false);
+  assert.equal(bgUnwatched.reason, 'not_watched_channel');
+
+  // 4. End-to-end app_clear_wakeup_logs clears both wakeup_log and pane_wakeup_log, and app_save_settings preserves cooldownSec=0
+  const tmpData = makeTempDir('slack-sidebar-clear-logs-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const db = openDatabase();
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v160-clear-logs-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    db.tryInsertWakeupClaim({
+      channel_id: 'C_PUB',
+      ts: '700.010',
+      matched_rule: 'direct_message',
+      command_mode: 'send-message',
+      target_conversation_id: 'conv-1',
+      status: 'dispatched',
+      detail: 'old log',
+    });
+    db.tryClaimPaneWakeup('pane-1', 'C_PUB', '700.011', 'all_messages', 'dispatched', 'old pane log');
+
+    const beforeStatus = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
+    assert.equal(beforeStatus.structuredContent.wakeupLogs.length, 2);
+
+    const clearRes = await rpc.request('tools/call', { name: 'app_clear_wakeup_logs', arguments: {} });
+    assert.equal(clearRes.structuredContent.clearedWakeupLog, 1);
+    assert.equal(clearRes.structuredContent.clearedPaneWakeupLog, 1);
+    assert.deepEqual(clearRes.structuredContent.wakeupLogs, []);
+
+    const afterStatus = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
+    assert.equal(afterStatus.structuredContent.wakeupLogs.length, 0);
+
+    const saved = await rpc.request('tools/call', {
+      name: 'app_save_settings',
+      arguments: {
+        demoMode: true,
+        wakeup: {
+          enabled: true,
+          mode: 'active-pane',
+          triggerOnSelfMention: true,
+          triggerOnDirectMessage: true,
+          triggerOnAllMessages: false,
+          cooldownSec: 0,
+        },
+      },
+    });
+    assert.equal(saved.structuredContent.config.wakeup.cooldownSec, 0);
+  } finally {
+    db.close();
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+});
+
+test('v1.7.0 app_select_view returns cached thread immediately, app_sync_thread syncs cleanly, and slackCall fails fast with retries=0', async () => {
+  const { slackCall } = await import('../src/shared/slack-api.mjs');
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response('rate limited', {
+      status: 429,
+      headers: { 'retry-after': '25' },
+    });
+  try {
+    const startMs = Date.now();
+    await assert.rejects(
+      () =>
+        slackCall(
+          'conversations.replies',
+          'xoxp-mock-failfast',
+          { channel: 'C_TEST', ts: '100.001' },
+          { retries: 0, timeoutMs: 2000 }
+        ),
+      (err) => err?.slackError === 'ratelimited' && err?.status === 429
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 500, `Expected fail-fast 429 without retry sleep, took ${elapsedMs}ms`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const tmpData = makeTempDir('slack-sidebar-thread-perf-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v170-thread-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const boot = await rpc.request('tools/call', {
+      name: 'app_get_bootstrap',
+      arguments: { paneId: 'pane-v170' },
+    });
+    const parentMsg = boot.structuredContent.messages[0];
+    assert.ok(parentMsg?.ts, 'Expected at least one demo parent message');
+
+    await rpc.request('tools/call', {
+      name: 'slack_send_message',
+      arguments: {
+        channelId: boot.structuredContent.activeChannel.id,
+        threadTs: parentMsg.ts,
+        text: 'Thread perf reply check',
+      },
+    });
+
+    const selectThread = await rpc.request('tools/call', {
+      name: 'app_select_view',
+      arguments: {
+        channelId: boot.structuredContent.activeChannel.id,
+        threadTs: parentMsg.ts,
+        refresh: false,
+        paneId: 'pane-v170',
+      },
+    });
+    assert.equal(selectThread.structuredContent.activeView.threadTs, parentMsg.ts);
+    assert.ok(
+      selectThread.structuredContent.threadMessages.some((m) => m.text === 'Thread perf reply check')
+    );
+
+    const syncThread = await rpc.request('tools/call', {
+      name: 'app_sync_thread',
+      arguments: {
+        channelId: boot.structuredContent.activeChannel.id,
+        threadTs: parentMsg.ts,
+      },
+    });
+    assert.equal(syncThread.structuredContent.synced, true);
+    assert.ok(
+      syncThread.structuredContent.threadMessages.some((m) => m.text === 'Thread perf reply check')
+    );
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.0 local OAuth flow, manifest URL builder, state verification, and app_sign_out secret hygiene', async () => {
+  const {
+    buildManifestCreateUrl,
+    buildSlackAuthorizeUrl,
+    createOAuthSessionManager,
+    readManifestYaml,
+  } = await import('../src/shared/oauth.mjs');
+
+  const yaml = readManifestYaml(PLUGIN_ROOT);
+  const createUrl = buildManifestCreateUrl(yaml);
+  assert.ok(createUrl.startsWith('https://api.slack.com/apps?new_app=1&manifest_yaml='));
+
+  const authUrl = buildSlackAuthorizeUrl({
+    clientId: 'client-123',
+    redirectUri: 'http://localhost:29481/oauth/callback',
+    state: 'state-xyz',
+  });
+  const parsedAuth = new URL(authUrl);
+  assert.equal(parsedAuth.searchParams.get('client_id'), 'client-123');
+  assert.ok(parsedAuth.searchParams.get('user_scope')?.includes('chat:write'));
+  assert.equal(parsedAuth.searchParams.has('scope'), false, 'Pure user OAuth must not request bot scope');
+
+  let authorizedPayload = null;
+  const mockSecret = 'oauth-secret-99887766';
+  const mockUserToken = 'xoxp-oauth-test-999999';
+  const manager = createOAuthSessionManager({
+    onAuthorized: async (tokenData) => {
+      authorizedPayload = tokenData;
+      return { userId: tokenData.userId, userName: 'alice', teamName: tokenData.teamName };
+    },
+  });
+
+  try {
+    const started = await manager.start({
+      clientId: 'client-123',
+      clientSecret: mockSecret,
+      port: 0,
+      timeoutMs: 10000,
+      fetchFn: async (_url, init) => {
+        const params = new URLSearchParams(init.body);
+        assert.equal(params.get('code'), 'good-code-1');
+        assert.equal(params.get('client_secret'), mockSecret);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            team: { id: 'T1', name: 'Example Team' },
+            authed_user: { id: 'U1', scope: 'channels:read,chat:write', access_token: mockUserToken },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+    assert.equal(started.status, 'waiting');
+    const startedUrl = new URL(started.authorizeUrl);
+    const validState = startedUrl.searchParams.get('state');
+
+    // Invalid state returns 400 and does NOT authorize
+    const badRes = await fetch(`${started.redirectUri}?code=evil&state=wrong-state`);
+    assert.equal(badRes.status, 400);
+    assert.equal(authorizedPayload, null);
+    assert.equal(manager.getStatus().status, 'waiting');
+
+    // Valid state + code exchanges token and shuts down listener cleanly
+    const goodRes = await fetch(`${started.redirectUri}?code=good-code-1&state=${encodeURIComponent(validState)}`);
+    assert.equal(goodRes.status, 200);
+    assert.equal(authorizedPayload?.userToken, mockUserToken);
+    assert.equal(manager.getStatus().status, 'succeeded');
+    assert.equal(manager.getStatus().account?.teamName, 'Example Team');
+  } finally {
+    manager.cancel();
+  }
+
+  // Verify app_save_settings / slack_get_config / app_sign_out via MCP server
+  const tmpData = makeTempDir('slack-sidebar-v180-auth-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v180-auth-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const metaRes = await rpc.request('tools/call', { name: 'app_get_oauth_meta', arguments: {} });
+    assert.ok(metaRes.structuredContent.manifestCreateUrl.includes('manifest_yaml='));
+
+    const rawClientSecret = 'super-secret-oauth-client-987654';
+    const rawUserToken = 'xoxp-live-secret-token-654321';
+    await rpc.request('tools/call', {
+      name: 'app_save_settings',
+      arguments: {
+        oauthClientId: '111222.333444',
+        oauthClientSecret: rawClientSecret,
+        userToken: rawUserToken,
+        demoMode: false,
+      },
+    });
+
+    const cfgStat = fs.statSync(path.join(tmpData, 'config.json'));
+    assert.equal(cfgStat.mode & 0o777, 0o600);
+
+    const getCfg = await rpc.request('tools/call', { name: 'slack_get_config', arguments: {} });
+    const getCfgStr = JSON.stringify(getCfg);
+    assert.equal(getCfgStr.includes(rawClientSecret), false, 'raw oauthClientSecret must never leak');
+    assert.equal(getCfgStr.includes(rawUserToken), false, 'raw userToken must never leak');
+    assert.equal(getCfg.structuredContent.values.hasOauthClientId, true);
+    assert.equal(getCfg.structuredContent.values.hasOauthClientSecret, true);
+
+    const sidecarStatus = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
+    assert.equal(JSON.stringify(sidecarStatus).includes(rawClientSecret), false);
+
+    // Sign out clears userToken & demoMode=true while keeping OAuth client credentials for 1-click re-login
+    const signOutRes = await rpc.request('tools/call', {
+      name: 'app_sign_out',
+      arguments: { clearAppToken: false },
+    });
+    assert.equal(signOutRes.structuredContent.config.hasUserToken, false);
+    assert.equal(signOutRes.structuredContent.config.demoMode, true);
+    assert.equal(signOutRes.structuredContent.config.hasOauthClientId, true);
+    assert.equal(signOutRes.structuredContent.config.hasOauthClientSecret, true);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.0 formatOutgoingMentions, postMessage live mention translation, and UI bootstrap users list', async () => {
+  const { formatOutgoingMentions, postMessage } = await import('../src/shared/slack-api.mjs');
+
+  const users = [
+    { id: 'U_ANDY', name: 'andy', display_name: 'Andy', is_bot: false },
+    { id: 'UDEMO_ALEX', name: 'alex.chen', display_name: 'Alex Chen', is_bot: false },
+    { id: 'U_SELF', name: 'alice', display_name: 'alice', is_bot: false },
+  ];
+
+  // 1. Display names, dotted handles, broadcasts, email/code protection, native token preservation
+  const res1 = formatOutgoingMentions(
+    '请 @Andy 和 @Alex Chen（或 @alex.chen）确认，通知 @here 与 @channel；邮件 test@andy.com，代码 `@Andy` 不变',
+    users
+  );
+  assert.equal(
+    res1.slackText,
+    '请 <@U_ANDY> 和 <@UDEMO_ALEX>（或 <@UDEMO_ALEX>）确认，通知 <!here> 与 <!channel>；邮件 test@andy.com，代码 `@Andy` 不变'
+  );
+  assert.equal(
+    res1.displayText,
+    '请 @Andy 和 @Alex Chen（或 @Alex Chen）确认，通知 @here 与 @channel；邮件 test@andy.com，代码 `@Andy` 不变'
+  );
+  assert.equal(res1.resolvedCount, 5);
+
+  const resNative = formatOutgoingMentions('已收到 <@U_ANDY> 触发，继续联系 @alice', users);
+  assert.equal(resNative.slackText, '已收到 <@U_ANDY> 触发，继续联系 <@U_SELF>');
+  assert.equal(resNative.displayText, '已收到 @Andy 触发，继续联系 @alice');
+
+  const resFence = formatOutgoingMentions('```js\nconst who = "@Andy";\n```\n实际通知 @Andy', users);
+  assert.equal(resFence.slackText, '```js\nconst who = "@Andy";\n```\n实际通知 <@U_ANDY>');
+
+  // 2. Live postMessage sends <@U_ANDY> + <!here> to Slack while storing readable @Andy + @here in SQLite
+  const tmpData = makeTempDir('slack-sidebar-mentions-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const db = openDatabase();
+
+  const origFetch = globalThis.fetch;
+  let sentBody = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('chat.postMessage')) {
+      sentBody = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ts: '900.001',
+          message: { user: 'U_SELF', text: sentBody.text },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL in mention test: ${url}`);
+  };
+
+  try {
+    db.upsertUsers(users);
+    assert.equal(db.listUsers({ includeBots: false }).length, 3);
+    db.upsertChannels([{ id: 'C_DEV', name: 'dev-channel', kind: 'public_channel' }]);
+
+    const sentRecord = await postMessage(
+      db,
+      { demoMode: false, userToken: 'xoxp-mock-token', sendAs: 'user' },
+      { channelId: 'C_DEV', text: '@Andy 请看下 @here' }
+    );
+    assert.equal(sentBody?.text, '<@U_ANDY> 请看下 <!here>');
+    assert.equal(sentRecord.text, '@Andy 请看下 @here');
+    const stored = db.getMessage('C_DEV', '900.001');
+    assert.equal(stored?.text, '@Andy 请看下 @here');
+  } finally {
+    globalThis.fetch = origFetch;
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+
+  // 3. app_get_bootstrap exposes Demo users for @ autocomplete
+  const tmpMcp = makeTempDir('slack-sidebar-mcp-users-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpMcp },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v190-users-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const boot = await rpc.request('tools/call', {
+      name: 'app_get_bootstrap',
+      arguments: { paneId: 'pane-v190' },
+    });
+    assert.ok(Array.isArray(boot.structuredContent.users));
+    assert.ok(boot.structuredContent.users.some((u) => u.display_name === 'Alex Chen'));
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpMcp, { recursive: true, force: true });
+  }
+});
+
+test('v1.10.0 supports message quoting, chat.delete recall, message_deleted Socket sync, and MCP delete tools', async () => {
+  const {
+    deleteMessage,
+    formatQuotedText,
+    handleSocketMessageEvent,
+  } = await import('../src/shared/slack-api.mjs');
+
+  // 1. formatQuotedText formats multi-line Slack blockquote with truncation
+  const qShort = formatQuotedText(
+    { user_name: 'Andy', text: '第一行需求\n第二行补充' },
+    '收到，按这个改'
+  );
+  assert.equal(qShort, '> *Andy*：\n> 第一行需求\n> 第二行补充\n\n收到，按这个改');
+
+  const longSrc = 'A'.repeat(280);
+  const qLong = formatQuotedText({ user_id: 'U_LONG', text: longSrc }, 'ok');
+  assert.ok(qLong.startsWith('> *U_LONG*：\n> '));
+  assert.ok(qLong.includes('...'));
+
+  // 2. db.deleteMessage, handleSocketMessageEvent('message_deleted'), and live deleteMessage (mocked fetch)
+  const tmpData = makeTempDir('slack-sidebar-quote-recall-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const db = openDatabase();
+
+  const origFetch = globalThis.fetch;
+  let deletedPayload = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('chat.delete')) {
+      deletedPayload = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({ ok: true, channel: deletedPayload.channel, ts: deletedPayload.ts }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  try {
+    db.upsertUsers([
+      { id: 'U_SELF', name: 'alice', display_name: 'alice', is_bot: false },
+      { id: 'U_ANDY', name: 'andy', display_name: 'Andy', is_bot: false },
+    ]);
+    db.upsertChannels([
+      { id: 'C_DEV', name: 'dev-channel', kind: 'public_channel', unread_count: 0, last_ts: '100.000' },
+    ]);
+    db.setActiveView('C_DEV', null);
+
+    await handleSocketMessageEvent(
+      db,
+      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
+      { channel: 'C_DEV', ts: '200.001', user: 'U_ANDY', text: '主消息' },
+      { selfUserId: 'U_SELF' }
+    );
+    await handleSocketMessageEvent(
+      db,
+      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
+      { channel: 'C_DEV', ts: '200.002', thread_ts: '200.001', user: 'U_SELF', text: '准备撤回的回复' },
+      { selfUserId: 'U_SELF' }
+    );
+    assert.equal(db.getMessage('C_DEV', '200.001').reply_count, 1);
+
+    // Remote Socket message_deleted cleans local cache and decrements parent reply_count back to 0
+    const delSocket = await handleSocketMessageEvent(
+      db,
+      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
+      { channel: 'C_DEV', ts: '200.099', subtype: 'message_deleted', deleted_ts: '200.002' },
+      { selfUserId: 'U_SELF' }
+    );
+    assert.equal(delSocket, null);
+    assert.equal(db.getMessage('C_DEV', '200.002'), null);
+    assert.equal(db.getMessage('C_DEV', '200.001').reply_count, 0);
+
+    // Live deleteMessage calls chat.delete and removes from SQLite
+    db.upsertMessages([
+      {
+        channel_id: 'C_DEV',
+        ts: '200.003',
+        thread_ts: null,
+        user_id: 'U_SELF',
+        user_name: 'alice',
+        text: '测试 live 撤回',
+        source: 'sent',
+      },
+    ]);
+    const liveDel = await deleteMessage(
+      db,
+      { demoMode: false, userToken: 'xoxp-mock', sendAs: 'user' },
+      { channelId: 'C_DEV', ts: '200.003' }
+    );
+    assert.deepEqual(deletedPayload, { channel: 'C_DEV', ts: '200.003' });
+    assert.equal(liveDel.deleted, true);
+    assert.equal(db.getMessage('C_DEV', '200.003'), null);
+  } finally {
+    globalThis.fetch = origFetch;
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+  }
+
+  // 3. MCP end-to-end: quoteTs + app_delete_message + slack_delete_message
+  const tmpMcp = makeTempDir('slack-sidebar-mcp-recall-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpMcp },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'v110-recall-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const boot = await rpc.request('tools/call', {
+      name: 'app_get_bootstrap',
+      arguments: { paneId: 'pane-v110' },
+    });
+    const chId = boot.structuredContent.activeChannel.id;
+    const targetToQuote = boot.structuredContent.messages[0];
+
+    const quotedSend = await rpc.request('tools/call', {
+      name: 'slack_send_message',
+      arguments: {
+        channelId: chId,
+        text: '我引用一下上面这条',
+        quoteTs: targetToQuote.ts,
+      },
+    });
+    assert.ok(quotedSend.structuredContent.message.text.startsWith(`> *${targetToQuote.user_name}*：`));
+    assert.ok(quotedSend.structuredContent.message.text.includes('我引用一下上面这条'));
+
+    const sentTs1 = quotedSend.structuredContent.message.ts;
+    const appDel = await rpc.request('tools/call', {
+      name: 'app_delete_message',
+      arguments: { channelId: chId, ts: sentTs1 },
+    });
+    assert.equal(appDel.structuredContent.deleted, true);
+    assert.equal(appDel.structuredContent.messages.some((m) => m.ts === sentTs1), false);
+
+    const sent2 = await rpc.request('tools/call', {
+      name: 'slack_send_message',
+      arguments: { channelId: chId, text: '通过模型撤回的消息' },
+    });
+    const slackDel = await rpc.request('tools/call', {
+      name: 'slack_delete_message',
+      arguments: { channelId: chId, ts: sent2.structuredContent.message.ts },
+    });
+    assert.equal(slackDel.structuredContent.deleted, true);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(tmpMcp, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,12 @@
+{
+  "name": "slack-sidebar",
+  "displayName": "Slack Sidebar",
+  "version": "1.10.0",
+  "description": "Side-panel Slack viewer and real-time Sidecar for Antigravity: stream channels and DMs via User/Bot tokens, sync active conversation context to the model, send replies, and auto-wake agents on mentions or keywords.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Slack sidebar and summarize unread messages",
+    "Read the Slack conversation currently open in my sidebar",
+    "Check Slack Sidecar status and recent auto-wakeup logs"
+  ]
+}

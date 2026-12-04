@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Slack Sidebar</title>
+  <!-- INJECT_CSS -->
+</head>
+<body>
+  <div id="root" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-drawer" class="btn icon-only drawer-toggle-btn" title="频道列表" aria-label="频道列表">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <span id="status-dot" class="status-dot" title="Sidecar 状态"></span>
+        <button id="btn-channel-title" class="channel-title-btn" title="切换频道或查看详情">
+          <span id="active-channel-title" class="channel-title-text">加载中...</span>
+        </button>
+        <span id="channel-topic" class="topbar-topic" title=""></span>
+        <button id="btn-watch" class="btn icon-only watch-btn" title="关注频道（置顶并允许在后台模式仅监听星标频道）" aria-label="关注频道">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-refresh" class="btn icon-only" title="立即刷新当前频道" aria-label="刷新">
+          <svg class="icon-refresh-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button id="btn-attach" class="btn btn-subtle" title="将当前会话附带为下一条提问的上下文">附带</button>
+        <button id="btn-ask" class="btn primary" title="直接让左侧 Agent 读取并处理当前 Slack 会话">问 Agent</button>
+        <button id="btn-caps" class="btn icon-only hidden" title="能力与配置总览" aria-label="能力总览">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </button>
+        <button id="btn-settings" class="btn icon-only" title="唤醒规则与凭证设置" aria-label="设置">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="quick-strip" class="quick-strip">
+      <div class="quick-strip-group">
+        <button id="btn-quick-wakeup" class="strip-pill" title="点击快速切换消息事件唤醒开关">唤醒: 关闭</button>
+        <button id="btn-quick-policy" class="strip-pill" title="点击修改唤醒、触发条件与连接配置">轮询 5s / 身份: 自动</button>
+      </div>
+      <div class="quick-strip-group">
+        <span id="sidecar-badge" class="badge status-pill">Sidecar: 检测中</span>
+        <button id="btn-quick-caps" class="strip-pill strip-pill-ghost" title="查看所有暴露的能力与配置项">能力总览</button>
+      </div>
+    </div>
+
+    <div id="version-banner" class="version-banner hidden">
+      <span id="version-banner-text"></span>
+    </div>
+
+    <div id="demo-banner" class="demo-banner hidden">
+      <span class="demo-banner-text">当前为 <strong>Demo 演示模式</strong>（可模拟来信与唤醒，或浏览器一键登录 Slack）</span>
+      <div class="demo-banner-actions">
+        <button id="btn-demo-login" class="btn primary btn-compact">登录 Slack</button>
+        <button id="btn-sim-msg" class="btn btn-compact">模拟来信</button>
+        <button id="btn-sim-wake" class="btn btn-compact">模拟 @我 唤醒</button>
+      </div>
+    </div>
+
+    <main class="main-area">
+      <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+      <aside id="channel-pane" class="channel-pane">
+        <div class="channel-search-wrap">
+          <div class="search-box">
+            <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="channel-search" class="search-input" type="search" placeholder="筛选频道或私信..." />
+          </div>
+        </div>
+        <div id="channel-list" class="channel-list"></div>
+      </aside>
+
+      <section class="chat-pane">
+        <div id="messages-list" class="messages-list">
+          <div class="empty-state">正在连接 Slack Sidebar MCP Server...</div>
+        </div>
+
+        <div class="composer">
+          <div id="composer-mention-menu" class="mention-menu hidden" role="listbox"></div>
+          <div class="composer-box">
+            <div id="composer-quote-bar" class="quote-bar hidden">
+              <span id="composer-quote-text" class="quote-bar-text"></span>
+              <button id="btn-composer-quote-clear" class="quote-bar-close" type="button" title="取消引用" aria-label="取消引用">✕</button>
+            </div>
+            <textarea id="composer-input" class="composer-textarea" rows="1" placeholder="发送消息到当前频道..."></textarea>
+            <div class="composer-bar">
+              <span class="composer-hint">Enter 发送 / Shift+Enter 换行</span>
+              <button id="btn-send" class="btn primary send-btn" title="发送消息">
+                <span>发送</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="thread-pane" class="overlay-pane thread-pane hidden">
+        <div class="overlay-head">
+          <div class="overlay-title-group">
+            <span>Thread 讨论</span>
+            <span id="thread-count-badge" class="badge hidden"></span>
+            <span id="thread-sync-status" class="thread-sync-status hidden"></span>
+          </div>
+          <div class="overlay-head-actions">
+            <button id="btn-thread-refresh" class="btn icon-only" title="同步最新 Thread 回复" aria-label="刷新 Thread">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button id="btn-thread-attach" class="btn btn-compact">附带</button>
+            <button id="btn-thread-close" class="btn icon-only" title="关闭 Thread" aria-label="关闭">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="thread-progress" class="thin-progress hidden"></div>
+        <div id="thread-messages" class="messages-list thread-messages-list"></div>
+        <div class="composer">
+          <div id="thread-mention-menu" class="mention-menu hidden" role="listbox"></div>
+          <div class="composer-box">
+            <div id="thread-quote-bar" class="quote-bar hidden">
+              <span id="thread-quote-text" class="quote-bar-text"></span>
+              <button id="btn-thread-quote-clear" class="quote-bar-close" type="button" title="取消引用" aria-label="取消引用">✕</button>
+            </div>
+            <textarea id="thread-input" class="composer-textarea" rows="1" placeholder="在 Thread 中回复..."></textarea>
+            <div class="composer-bar">
+              <span class="composer-hint">Enter 回复 / Shift+Enter 换行</span>
+              <button id="btn-thread-send" class="btn primary send-btn" title="回复 Thread">
+                <span>回复</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="settings-pane" class="overlay-pane hidden">
+        <div class="overlay-head">
+          <div class="overlay-title-group">
+            <span>设置</span>
+            <span id="settings-version-badge" class="badge accent">v1.10.0</span>
+          </div>
+          <button id="btn-settings-close" class="btn icon-only" title="关闭设置" aria-label="关闭">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="overlay-body">
+          <div id="settings-account-card" class="settings-card account-card">
+            <div class="settings-card-head">
+              <span>Slack 账号</span>
+              <span id="account-transport-badge" class="badge">Demo 模式</span>
+            </div>
+
+            <div id="account-logged-in" class="hidden">
+              <div class="account-row">
+                <div id="account-avatar" class="account-avatar">?</div>
+                <div class="account-info">
+                  <div id="account-name" class="account-name">未登录</div>
+                  <div id="account-meta" class="account-meta"></div>
+                </div>
+              </div>
+              <div class="account-actions">
+                <button id="btn-open-login-flow" class="btn btn-compact">切换 / 重新登录</button>
+                <button id="btn-upgrade-realtime" class="btn btn-compact hidden">升级实时推送</button>
+                <button id="btn-sign-out" class="btn btn-compact btn-danger-subtle">退出登录</button>
+              </div>
+            </div>
+
+            <div id="oauth-login-box" class="oauth-wizard">
+              <div class="oauth-step-box">
+                <div class="oauth-step-head">
+                  <strong>1. 创建纯用户 Slack App（首次一次）</strong>
+                  <div class="oauth-step-actions">
+                    <button id="btn-create-slack-app" class="btn btn-compact primary">一键创建 App</button>
+                    <button id="btn-copy-manifest" class="btn btn-compact">复制 Manifest</button>
+                  </div>
+                </div>
+                <span class="form-hint">点开后直接在 Slack 页面点击 Create（权限与本地回调已自动配好），再把 Client ID 与 Client Secret 填到下方。</span>
+              </div>
+
+              <div class="form-group" style="gap:6px;">
+                <div class="form-group">
+                  <div class="form-label"><span>2. Slack App Client ID</span></div>
+                  <input id="set-oauth-client-id" class="input" type="text" placeholder="粘贴 Client ID（如 123456.789012）" autocomplete="off" />
+                </div>
+
+                <div class="form-group">
+                  <div class="form-label">
+                    <span>Client Secret</span>
+                    <span id="mask-oauth-secret" class="badge">未配置</span>
+                  </div>
+                  <input id="set-oauth-client-secret" class="input" type="password" placeholder="粘贴 Client Secret（已配置时留空即可）" autocomplete="off" />
+                </div>
+              </div>
+
+              <div id="oauth-redirect-hint" class="form-hint">回调地址：http://localhost:29481/oauth/callback</div>
+
+              <div class="account-actions">
+                <button id="btn-oauth-login" class="btn primary" style="flex:1;">使用 Slack 浏览器登录</button>
+                <button id="btn-close-login-box" class="btn hidden">收起</button>
+              </div>
+
+              <div id="oauth-waiting-box" class="oauth-waiting-box hidden">
+                <div class="thin-progress"></div>
+                <div id="oauth-waiting-text" class="form-hint" style="color:var(--fg-1);font-weight:600;">正在等待浏览器完成 Slack 授权...</div>
+                <div class="oauth-link-row">
+                  <button id="btn-oauth-reopen" class="btn btn-compact">重新打开授权页</button>
+                  <button id="btn-oauth-copy-url" class="btn btn-compact">复制链接</button>
+                  <button id="btn-oauth-cancel" class="btn btn-compact">取消</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <span>1. 唤醒方式</span>
+              <span class="form-hint">选择触发目标</span>
+            </div>
+            <label class="checkbox-row">
+              <input id="set-wake-enabled" type="checkbox" />
+              <strong>启用消息事件唤醒</strong>
+            </label>
+            <div id="wake-config-body" class="form-group" style="gap:8px;">
+              <div class="form-group">
+                <div class="form-label"><span>唤醒模式</span></div>
+                <select id="set-wake-mode" class="input">
+                  <option value="active-pane">当前对话（侧边栏联动 / 推荐）</option>
+                  <option value="send-message">指定对话（后台 Sidecar / agentapi）</option>
+                  <option value="new-conversation">新建对话（后台 Sidecar / agentapi）</option>
+                </select>
+              </div>
+              <div id="wake-mode-desc" class="mode-hint-box"></div>
+              <div id="wake-send-msg-fields" class="form-group hidden" style="gap:8px;">
+                <div class="form-group">
+                  <div class="form-label"><span>目标 Conversation ID</span></div>
+                  <input id="set-wake-conv" class="input" type="text" placeholder="如 b7012c3b-..." />
+                </div>
+                <label class="checkbox-row">
+                  <input id="set-wake-active-only" type="checkbox" />
+                  <span>仅当右侧边栏当前选中该频道时唤醒</span>
+                </label>
+              </div>
+              <div id="wake-bg-scope-fields" class="form-group hidden" style="gap:4px;">
+                <label class="checkbox-row">
+                  <input id="set-wake-watched" type="checkbox" />
+                  <span>仅在已加星标（★）的频道触发</span>
+                </label>
+                <span class="form-hint" style="padding-left:20px;">后台模式推荐开启，避免非关注群消息误触发。</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="settings-card-triggers" class="settings-card">
+            <div class="settings-card-head">
+              <span>2. 触发条件</span>
+              <span class="form-hint">主消息与线程回复均生效</span>
+            </div>
+            <div id="wake-self-identity-pill" class="identity-pill">当前本人账号：检测中...</div>
+            <div class="form-group" style="gap:6px;">
+              <label class="checkbox-row">
+                <input id="set-wake-self-mention" type="checkbox" />
+                <strong>被 @我 时触发</strong>
+              </label>
+              <span class="form-hint" style="padding-left:20px;">自动匹配你的 Slack 真实 ID 与当前昵称（群聊与线程均适用）。</span>
+
+              <label class="checkbox-row" style="margin-top:2px;">
+                <input id="set-wake-dm" type="checkbox" />
+                <strong>收到私信 (1:1 DM) 时触发</strong>
+              </label>
+              <span class="form-hint" style="padding-left:20px;">他人私聊发送消息时，无需 @我 直接触发唤醒。</span>
+
+              <label class="checkbox-row" style="margin-top:2px;">
+                <input id="set-wake-all" type="checkbox" />
+                <span>接收当前频道的所有消息（含未 @我）</span>
+              </label>
+              <span class="form-hint" style="padding-left:20px;">开启后，选中频道内他人发出的每条消息都会唤醒当前对话。</span>
+            </div>
+
+            <details id="wake-advanced-details" class="nested-details">
+              <summary class="nested-details-summary">
+                <span id="wake-advanced-summary-text">高级过滤（关键词 / 冷却防刷屏）</span>
+              </summary>
+              <div class="nested-details-body">
+                <div class="form-group">
+                  <div class="form-label"><span>额外触发关键词（可选，逗号分隔，留空即可）</span></div>
+                  <input id="set-wake-keywords" class="input" type="text" placeholder="例如：urgent, 紧急（留空则不限制）" />
+                </div>
+
+                <div class="form-group">
+                  <div class="form-label"><span>同频道唤醒冷却（秒，0 表示不冷却）</span></div>
+                  <input id="set-wake-cooldown" class="input" type="number" min="0" max="3600" value="0" />
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div style="display:flex;gap:8px;">
+            <button id="btn-save-settings" class="btn primary" style="flex:1;padding:7px 12px;">保存设置并同步</button>
+          </div>
+
+          <div id="settings-sync-msg" class="form-hint"></div>
+
+          <details id="settings-conn-details" class="settings-details">
+            <summary class="settings-details-summary">
+              <span id="conn-summary-text">连接与高级凭证（可选实时推送 xapp- / 手动 Token）</span>
+            </summary>
+            <div class="settings-details-body">
+              <div class="form-group">
+                <label class="checkbox-row">
+                  <input id="set-demo-mode" type="checkbox" />
+                  <span>启用 Demo 演示模式（关闭后将使用真实 Slack 凭证）</span>
+                </label>
+              </div>
+
+              <div class="form-group">
+                <div class="form-label">
+                  <span>可选升级：App-Level Token (xapp-)</span>
+                  <span id="mask-app-token" class="badge">未配置</span>
+                </div>
+                <input id="set-app-token" class="input" type="password" placeholder="粘贴新的 xapp-...（用于 Socket Mode 毫秒级实时推送）" autocomplete="off" />
+                <span class="form-hint">纯浏览器 OAuth 登录拿到的 xoxp- 已可正常工作；如需毫秒级实时推送，可在此补充 App-Level Token（connections:write）。</span>
+              </div>
+
+              <div class="form-group">
+                <div class="form-label">
+                  <span>手动覆盖 User OAuth Token (xoxp-)</span>
+                  <span id="mask-user-token" class="badge">未配置</span>
+                </div>
+                <input id="set-user-token" class="input" type="password" placeholder="粘贴新的 xoxp-...（留空保持不变）" autocomplete="off" />
+                <span class="form-hint">使用上方浏览器 OAuth 登录会自动获取并保存 xoxp-，无需手动粘贴；仅调试或手动覆盖时使用。</span>
+              </div>
+
+              <details id="settings-compat-details" class="nested-details">
+                <summary class="nested-details-summary">
+                  <span id="compat-summary-text">高级兼容选项（发送身份 / 兜底轮询 / Bot Token）</span>
+                </summary>
+                <div class="nested-details-body">
+                  <div class="form-group">
+                    <div class="form-label"><span>发送消息默认身份</span></div>
+                    <select id="set-send-as" class="input">
+                      <option value="auto">自动（优先本人身份 xoxp-）</option>
+                      <option value="user">本人身份 (xoxp- / 推荐)</option>
+                      <option value="bot">Bot 身份 (xoxb- / 兼容)</option>
+                    </select>
+                  </div>
+
+                  <div class="form-group">
+                    <div class="form-label"><span>兜底轮询间隔（秒，3~60；Socket 正常时自动降频）</span></div>
+                    <input id="set-poll-sec" class="input" type="number" min="3" max="60" value="5" />
+                  </div>
+
+                  <div class="form-group">
+                    <div class="form-label">
+                      <span>Bot User OAuth Token (xoxb-，可选兼容)</span>
+                      <span id="mask-bot-token" class="badge">未配置</span>
+                    </div>
+                    <input id="set-bot-token" class="input" type="password" placeholder="粘贴新的 xoxb-...（留空保持不变）" autocomplete="off" />
+                    <span class="form-hint">纯用户实时推送模式下可留空，仅在需兼容 Bot 发信时填写。</span>
+                  </div>
+
+                  <button id="btn-clear-tokens" class="btn" style="align-self:flex-start;" title="清除已保存的 Slack Token 并恢复 Demo">清除本地 Token 并切回 Demo</button>
+                </div>
+              </details>
+            </div>
+          </details>
+
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <span>最近唤醒记录 (wakeup_log)</span>
+              <button id="btn-clear-logs" class="btn btn-compact" title="清空最近唤醒记录">清空记录</button>
+            </div>
+            <div id="wakeup-logs" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="capabilities-pane" class="overlay-pane hidden">
+        <div class="overlay-head">
+          <span>能力与配置总览</span>
+          <div class="overlay-head-actions">
+            <button id="btn-caps-to-settings" class="btn btn-compact">去配置</button>
+            <button id="btn-caps-close" class="btn icon-only" title="关闭" aria-label="关闭">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="capabilities-body" class="overlay-body"></div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <!-- INJECT_JS -->
+</body>
+</html>

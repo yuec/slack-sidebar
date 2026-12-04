@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["../../src/sidecar/realtime-sidecar.mjs"],
+  "restart_policy": "always",
+  "display_name": "Slack Realtime",
+  "description": "Streams Slack messages via Socket Mode and User Token polling into local SQLite cache, and triggers Antigravity via agentapi on mentions or keywords."
+}

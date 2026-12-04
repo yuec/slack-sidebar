@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+config.json
+.agy-install.json
