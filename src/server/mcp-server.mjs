@@ -24,11 +24,7 @@ import {
   syncThreadReplies,
   syncWorkspaceUsers,
 } from '../shared/slack-api.mjs';
-import {
-  buildManifestCreateUrl,
-  createOAuthSessionManager,
-  readManifestYaml,
-} from '../shared/oauth.mjs';
+import { createOAuthSessionManager } from '../shared/oauth.mjs';
 import { buildWakeupPrompt, evaluateWakeupMatch } from '../shared/wakeup-matcher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -42,38 +38,25 @@ let lastWorkspaceUserSyncAt = 0;
 function getPluginVersion() {
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
-    return String(manifest?.version || '1.10.0');
+    return String(manifest?.version || '2.0.0');
   } catch {
-    return '1.10.0';
-  }
-}
-
-function getManifestMeta() {
-  try {
-    const manifestYaml = readManifestYaml(PLUGIN_ROOT);
-    return {
-      manifestYaml,
-      manifestCreateUrl: buildManifestCreateUrl(manifestYaml),
-    };
-  } catch {
-    return {
-      manifestYaml: '',
-      manifestCreateUrl: '',
-    };
+    return '2.0.0';
   }
 }
 
 const oauthManager = createOAuthSessionManager({
-  onAuthorized: async ({ userToken, userId, teamName }) => {
+  onAuthorized: async ({ userToken, refreshToken, tokenExpiresAt, userId, teamName }) => {
     const db = getDb();
     const authRes = await authTest(userToken).catch(() => null);
     const resolvedTeam = String(authRes?.team || teamName || '').trim();
     const nextCfg = saveConfig({
       userToken,
+      refreshToken: refreshToken || '',
+      tokenExpiresAt: tokenExpiresAt || 0,
       demoMode: false,
-      sendAs: 'user',
       teamName: resolvedTeam,
     });
+    db.setKv('auth_notice', null);
     db.deleteDemoData();
 
     const resolvedUserId = String(authRes?.user_id || userId || '').trim();
@@ -133,11 +116,11 @@ const CAPABILITIES_CATALOG = {
     { name: 'slack_read_messages', title: '读取频道消息', description: '按频道 ID 或名称读取消息历史（支持实时刷新）。' },
     { name: 'slack_read_thread', title: '读取 Thread 回复', description: '读取指定消息的完整 Thread 讨论串。' },
     { name: 'slack_search_messages', title: '搜索 Slack 消息', description: '检索本地 SQLite 缓存或调用 Slack 全工作区搜索 API。' },
-    { name: 'slack_send_message', title: '发送消息/回复', description: '向指定频道或 Thread 发送消息（支持 User/Bot 身份、@提及与引用消息）。' },
+    { name: 'slack_send_message', title: '发送消息/回复', description: '以本人身份向指定频道或 Thread 发送消息（支持 @提及自动解析与引用消息）。' },
     { name: 'slack_delete_message', title: '撤回/删除消息', description: '撤回或删除本人发送的 Slack 消息（调用 chat.delete 并同步本地缓存）。' },
-    { name: 'slack_sidecar_status', title: 'Sidecar 与唤醒状态', description: '查看后台实时引擎心跳、Socket/轮询状态与唤醒日志。' },
+    { name: 'slack_sidecar_status', title: 'Sidecar 与唤醒状态', description: '查看后台同步引擎心跳、用户轮询状态、关注频道与唤醒日志。' },
     { name: 'slack_get_config', title: '查看配置与能力清单', description: '读取全部非敏感配置项、默认值说明、关注频道及掩码 Token 状态。' },
-    { name: 'slack_update_config', title: '修改非敏感配置', description: '动态修改轮询间隔、发送身份、Demo 开关及自动唤醒规则。' },
+    { name: 'slack_update_config', title: '修改非敏感配置', description: '动态修改轮询间隔、Demo 开关及自动唤醒规则。' },
     { name: 'slack_set_watch_channel', title: '设置关注频道', description: '为指定频道添加或取消星标关注（Watched）。' },
   ],
   resources: [
@@ -146,8 +129,8 @@ const CAPABILITIES_CATALOG = {
     { uri: 'slack://config', mimeType: 'application/json', description: '非敏感配置、Schema 说明、关注频道与能力总览 JSON。' },
   ],
   sidecarFeatures: [
-    '用户身份 Socket Mode 实时推送（xoxp- + xapp- + user_events，无需拉 Bot 进群）',
-    '低频安全兜底轮询与断线自动回退（xoxp- 覆盖所有私信与频道）',
+    '零配置 PKCE 浏览器一键登录（无需创建私有 App 或填写 Client ID / Secret）',
+    '纯用户身份轮询同步（默认 3s 覆盖所有频道、私密群组与 1:1 DM）与 12h 令牌自动续期',
     'SQLite WAL 共享缓存（UI 与模型毫秒级并发读取）',
     '实时事件唤醒通知（支持当前侧边栏选中频道的 @我 / 私信 DM / 全消息 / 可选关键词匹配，含去重）',
   ],
@@ -187,8 +170,8 @@ function getSidecarHealth(db) {
       running: false,
       status: 'not_started',
       mode: 'unknown',
-      socketConnected: false,
       userPollerActive: false,
+      authNotice: null,
       lastEventAt: 0,
       lastError: '',
       updatedAt: 0,
@@ -244,7 +227,7 @@ async function buildUiState(db, cfg, { limit = 50, paneId = null } = {}) {
   }
 
   let channels = db.listChannels();
-  if (!cfg.demoMode && channels.length === 0 && (cfg.userToken || cfg.botToken)) {
+  if (!cfg.demoMode && channels.length === 0 && cfg.userToken) {
     try {
       channels = await syncChannels(db, cfg);
     } catch (err) {
@@ -253,7 +236,7 @@ async function buildUiState(db, cfg, { limit = 50, paneId = null } = {}) {
   }
 
   let users = db.listUsers({ includeBots: true });
-  if (!cfg.demoMode && users.length === 0 && (cfg.userToken || cfg.botToken)) {
+  if (!cfg.demoMode && users.length === 0 && cfg.userToken) {
     try {
       await syncWorkspaceUsers(db, cfg);
       lastWorkspaceUserSyncAt = Date.now();
@@ -274,7 +257,7 @@ async function buildUiState(db, cfg, { limit = 50, paneId = null } = {}) {
   }
 
   let messages = activeChannel ? db.listMessages(activeChannel.id, { limit }) : [];
-  if (activeChannel && !cfg.demoMode && messages.length === 0 && (cfg.userToken || cfg.botToken)) {
+  if (activeChannel && !cfg.demoMode && messages.length === 0 && cfg.userToken) {
     try {
       const synced = await syncChannelHistory(db, cfg, activeChannel.id, { limit });
       messages = synced.messages;
@@ -300,6 +283,7 @@ async function buildUiState(db, cfg, { limit = 50, paneId = null } = {}) {
     selfIdentity: getSelfIdentity(db, cfg),
     sidecar: getSidecarHealth(db),
     oauthStatus: oauthManager.getStatus(),
+    authNotice: db.getKv('auth_notice', null),
     config: getSafeConfigSummary(cfg),
     configSchema: CONFIG_SCHEMA_DOCS,
     capabilities: CAPABILITIES_CATALOG,
@@ -721,7 +705,7 @@ server.registerTool(
   {
     title: 'Send Slack Message',
     description:
-      'Send a message or thread reply to a Slack channel or DM (uses User Token or Bot Token per sendAs/config, or Demo Mode when unconfigured). Plain @displayName / @username / @here / @channel mentions are automatically resolved into real Slack <@USER_ID> / <!here> / <!channel> mentions.',
+      'Send a message or thread reply to a Slack channel or DM as the logged-in user (or Demo Mode when signed out). Plain @displayName / @username / @here / @channel mentions are automatically resolved into real Slack <@USER_ID> / <!here> / <!channel> mentions.',
     inputSchema: {
       channelId: z.string().describe('Target Slack channel or DM ID.'),
       text: z.string().min(1).describe('Message text to send.'),
@@ -730,7 +714,6 @@ server.registerTool(
         .string()
         .optional()
         .describe('Optional ts of an existing message in the same channel to quote as a Slack blockquote.'),
-      sendAs: z.enum(['auto', 'user', 'bot']).optional().describe('Override token identity.'),
     },
   },
   async (args) => {
@@ -747,7 +730,6 @@ server.registerTool(
       channelId: args.channelId,
       text: finalText,
       threadTs: args.threadTs || null,
-      sendAs: args.sendAs || cfg.sendAs,
     });
     return {
       content: [
@@ -770,7 +752,6 @@ server.registerTool(
     inputSchema: {
       channelId: z.string().describe('Slack channel or DM ID.'),
       ts: z.string().describe('Timestamp (ts) of the message to recall/delete.'),
-      sendAs: z.enum(['auto', 'user', 'bot']).optional().describe('Override token identity.'),
     },
   },
   async (args) => {
@@ -779,7 +760,6 @@ server.registerTool(
     const result = await deleteMessage(db, cfg, {
       channelId: args.channelId,
       ts: args.ts,
-      sendAs: args.sendAs || cfg.sendAs,
     });
     return {
       content: [
@@ -798,7 +778,7 @@ server.registerTool(
   {
     title: 'Get Slack Sidecar Status & Wakeup Logs',
     description:
-      'Inspect the Slack Realtime Sidecar heartbeat, active connection modes, watched channels, wakeup rule summary (without exposing tokens), and recent auto-wakeup logs.',
+      'Inspect the Slack Realtime Sidecar heartbeat, pure-user polling state, watched channels, wakeup rule summary (without exposing tokens), and recent auto-wakeup logs.',
     inputSchema: {},
   },
   async () => {
@@ -815,8 +795,8 @@ server.registerTool(
 
     const text = [
       `Sidecar status: ${sidecar.status} (running=${sidecar.running}, mode=${safeConfig.demoMode ? 'demo' : 'live'})`,
-      `Socket Mode connected: ${Boolean(sidecar.socketConnected)} | Socket identity: ${sidecar.socketIdentityMode || 'none'} | User poller active: ${Boolean(sidecar.userPollerActive)}`,
-      `Tokens configured: user=${safeConfig.hasUserToken} (${safeConfig.userTokenMasked || 'none'}), bot=${safeConfig.hasBotToken} (${safeConfig.botTokenMasked || 'none'}), app=${safeConfig.hasAppToken} (${safeConfig.appTokenMasked || 'none'})`,
+      `User poller active: ${Boolean(sidecar.userPollerActive)} | Poll interval: ${safeConfig.pollIntervalSec}s`,
+      `Tokens configured: user=${safeConfig.hasUserToken} (${safeConfig.userTokenMasked || 'none'}), refresh=${safeConfig.hasRefreshToken} (${safeConfig.refreshTokenMasked || 'none'})`,
       `Auto-wakeup enabled: ${safeConfig.wakeup.enabled} (mode=${safeConfig.wakeup.mode}, keywords=${safeConfig.wakeup.triggerKeywords.join(', ')})`,
       `Watched channels (${watchedChannels.length}): ${watchedChannels.map((c) => c.name).join(', ') || 'none'}`,
       `Recent wakeups (${wakeupLogs.length}): ${wakeupLogs.map((w) => `[${w.status}] ${w.channel_id} (${w.matched_rule})`).join('; ') || 'none'}`,
@@ -851,8 +831,8 @@ server.registerTool(
 
     const text = [
       `Config file: ${configWithSchema.configPath}`,
-      `Mode: ${v.demoMode ? 'Demo' : 'Live'} | Send-as: ${v.sendAs} | Poll interval: ${v.pollIntervalSec}s`,
-      `Tokens (masked): user=${v.userTokenMasked || 'none'}, bot=${v.botTokenMasked || 'none'}, app=${v.appTokenMasked || 'none'}`,
+      `Mode: ${v.demoMode ? 'Demo' : 'Live'} | Poll interval: ${v.pollIntervalSec}s`,
+      `Tokens (masked): user=${v.userTokenMasked || 'none'}, refresh=${v.refreshTokenMasked || 'none'}`,
       `Wakeup: enabled=${v.wakeup.enabled}, mode=${v.wakeup.mode}, selfMention=${v.wakeup.triggerOnSelfMention}, dm=${v.wakeup.triggerOnDirectMessage}, allMessages=${v.wakeup.triggerOnAllMessages}, activeOnly=${v.wakeup.activeChannelOnly}, watchedOnly=${v.wakeup.watchedChannelsOnly}, cooldown=${v.wakeup.cooldownSec}s, keywords=[${v.wakeup.triggerKeywords.join(', ')}]`,
       `Watched channels (${watchedChannels.length}): ${watchedChannels.map((c) => `${c.name} (${c.id})`).join(', ') || 'none'}`,
       `Exposed model tools: ${CAPABILITIES_CATALOG.tools.map((t) => t.name).join(', ')}`,
@@ -875,17 +855,16 @@ server.registerTool(
   {
     title: 'Update Slack Sidebar Non-Secret Config',
     description:
-      'Update non-secret Slack Sidebar configuration options (demoMode, sendAs, pollIntervalSec, and auto-wakeup rules). Slack API tokens remain protected and can only be edited via the side-panel Settings UI or local 0600 config file.',
+      'Update non-secret Slack Sidebar configuration options (demoMode, pollIntervalSec, and auto-wakeup rules). Slack OAuth tokens remain protected and are managed only via one-click sign-in or the local 0600 config file.',
     inputSchema: {
       demoMode: z.boolean().optional().describe('Enable or disable Demo Mode.'),
-      sendAs: z.enum(['auto', 'user', 'bot']).optional().describe('Default outgoing identity.'),
       pollIntervalSec: z
         .number()
         .int()
         .min(3)
         .max(60)
         .optional()
-        .describe('User Token polling interval in seconds (3-60).'),
+        .describe('Pure-user polling interval in seconds (3-60).'),
       wakeup: z
         .object({
           enabled: z.boolean().optional().describe('Enable auto-wakeup on matched Slack messages.'),
@@ -939,7 +918,6 @@ server.registerTool(
 
     const sanitizedPatch = {};
     if (typeof args.demoMode === 'boolean') sanitizedPatch.demoMode = args.demoMode;
-    if (args.sendAs !== undefined) sanitizedPatch.sendAs = args.sendAs;
     if (args.pollIntervalSec !== undefined) sanitizedPatch.pollIntervalSec = args.pollIntervalSec;
     if (args.wakeup && typeof args.wakeup === 'object') {
       const w = {};
@@ -976,7 +954,7 @@ server.registerTool(
       ensureDemoData(db);
     } else if (prevCfg.demoMode && !nextCfg.demoMode) {
       db.deleteDemoData();
-      if (nextCfg.userToken || nextCfg.botToken) {
+      if (nextCfg.userToken) {
         try {
           await syncChannels(db, nextCfg);
         } catch (err) {
@@ -991,7 +969,7 @@ server.registerTool(
 
     const text = [
       `Updated Slack Sidebar config (seq=${seq}).`,
-      `Mode: ${safe.demoMode ? 'Demo' : 'Live'} | Send-as: ${safe.sendAs} | Poll: ${safe.pollIntervalSec}s`,
+      `Mode: ${safe.demoMode ? 'Demo' : 'Live'} | Poll: ${safe.pollIntervalSec}s`,
       `Wakeup: enabled=${safe.wakeup.enabled}, mode=${safe.wakeup.mode}, selfMention=${safe.wakeup.triggerOnSelfMention}, dm=${safe.wakeup.triggerOnDirectMessage}, allMessages=${safe.wakeup.triggerOnAllMessages}, watchedOnly=${safe.wakeup.watchedChannelsOnly}, cooldown=${safe.wakeup.cooldownSec}s, keywords=[${safe.wakeup.triggerKeywords.join(', ')}]`,
     ].join('\n');
 
@@ -1075,10 +1053,7 @@ server.registerTool(
     const state = await buildUiState(db, cfg, { limit: 60, paneId: args.paneId || null });
     return {
       content: [{ type: 'text', text: 'ok' }],
-      structuredContent: {
-        ...state,
-        ...getManifestMeta(),
-      },
+      structuredContent: state,
     };
   }
 );
@@ -1242,8 +1217,6 @@ function evaluatePendingPaneWakeups(db, cfg, { paneId, channelId, wakeupSinceTs 
     }
   }
 
-  const sidecar = getSidecarHealth(db);
-  const botUserId = sidecar?.botUserId || '';
   const selfIdentity = getSelfIdentity(db, cfg);
   const recent = db.listMessagesAfter(channelId, wakeupSinceTs, { limit: 25 });
   const pending = [];
@@ -1252,7 +1225,6 @@ function evaluatePendingPaneWakeups(db, cfg, { paneId, channelId, wakeupSinceTs 
     if (db.hasPaneWakeup(paneId, channelId, m.ts)) continue;
     const verdict = evaluateWakeupMatch(cfg, m, {
       channel,
-      botUserId,
       selfIdentity,
     });
     if (verdict.matched) {
@@ -1309,6 +1281,7 @@ server.registerTool(
 
     const changed = args.lastSeq === undefined || Number(args.lastSeq) !== currentSeq;
     const pluginVersion = getPluginVersion();
+    const authNotice = db.getKv('auth_notice', null);
     if (!changed) {
       return {
         content: [{ type: 'text', text: 'unchanged' }],
@@ -1317,6 +1290,7 @@ server.registerTool(
           pluginVersion,
           seq: currentSeq,
           sidecar,
+          authNotice,
           latestChannelTs,
           pendingWakeups,
         },
@@ -1337,6 +1311,7 @@ server.registerTool(
         pluginVersion,
         seq: db.getSyncSeq(),
         sidecar,
+        authNotice,
         channels: db.listChannels(),
         users: db.listUsers({ includeBots: true }),
         activeChannel: targetChannelId ? db.getChannel(targetChannelId) : null,
@@ -1477,7 +1452,6 @@ server.registerTool(
       channelId: z.string(),
       text: z.string().min(1),
       threadTs: z.string().nullable().optional(),
-      sendAs: z.enum(['auto', 'user', 'bot']).optional(),
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -1490,7 +1464,6 @@ server.registerTool(
       channelId: args.channelId,
       text: args.text,
       threadTs: args.threadTs || null,
-      sendAs: args.sendAs || cfg.sendAs,
     });
     return {
       content: [{ type: 'text', text: `sent:${sent.ts}` }],
@@ -1508,19 +1481,8 @@ server.registerTool(
   'app_save_settings',
   {
     title: 'App Save Settings',
-    description: 'Internal UI action to save Slack tokens and wakeup settings.',
+    description: 'Internal UI action to save non-secret sync and wakeup settings.',
     inputSchema: {
-      userToken: z.string().optional(),
-      botToken: z.string().optional(),
-      appToken: z.string().optional(),
-      oauthClientId: z.string().optional(),
-      oauthClientSecret: z.string().optional(),
-      clearOauthClientSecret: z.boolean().optional(),
-      oauthPort: z.number().int().min(1024).max(65535).optional(),
-      clearUserToken: z.boolean().optional(),
-      clearBotToken: z.boolean().optional(),
-      clearAppToken: z.boolean().optional(),
-      sendAs: z.enum(['auto', 'user', 'bot']).optional(),
       demoMode: z.boolean().optional(),
       pollIntervalSec: z.number().optional(),
       wakeup: z
@@ -1544,14 +1506,19 @@ server.registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    const nextCfg = saveConfig(args);
+    const patch = {};
+    if (typeof args.demoMode === 'boolean') patch.demoMode = args.demoMode;
+    if (args.pollIntervalSec !== undefined) patch.pollIntervalSec = args.pollIntervalSec;
+    if (args.wakeup && typeof args.wakeup === 'object') patch.wakeup = args.wakeup;
+
+    const nextCfg = saveConfig(patch);
     let syncError = '';
 
     if (nextCfg.demoMode) {
       ensureDemoData(db);
     } else {
       db.deleteDemoData();
-      if (nextCfg.userToken || nextCfg.botToken) {
+      if (nextCfg.userToken) {
         try {
           const channels = await syncChannels(db, nextCfg);
           if (channels.length > 0) {
@@ -1631,61 +1598,19 @@ server.registerTool(
 );
 
 server.registerTool(
-  'app_get_oauth_meta',
+  'app_start_oauth',
   {
-    title: 'App Get OAuth Manifest & Status',
-    description: 'Internal UI action to load Slack App Manifest create URL and current OAuth state.',
+    title: 'App Start Slack PKCE One-Click Login',
+    description: 'Internal UI action to start local loopback PKCE OAuth 2.0 listener and build Slack authorize URL using the built-in public client ID.',
     inputSchema: {},
     _meta: {
       ui: { visibility: ['app'] },
     },
   },
   async () => {
-    const cfg = loadConfig();
-    return {
-      content: [{ type: 'text', text: 'ok' }],
-      structuredContent: {
-        ...getManifestMeta(),
-        oauthStatus: oauthManager.getStatus(),
-        config: getSafeConfigSummary(cfg),
-      },
-    };
-  }
-);
-
-server.registerTool(
-  'app_start_oauth',
-  {
-    title: 'App Start Slack User OAuth Login',
-    description: 'Internal UI action to start local loopback OAuth 2.0 listener and build Slack authorize URL.',
-    inputSchema: {
-      clientId: z.string().optional(),
-      clientSecret: z.string().optional(),
-      port: z.number().int().min(1024).max(65535).optional(),
-    },
-    _meta: {
-      ui: { visibility: ['app'] },
-    },
-  },
-  async (args = {}) => {
     const db = getDb();
-    const patch = {};
-    if (typeof args.clientId === 'string') patch.oauthClientId = args.clientId.trim();
-    if (typeof args.clientSecret === 'string' && args.clientSecret.trim()) {
-      patch.oauthClientSecret = args.clientSecret.trim();
-    }
-    if (args.port !== undefined) patch.oauthPort = args.port;
-    const cfg = Object.keys(patch).length > 0 ? saveConfig(patch) : loadConfig();
-
-    if (!cfg.oauthClientId || !cfg.oauthClientSecret) {
-      throw new Error('请先填写 Slack App 的 Client ID 和 Client Secret。');
-    }
-
-    const oauthStatus = await oauthManager.start({
-      clientId: cfg.oauthClientId,
-      clientSecret: cfg.oauthClientSecret,
-      port: cfg.oauthPort,
-    });
+    const oauthStatus = await oauthManager.start();
+    const cfg = loadConfig();
     db.bumpSyncSeq();
     return {
       content: [{ type: 'text', text: 'oauth_waiting' }],
@@ -1754,24 +1679,22 @@ server.registerTool(
   'app_sign_out',
   {
     title: 'App Sign Out Slack User',
-    description: 'Internal UI action to sign out user token and return to Demo Mode while keeping OAuth App client credentials.',
-    inputSchema: {
-      clearAppToken: z.boolean().optional(),
-    },
+    description: 'Internal UI action to sign out Slack user tokens and return to Demo Mode.',
+    inputSchema: {},
     _meta: {
       ui: { visibility: ['app'] },
     },
   },
-  async (args = {}) => {
+  async () => {
     const db = getDb();
     oauthManager.cancel();
     const nextCfg = saveConfig({
       clearUserToken: true,
-      ...(args.clearAppToken ? { clearAppToken: true } : {}),
       demoMode: true,
       teamName: '',
     });
     db.setKv('self_identity', null);
+    db.setKv('auth_notice', null);
     ensureDemoData(db);
     db.bumpSyncSeq();
     const state = await buildUiState(db, nextCfg, { limit: 60 });

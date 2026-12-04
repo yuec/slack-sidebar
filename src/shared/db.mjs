@@ -876,6 +876,56 @@ function wrapDb(db) {
     return { updatedMessages };
   }
 
+  function tryAcquireLock(lockKey, ownerId, ttlMs = 15000) {
+    const key = String(lockKey || '');
+    const owner = String(ownerId || '');
+    if (!key || !owner) return false;
+    const now = Date.now();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = getKvStmt.get(key);
+      const current = row ? parseJsonSafe(row.value_json, null) : null;
+      if (!current || Number(current.expiresAt || 0) <= now || current.ownerId === owner) {
+        setKvStmt.run(
+          key,
+          JSON.stringify({
+            ownerId: owner,
+            expiresAt: now + Math.max(1000, Number(ttlMs) || 15000),
+          }),
+          now
+        );
+        db.exec('COMMIT');
+        return true;
+      }
+      db.exec('ROLLBACK');
+      return false;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  function releaseLock(lockKey, ownerId) {
+    const key = String(lockKey || '');
+    const owner = String(ownerId || '');
+    if (!key || !owner) return false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = getKvStmt.get(key);
+      const current = row ? parseJsonSafe(row.value_json, null) : null;
+      if (current && current.ownerId === owner) {
+        db.prepare('DELETE FROM kv_state WHERE key = ?').run(key);
+        db.exec('COMMIT');
+        return true;
+      }
+      db.exec('COMMIT');
+      return false;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   function resetDemoFlagIfEmpty() {
     const row = db.prepare('SELECT COUNT(*) AS cnt FROM channels').get();
     return Number(row?.cnt || 0) === 0;
@@ -938,6 +988,8 @@ function wrapDb(db) {
     getUserDisplayMap,
     propagateUserUpdates,
     reconcileAllCachedUserNames,
+    tryAcquireLock,
+    releaseLock,
     resetDemoFlagIfEmpty,
     deleteDemoData,
   };

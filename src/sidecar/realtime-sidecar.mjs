@@ -4,11 +4,9 @@ import { promisify } from 'node:util';
 import { loadConfig } from '../shared/config.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
 import { ensureDemoData } from '../shared/demo-seed.mjs';
+import { ensureFreshUserToken } from '../shared/oauth.mjs';
 import {
   authTest,
-  handleSocketMessageEvent,
-  handleSocketUserChangeEvent,
-  openSocketConnection,
   resolveUserInfo,
   syncChannelHistory,
   syncChannels,
@@ -33,7 +31,7 @@ export async function maybeWakeAgent(
   db,
   cfg,
   msg,
-  { botUserId = '', selfIdentity = null, selfUserId = '', isAppMention = false, execFn = execFileAsync } = {}
+  { selfIdentity = null, selfUserId = '', execFn = execFileAsync } = {}
 ) {
   const effectiveSelf =
     selfIdentity ||
@@ -47,9 +45,7 @@ export async function maybeWakeAgent(
   const channel = db.getChannel(msg.channel_id);
   const verdict = evaluateWakeupMatch(cfg, msg, {
     channel,
-    botUserId,
     selfIdentity: effectiveSelf,
-    isAppMention,
   });
   if (!verdict.matched) {
     return { triggered: false, reason: verdict.reason };
@@ -117,38 +113,24 @@ export async function runRealtimeSidecar() {
   const startupSlackTs = `${startupSec}.000000`;
 
   let stopped = false;
-  let socketConnected = false;
   let userPollerActive = false;
-  let botUserId = '';
   let selfUserId = '';
   let selfIdentity = db.getKv('self_identity', null);
   let lastIdentityRefreshAt = 0;
   let lastEventAt = 0;
-  let lastSocketEventAt = 0;
-  let lastFastFallbackPollAt = 0;
   let lastError = '';
-  let currentWs = null;
-  let socketRunning = false;
 
   function writeHeartbeat(status = 'running') {
     db.setKv('sidecar_heartbeat', {
       pid: process.pid,
       status,
       mode: cfg.demoMode ? 'demo' : 'live',
-      socketConnected,
-      socketIdentityMode: socketConnected
-        ? cfg.userToken
-          ? 'user'
-          : cfg.botToken
-            ? 'bot'
-            : 'none'
-        : 'none',
       userPollerActive,
-      botUserId,
       selfUserId,
       selfName: selfIdentity?.displayName || selfIdentity?.name || '',
+      tokenExpiresAt: cfg.tokenExpiresAt || 0,
+      authNotice: db.getKv('auth_notice', null),
       lastEventAt,
-      lastSocketEventAt,
       lastError,
       updatedAt: Date.now(),
     });
@@ -160,162 +142,27 @@ export async function runRealtimeSidecar() {
   writeHeartbeat('starting');
 
   async function refreshIdentities({ force = false } = {}) {
-    if (cfg.demoMode) return;
+    if (cfg.demoMode || !cfg.userToken) return;
     const now = Date.now();
-    const hasConfiguredIds = (!cfg.botToken || Boolean(botUserId)) && (!cfg.userToken || Boolean(selfUserId));
-    if (!force && hasConfiguredIds && now - lastIdentityRefreshAt < 10 * 60 * 1000) {
+    if (!force && selfUserId && now - lastIdentityRefreshAt < 10 * 60 * 1000) {
       return;
     }
-    if (cfg.botToken && (!botUserId || force)) {
-      try {
-        const res = await authTest(cfg.botToken);
-        botUserId = res?.user_id || '';
-      } catch (err) {
-        lastError = `bot auth.test failed: ${err.message}`;
-      }
-    }
-    if (cfg.userToken) {
-      try {
-        const res = await authTest(cfg.userToken);
-        selfUserId = res?.user_id || '';
-        if (selfUserId) {
-          const info = await resolveUserInfo(db, cfg.userToken, selfUserId, { forceRefresh: true });
-          selfIdentity = {
-            userId: selfUserId,
-            name: info.name || res?.user || '',
-            displayName: info.display_name || info.name || '',
-            realName: info.real_name || '',
-          };
-          db.setKv('self_identity', selfIdentity);
-        }
-      } catch (err) {
-        lastError = `user auth.test failed: ${err.message}`;
-      }
-    }
-    lastIdentityRefreshAt = now;
-  }
-
-  async function startSocketLoop() {
-    if (socketRunning) return;
-    socketRunning = true;
-    let backoffMs = 2000;
-
     try {
-      while (!stopped) {
-        cfg = loadConfig();
-        if (cfg.demoMode || !cfg.appToken || (!cfg.userToken && !cfg.botToken)) {
-          socketConnected = false;
-          await sleep(2000);
-          continue;
-        }
-
-        await refreshIdentities({ force: !selfUserId && !botUserId });
-        try {
-          const wssUrl = await openSocketConnection(cfg.appToken);
-          await new Promise((resolve) => {
-            if (stopped) return resolve();
-            const ws = new WebSocket(wssUrl);
-            currentWs = ws;
-            let settled = false;
-
-            const finish = () => {
-              if (settled) return;
-              settled = true;
-              socketConnected = false;
-              if (currentWs === ws) currentWs = null;
-              resolve();
-            };
-
-            ws.addEventListener('open', () => {
-              socketConnected = true;
-              lastError = '';
-              backoffMs = 2000;
-              writeHeartbeat('running');
-              logSidecar('INFO', 'Slack Socket Mode connected');
-            });
-
-            ws.addEventListener('message', async (evt) => {
-              let frame;
-              try {
-                frame = JSON.parse(String(evt.data));
-              } catch {
-                return;
-              }
-
-              if (frame.envelope_id && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ envelope_id: frame.envelope_id }));
-              }
-
-              if (frame.type === 'disconnect') {
-                logSidecar('INFO', 'Slack requested Socket Mode reconnect');
-                ws.close();
-                return;
-              }
-
-              if (frame.type === 'events_api') {
-                const ev = frame.payload?.event;
-                if (ev && ev.type === 'user_change' && ev.user) {
-                  try {
-                    lastSocketEventAt = Date.now();
-                    const uRes = handleSocketUserChangeEvent(db, ev.user);
-                    if (uRes?.selfUpdated || uRes?.renamed) {
-                      selfIdentity = db.getKv('self_identity', selfIdentity);
-                      lastChannelSyncAt = 0;
-                      lastEventAt = Date.now();
-                      writeHeartbeat('running');
-                    }
-                  } catch (err) {
-                    lastError = `socket user_change handling: ${err.message}`;
-                    logSidecar('WARN', lastError);
-                  }
-                } else if (ev && (ev.type === 'message' || ev.type === 'app_mention')) {
-                  try {
-                    lastSocketEventAt = Date.now();
-                    const res = await handleSocketMessageEvent(db, cfg, ev, { botUserId, selfUserId });
-                    if (res?.isNewChannel) {
-                      lastChannelSyncAt = 0;
-                    }
-                    if (res?.inserted) {
-                      lastEventAt = Date.now();
-                      writeHeartbeat('running');
-                      if (!res.isFromOwnBot && !res.isFromSelf) {
-                        await maybeWakeAgent(db, cfg, res.msg, {
-                          botUserId,
-                          selfIdentity,
-                          isAppMention: ev.type === 'app_mention',
-                        });
-                      }
-                    }
-                  } catch (err) {
-                    lastError = `socket event handling: ${err.message}`;
-                    logSidecar('WARN', lastError);
-                  }
-                }
-              }
-            });
-
-            ws.addEventListener('error', (err) => {
-              lastError = `Socket error: ${err?.message || 'connection error'}`;
-              finish();
-            });
-
-            ws.addEventListener('close', () => {
-              finish();
-            });
-          });
-        } catch (err) {
-          socketConnected = false;
-          lastError = `Socket Mode connect failed: ${err.message}`;
-          logSidecar('WARN', lastError);
-        }
-
-        if (!stopped) {
-          await sleep(backoffMs);
-          backoffMs = Math.min(60000, backoffMs * 2);
-        }
+      const res = await authTest(cfg.userToken);
+      selfUserId = res?.user_id || '';
+      if (selfUserId) {
+        const info = await resolveUserInfo(db, cfg.userToken, selfUserId, { forceRefresh: true });
+        selfIdentity = {
+          userId: selfUserId,
+          name: info.name || res?.user || '',
+          displayName: info.display_name || info.name || '',
+          realName: info.real_name || '',
+        };
+        db.setKv('self_identity', selfIdentity);
       }
-    } finally {
-      socketRunning = false;
+      lastIdentityRefreshAt = now;
+    } catch (err) {
+      lastError = `user auth.test failed: ${err.message}`;
     }
   }
 
@@ -334,22 +181,30 @@ export async function runRealtimeSidecar() {
       if (pendingDemo && pendingDemo.ts && !pendingDemo.consumed) {
         db.setKv('demo_pending_wakeup', { ...pendingDemo, consumed: true });
         await maybeWakeAgent(db, cfg, pendingDemo.msg, {
-          botUserId: 'UBOT_DEMO',
           selfIdentity: { userId: 'UDEMO_SELF', name: 'you', displayName: 'You (Demo)' },
-          isAppMention: Boolean(pendingDemo.isAppMention),
         });
       }
       writeHeartbeat('running');
       return;
     }
 
-    if (!cfg.userToken && !cfg.botToken) {
+    if (!cfg.userToken) {
       userPollerActive = false;
       writeHeartbeat('idle_no_token');
       return;
     }
 
-    await refreshIdentities({ force: lastIdentityRefreshAt === 0 });
+    try {
+      cfg = await ensureFreshUserToken(db);
+    } catch (err) {
+      lastError = `token refresh failed: ${err.message}`;
+      logSidecar('WARN', lastError);
+      userPollerActive = false;
+      writeHeartbeat('auth_error');
+      return;
+    }
+
+    await refreshIdentities({ force: lastIdentityRefreshAt === 0 || !selfUserId });
     userPollerActive = Boolean(cfg.userToken);
 
     const now = Date.now();
@@ -357,6 +212,7 @@ export async function runRealtimeSidecar() {
       try {
         const userSyncRes = await syncWorkspaceUsers(db, cfg);
         lastUserSyncAt = now;
+        cfg = loadConfig();
         selfIdentity = db.getKv('self_identity', selfIdentity);
         if (!didReconcileStartup) {
           db.reconcileAllCachedUserNames();
@@ -382,88 +238,77 @@ export async function runRealtimeSidecar() {
       }
     }
 
-    if (cfg.userToken || !socketConnected) {
-      const fastIntervalMs =
-        socketConnected && cfg.userToken
-          ? Math.max(45, cfg.pollIntervalSec || 5) * 1000
-          : 0;
-      const bgIntervalMs = socketConnected && cfg.userToken ? 90000 : 20000;
+    // 1. Active side-panel channels every tick (default 3s)
+    const fastSet = new Set(db.listActivePaneChannelIds(30000));
+    const fallbackActive = db.getActiveView()?.channelId;
+    if (fallbackActive) fastSet.add(fallbackActive);
 
-      // 1. Fast set: active side-panel channels (low-freq safety-net when Socket connected; every tick when disconnected)
-      const fastSet = new Set(db.listActivePaneChannelIds(30000));
-      const fallbackActive = db.getActiveView()?.channelId;
-      if (fallbackActive) fastSet.add(fallbackActive);
-
-      if (now - lastFastFallbackPollAt >= fastIntervalMs) {
-        lastFastFallbackPollAt = now;
-        for (const cid of fastSet) {
-          if (stopped) break;
-          const ch = db.getChannel(cid);
-          if (!ch || ch.name === 'DM: Slackbot') continue;
-          try {
-            const res = await syncChannelHistory(db, cfg, cid, {
-              limit: 20,
-              oldest: null,
-              incrementUnread: false,
-              syncUpdatedThreads: true,
-              maxThreadsToSync: 2,
-            });
-            if (res.inserted > 0) {
-              lastEventAt = Date.now();
-              for (const newlyInserted of res.newlyInserted || []) {
-                if (newlyInserted.ts > startupSlackTs) {
-                  await maybeWakeAgent(db, cfg, newlyInserted, { botUserId, selfIdentity });
-                }
-              }
-            }
-            lastError = '';
-          } catch (err) {
-            if (err?.slackError !== 'channel_not_found') {
-              lastError = `history poll (${cid}): ${err.message}`;
-              logSidecar('WARN', lastError);
+    for (const cid of fastSet) {
+      if (stopped) break;
+      const ch = db.getChannel(cid);
+      if (!ch || ch.name === 'DM: Slackbot') continue;
+      try {
+        const res = await syncChannelHistory(db, cfg, cid, {
+          limit: 20,
+          oldest: null,
+          incrementUnread: false,
+          syncUpdatedThreads: true,
+          maxThreadsToSync: 2,
+        });
+        if (res.inserted > 0) {
+          lastEventAt = Date.now();
+          for (const newlyInserted of res.newlyInserted || []) {
+            if (newlyInserted.ts > startupSlackTs) {
+              await maybeWakeAgent(db, cfg, newlyInserted, { selfIdentity });
             }
           }
         }
+        lastError = '';
+      } catch (err) {
+        if (err?.slackError !== 'channel_not_found') {
+          lastError = `history poll (${cid}): ${err.message}`;
+          logSidecar('WARN', lastError);
+        }
+      }
+    }
+
+    // 2. Background set: watched + top recent channels every 20s
+    if (now - lastBgPollAt >= 20000) {
+      lastBgPollAt = now;
+      const channels = db.listChannels();
+      const bgIds = new Set();
+      for (const ch of channels) {
+        if (ch.watched && !fastSet.has(ch.id)) bgIds.add(ch.id);
+      }
+      for (const ch of channels.slice(0, 6)) {
+        if (bgIds.size >= 5) break;
+        if (!fastSet.has(ch.id) && ch.name !== 'DM: Slackbot') bgIds.add(ch.id);
       }
 
-      // 2. Background set: watched + top recent channels
-      if (now - lastBgPollAt >= bgIntervalMs) {
-        lastBgPollAt = now;
-        const channels = db.listChannels();
-        const bgIds = new Set();
-        for (const ch of channels) {
-          if (ch.watched && !fastSet.has(ch.id)) bgIds.add(ch.id);
-        }
-        for (const ch of channels.slice(0, 6)) {
-          if (bgIds.size >= 5) break;
-          if (!fastSet.has(ch.id) && ch.name !== 'DM: Slackbot') bgIds.add(ch.id);
-        }
-
-        for (const cid of bgIds) {
-          if (stopped) break;
-          const ch = db.getChannel(cid);
-          if (!ch || ch.name === 'DM: Slackbot') continue;
-          try {
-            const oldest = ch.last_ts && ch.last_ts !== '0' ? ch.last_ts : undefined;
-            const res = await syncChannelHistory(db, cfg, cid, {
-              limit: oldest ? 20 : 25,
-              oldest,
-              incrementUnread: Boolean(oldest),
-              syncUpdatedThreads: false,
-            });
-            if (res.inserted > 0) {
-              lastEventAt = Date.now();
-              for (const newlyInserted of res.newlyInserted || []) {
-                if (newlyInserted.ts > startupSlackTs) {
-                  await maybeWakeAgent(db, cfg, newlyInserted, { botUserId, selfIdentity });
-                }
+      for (const cid of bgIds) {
+        if (stopped) break;
+        const ch = db.getChannel(cid);
+        if (!ch || ch.name === 'DM: Slackbot') continue;
+        try {
+          const oldest = ch.last_ts && ch.last_ts !== '0' ? ch.last_ts : undefined;
+          const res = await syncChannelHistory(db, cfg, cid, {
+            limit: oldest ? 20 : 25,
+            oldest,
+            incrementUnread: Boolean(oldest),
+            syncUpdatedThreads: false,
+          });
+          if (res.inserted > 0) {
+            lastEventAt = Date.now();
+            for (const newlyInserted of res.newlyInserted || []) {
+              if (newlyInserted.ts > startupSlackTs) {
+                await maybeWakeAgent(db, cfg, newlyInserted, { selfIdentity });
               }
             }
-          } catch (err) {
-            if (err?.slackError !== 'channel_not_found') {
-              lastError = `bg poll (${cid}): ${err.message}`;
-              logSidecar('WARN', lastError);
-            }
+          }
+        } catch (err) {
+          if (err?.slackError !== 'channel_not_found') {
+            lastError = `bg poll (${cid}): ${err.message}`;
+            logSidecar('WARN', lastError);
           }
         }
       }
@@ -476,22 +321,11 @@ export async function runRealtimeSidecar() {
     if (!stopped) writeHeartbeat('running');
   }, 5000);
 
-  startSocketLoop().catch((err) => {
-    logSidecar('ERROR', 'Socket loop crashed', err?.stack || err?.message);
-  });
-
   const shutdown = (signal) => {
     if (stopped) return;
     stopped = true;
     logSidecar('INFO', `Received ${signal}, shutting down`);
     clearInterval(heartbeatTimer);
-    try {
-      if (currentWs && currentWs.readyState === WebSocket.OPEN) {
-        currentWs.close();
-      }
-    } catch {
-      // ignore
-    }
     try {
       writeHeartbeat('stopped');
       closeDb();
@@ -506,7 +340,7 @@ export async function runRealtimeSidecar() {
 
   while (!stopped) {
     await pollTick();
-    const waitSec = cfg.demoMode ? 2 : Math.max(3, Math.min(60, cfg.pollIntervalSec || 5));
+    const waitSec = cfg.demoMode ? 2 : Math.max(3, Math.min(60, cfg.pollIntervalSec || 3));
     await sleep(waitSec * 1000);
   }
 }

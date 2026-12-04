@@ -5,7 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 const CLIENT_UI_VERSION =
-  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '1.10.0';
+  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '2.0.0';
 
 const app = new App({ name: 'Slack Sidebar', version: CLIENT_UI_VERSION }, {});
 
@@ -26,11 +26,9 @@ const state = {
   threadSyncNote: '',
   threadRequestId: 0,
   threadSyncedAt: new Map(),
-  manifestYaml: '',
-  manifestCreateUrl: '',
   oauthStatus: null,
   oauthPollTimer: null,
-  showLoginWizard: false,
+  authNotice: null,
   sidecar: null,
   config: null,
   configSchema: [],
@@ -333,8 +331,7 @@ function mergePayload(data) {
   if (Array.isArray(data.messages)) state.messages = data.messages;
   if (Array.isArray(data.threadMessages)) state.threadMessages = data.threadMessages;
   if (data.sidecar) state.sidecar = data.sidecar;
-  if (typeof data.manifestYaml === 'string') state.manifestYaml = data.manifestYaml;
-  if (typeof data.manifestCreateUrl === 'string') state.manifestCreateUrl = data.manifestCreateUrl;
+  if ('authNotice' in data) state.authNotice = data.authNotice || null;
   if (data.oauthStatus) state.oauthStatus = data.oauthStatus;
   if (data.config) state.config = data.config;
   if (Array.isArray(data.configSchema)) state.configSchema = data.configSchema;
@@ -408,17 +405,14 @@ function renderTopbar() {
   if (state.config?.demoMode) {
     dot.classList.add('demo');
     badge.textContent = sc?.running ? 'Demo / Sidecar 在线' : 'Demo 模式';
+  } else if (state.authNotice) {
+    dot.classList.add('err');
+    badge.textContent = '登录已过期';
   } else if (sc?.running) {
     dot.classList.add('live');
-    if (sc.socketConnected && sc.socketIdentityMode === 'user') {
-      badge.textContent = '实时推送 (用户身份)';
-    } else if (sc.socketConnected) {
-      badge.textContent = '实时推送 (Socket)';
-    } else if (sc.userPollerActive) {
-      badge.textContent = '在线 (用户轮询)';
-    } else {
-      badge.textContent = '实时在线 (待机)';
-    }
+    badge.textContent = sc.userPollerActive
+      ? `在线 (${state.config?.pollIntervalSec || 3}s 同步)`
+      : '在线 (待机)';
   } else {
     dot.classList.add('err');
     badge.textContent = sc?.status === 'not_started' ? 'Sidecar 未开启' : `Sidecar: ${sc?.status || '离线'}`;
@@ -464,19 +458,17 @@ function renderQuickStrip() {
   wakeBtn.textContent = wakeOn ? `唤醒: 开 (${scopeTag.join(' / ')})` : '唤醒: 关';
   wakeBtn.classList.toggle('on', wakeOn);
 
-  const sendAsLabel = cfg.sendAs === 'user' ? '本人' : cfg.sendAs === 'bot' ? 'Bot' : '自动';
   const kwCount = Array.isArray(cfg.wakeup?.triggerKeywords) ? cfg.wakeup.triggerKeywords.length : 0;
   const kwText = kwCount ? ` / 关键词 ${kwCount}` : '';
   const watchedText =
     cfg.wakeup?.mode !== 'active-pane' && cfg.wakeup?.watchedChannelsOnly ? ' / 仅星标频道' : '';
-  let transportText = `轮询 ${cfg.pollIntervalSec}s`;
+  let transportText = `纯用户同步 ${cfg.pollIntervalSec || 3}s`;
   if (cfg.demoMode) {
     transportText = 'Demo 演示';
-  } else if (state.sidecar?.socketConnected) {
-    const idLabel = state.sidecar.socketIdentityMode === 'user' ? '用户实时' : 'Socket 实时';
-    transportText = `${idLabel} / 兜底 ${cfg.pollIntervalSec}s`;
+  } else if (state.authNotice) {
+    transportText = '登录已过期';
   }
-  policyBtn.textContent = `${transportText} / 身份: ${sendAsLabel}${kwText}${watchedText}`;
+  policyBtn.textContent = `${transportText}${kwText}${watchedText}`;
 }
 
 function renderChannels() {
@@ -844,15 +836,12 @@ function renderAccountCard() {
   badge.className = 'badge';
   if (!isLoggedIn) {
     badge.textContent = '未登录 (Demo)';
-  } else if (state.sidecar?.socketConnected) {
-    badge.className = 'badge ok';
-    badge.textContent = '实时推送已就绪';
-  } else if (cfg.hasAppToken) {
-    badge.className = 'badge warn';
-    badge.textContent = '实时连接准备中';
+  } else if (state.authNotice) {
+    badge.className = 'badge err';
+    badge.textContent = '登录已过期';
   } else {
-    badge.className = 'badge accent';
-    badge.textContent = '标准轮询模式';
+    badge.className = 'badge ok';
+    badge.textContent = `自动同步 ${cfg.pollIntervalSec || 3}s`;
   }
 
   el('account-logged-in').classList.toggle('hidden', !isLoggedIn);
@@ -870,26 +859,21 @@ function renderAccountCard() {
     const metaParts = [];
     if (state.selfIdentity?.userId) metaParts.push(state.selfIdentity.userId);
     if (cfg.teamName) metaParts.push(cfg.teamName);
-    metaParts.push(cfg.hasAppToken ? 'Socket Mode 实时' : `轮询 ${cfg.pollIntervalSec}s`);
+    metaParts.push(`自动同步 ${cfg.pollIntervalSec || 3}s`);
     el('account-meta').textContent = metaParts.join(' / ');
-    el('btn-upgrade-realtime').classList.toggle('hidden', Boolean(cfg.hasAppToken));
+  }
+
+  const noticeEl = el('account-auth-notice');
+  if (noticeEl) {
+    const msg = state.authNotice?.message || '';
+    noticeEl.textContent = msg;
+    noticeEl.classList.toggle('hidden', !msg);
   }
 
   const oauthWaiting =
     state.oauthStatus?.status === 'waiting' || state.oauthStatus?.status === 'exchanging';
-  const showBox = !isLoggedIn || state.showLoginWizard || oauthWaiting;
-  el('oauth-login-box').classList.toggle('hidden', !showBox);
-  el('btn-close-login-box').classList.toggle('hidden', !isLoggedIn);
-
-  const clientIdInput = el('set-oauth-client-id');
-  if (document.activeElement !== clientIdInput && !clientIdInput.value && cfg.oauthClientId) {
-    clientIdInput.value = cfg.oauthClientId;
-  }
-  el('mask-oauth-secret').textContent = cfg.hasOauthClientSecret
-    ? cfg.oauthClientSecretMasked
-    : '未配置';
-  el('oauth-redirect-hint').textContent = `回调地址：${cfg.oauthRedirectUri || 'http://localhost:29481/oauth/callback'}`;
-
+  el('oauth-login-box').classList.toggle('hidden', isLoggedIn && !oauthWaiting);
+  el('btn-oauth-login').classList.toggle('hidden', oauthWaiting);
   el('oauth-waiting-box').classList.toggle('hidden', !oauthWaiting);
   if (oauthWaiting) {
     el('oauth-waiting-text').textContent =
@@ -905,25 +889,7 @@ function populateSettingsForm() {
   el('settings-version-badge').textContent = `v${CLIENT_UI_VERSION}`;
 
   el('set-demo-mode').checked = Boolean(cfg.demoMode);
-  el('mask-user-token').textContent = cfg.hasUserToken ? cfg.userTokenMasked : '未配置';
-  el('mask-bot-token').textContent = cfg.hasBotToken ? cfg.botTokenMasked : '未配置';
-  el('mask-app-token').textContent = cfg.hasAppToken ? cfg.appTokenMasked : '未配置';
-  el('set-send-as').value = cfg.sendAs || 'auto';
-  el('set-poll-sec').value = String(cfg.pollIntervalSec || 5);
-  if (document.activeElement !== el('set-oauth-client-id')) {
-    el('set-oauth-client-id').value = cfg.oauthClientId || '';
-  }
-
-  if (cfg.demoMode) {
-    el('conn-summary-text').textContent = '连接与高级凭证（Demo 模式）';
-  } else {
-    el('conn-summary-text').textContent = cfg.hasAppToken
-      ? '连接与高级凭证（实时推送 xapp- 已配置）'
-      : '连接与高级凭证（标准轮询 / 可选升级 xapp-）';
-  }
-
-  const sendAsText = cfg.sendAs === 'user' ? '本人身份' : cfg.sendAs === 'bot' ? 'Bot' : '自动(本人优先)';
-  el('compat-summary-text').textContent = `高级兼容选项（身份: ${sendAsText} / 兜底 ${cfg.pollIntervalSec}s${cfg.hasBotToken ? ' / 含 xoxb-' : ''}）`;
+  el('set-poll-sec').value = String(cfg.pollIntervalSec || 3);
 
   renderAccountCard();
 
@@ -989,9 +955,10 @@ function renderWakeupLogs() {
 function readConfigValueByKey(cfg, key) {
   if (!cfg) return '';
   if (key === 'userToken') return cfg.hasUserToken ? cfg.userTokenMasked : '未配置';
-  if (key === 'botToken') return cfg.hasBotToken ? cfg.botTokenMasked : '未配置';
-  if (key === 'appToken') return cfg.hasAppToken ? cfg.appTokenMasked : '未配置';
-  if (key === 'oauthClientSecret') return cfg.hasOauthClientSecret ? cfg.oauthClientSecretMasked : '未配置';
+  if (key === 'refreshToken') return cfg.hasRefreshToken ? cfg.refreshTokenMasked : '未配置';
+  if (key === 'tokenExpiresAt') {
+    return cfg.tokenExpiresAt ? new Date(cfg.tokenExpiresAt).toLocaleString() : '无';
+  }
   if (key.startsWith('wakeup.')) {
     const sub = key.slice('wakeup.'.length);
     const val = cfg.wakeup?.[sub];
@@ -1843,14 +1810,13 @@ function bindEvents() {
         const status = res.oauthStatus?.status;
         if (status === 'succeeded') {
           stopOAuthPolling();
-          state.showLoginWizard = false;
           mergePayload(res);
           if (res.latestChannelTs && res.latestChannelTs !== '0') {
             state.paneBaselineTs = res.latestChannelTs;
           }
           renderAll();
           if (state.settingsOpen) populateSettingsForm();
-          showToast('Slack 浏览器登录成功');
+          showToast('Slack 一键登录成功');
         } else if (status === 'failed' || status === 'expired' || status === 'cancelled') {
           stopOAuthPolling();
           mergePayload(res);
@@ -1866,85 +1832,25 @@ function bindEvents() {
     }, 1500);
   }
 
-  function openSettings({ focusLogin = false } = {}) {
+  function openSettings() {
     state.capsOpen = false;
     el('capabilities-pane').classList.add('hidden');
     state.settingsOpen = true;
-    if (focusLogin) state.showLoginWizard = true;
     populateSettingsForm();
-    el('settings-conn-details').open = false;
     el('wake-advanced-details').open = false;
-    el('settings-compat-details').open = false;
     el('settings-pane').classList.remove('hidden');
     if (state.oauthStatus?.status === 'waiting' || state.oauthStatus?.status === 'exchanging') {
       startOAuthPolling();
     }
   }
 
-  el('btn-settings').addEventListener('click', () => openSettings());
-  el('btn-demo-login')?.addEventListener('click', () => openSettings({ focusLogin: true }));
-  el('btn-settings-close').addEventListener('click', () => {
-    state.settingsOpen = false;
-    el('settings-pane').classList.add('hidden');
-  });
-
-  el('btn-open-login-flow')?.addEventListener('click', () => {
-    state.showLoginWizard = true;
-    renderAccountCard();
-  });
-  el('btn-close-login-box')?.addEventListener('click', () => {
-    state.showLoginWizard = false;
-    renderAccountCard();
-  });
-  el('btn-upgrade-realtime')?.addEventListener('click', () => {
-    el('settings-conn-details').open = true;
-    el('set-app-token')?.focus();
-  });
-
-  async function ensureManifestMeta() {
-    if (!state.manifestCreateUrl || !state.manifestYaml) {
-      const meta = await callAppTool('app_get_oauth_meta', {}, { applyPayload: false });
-      if (meta) mergePayload(meta);
+  async function startOneClickOAuth() {
+    if (!state.settingsOpen) {
+      openSettings();
     }
-  }
-
-  el('btn-create-slack-app')?.addEventListener('click', async () => {
     try {
-      await ensureManifestMeta();
-      if (!state.manifestCreateUrl) {
-        showToast('未获取到 Manifest 链接');
-        return;
-      }
-      await openExternalUrl(state.manifestCreateUrl);
-    } catch (err) {
-      showToast(`打开失败: ${err.message}`);
-    }
-  });
-
-  el('btn-copy-manifest')?.addEventListener('click', async () => {
-    try {
-      await ensureManifestMeta();
-      const ok = await copyTextSafe(state.manifestYaml, '已复制纯用户 App Manifest');
-      if (!ok) showToast('复制失败，请检查剪贴板权限');
-    } catch (err) {
-      showToast(`获取失败: ${err.message}`);
-    }
-  });
-
-  el('btn-oauth-login')?.addEventListener('click', async () => {
-    const clientId = el('set-oauth-client-id').value.trim();
-    const clientSecret = el('set-oauth-client-secret').value.trim();
-    try {
-      const res = await callAppTool(
-        'app_start_oauth',
-        {
-          ...(clientId ? { clientId } : {}),
-          ...(clientSecret ? { clientSecret } : {}),
-        },
-        { applyPayload: false }
-      );
+      const res = await callAppTool('app_start_oauth', {}, { applyPayload: false });
       if (res) mergePayload(res);
-      el('set-oauth-client-secret').value = '';
       if (state.settingsOpen) populateSettingsForm();
       const authUrl = res?.oauthStatus?.authorizeUrl;
       if (authUrl) {
@@ -1954,6 +1860,15 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message);
     }
+  }
+
+  el('btn-settings').addEventListener('click', () => openSettings());
+  el('btn-demo-login')?.addEventListener('click', startOneClickOAuth);
+  el('btn-oauth-login')?.addEventListener('click', startOneClickOAuth);
+  el('btn-oauth-relogin')?.addEventListener('click', startOneClickOAuth);
+  el('btn-settings-close').addEventListener('click', () => {
+    state.settingsOpen = false;
+    el('settings-pane').classList.add('hidden');
   });
 
   el('btn-oauth-reopen')?.addEventListener('click', () => {
@@ -1983,10 +1898,9 @@ function bindEvents() {
   el('btn-sign-out')?.addEventListener('click', async () => {
     stopOAuthPolling();
     try {
-      state.showLoginWizard = true;
-      await callAppTool('app_sign_out', { clearAppToken: false });
+      await callAppTool('app_sign_out', {});
       populateSettingsForm();
-      el('settings-sync-msg').textContent = '已退出当前 Slack 账号，已保留 App 凭据方便再次一键登录。';
+      el('settings-sync-msg').textContent = '已退出当前 Slack 账号，可随时再次一键登录。';
       showToast('已退出登录');
     } catch (err) {
       showToast(`退出失败: ${err.message}`);
@@ -2030,8 +1944,7 @@ function bindEvents() {
     const cooldownSec = rawCooldown === '' ? 0 : Math.max(0, Number(rawCooldown));
     const patch = {
       demoMode: el('set-demo-mode').checked,
-      sendAs: el('set-send-as').value,
-      pollIntervalSec: Number(el('set-poll-sec').value || 5),
+      pollIntervalSec: Number(el('set-poll-sec').value || 3),
       wakeup: {
         enabled: el('set-wake-enabled').checked,
         mode,
@@ -2045,23 +1958,9 @@ function bindEvents() {
         cooldownSec,
       },
     };
-    const uTok = el('set-user-token').value.trim();
-    const bTok = el('set-bot-token').value.trim();
-    const aTok = el('set-app-token').value.trim();
-    const cId = el('set-oauth-client-id').value.trim();
-    const cSec = el('set-oauth-client-secret').value.trim();
-    patch.oauthClientId = cId;
-    if (uTok) patch.userToken = uTok;
-    if (bTok) patch.botToken = bTok;
-    if (aTok) patch.appToken = aTok;
-    if (cSec) patch.oauthClientSecret = cSec;
 
     try {
       const res = await callAppTool('app_save_settings', patch);
-      el('set-user-token').value = '';
-      el('set-bot-token').value = '';
-      el('set-app-token').value = '';
-      el('set-oauth-client-secret').value = '';
       populateSettingsForm();
       el('settings-sync-msg').textContent = res?.syncError
         ? `配置已保存，但 Slack 同步报错：${res.syncError}`
@@ -2069,22 +1968,6 @@ function bindEvents() {
       showToast('设置已保存');
     } catch (err) {
       el('settings-sync-msg').textContent = `保存失败: ${err.message}`;
-    }
-  });
-
-  el('btn-clear-tokens').addEventListener('click', async () => {
-    try {
-      await callAppTool('app_save_settings', {
-        clearUserToken: true,
-        clearBotToken: true,
-        clearAppToken: true,
-        demoMode: true,
-      });
-      populateSettingsForm();
-      el('settings-sync-msg').textContent = '已清除所有本地 Token 并切回 Demo 模式。';
-      showToast('已清除 Token');
-    } catch (err) {
-      showToast(err.message);
     }
   });
 

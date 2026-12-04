@@ -4,15 +4,11 @@ import { getConfigPath, getDataDir } from './paths.mjs';
 
 export const DEFAULT_CONFIG = {
   userToken: '',
-  botToken: '',
-  appToken: '',
-  oauthClientId: '',
-  oauthClientSecret: '',
-  oauthPort: 29481,
+  refreshToken: '',
+  tokenExpiresAt: 0,
   teamName: '',
-  sendAs: 'auto', // 'auto' | 'user' | 'bot'
   demoMode: true,
-  pollIntervalSec: 5,
+  pollIntervalSec: 3,
   wakeup: {
     enabled: false,
     mode: 'active-pane', // 'active-pane' | 'send-message' | 'new-conversation'
@@ -39,12 +35,10 @@ function clampCooldown(val) {
   return Math.max(0, Math.min(3600, Math.round(num)));
 }
 
-function clampOauthPort(val) {
+function clampTokenExpiresAt(val) {
   const num = Number(val);
-  if (!Number.isFinite(num)) return DEFAULT_CONFIG.oauthPort;
-  const rounded = Math.round(num);
-  if (rounded < 1024 || rounded > 65535) return DEFAULT_CONFIG.oauthPort;
-  return rounded;
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
 }
 
 function normalizeKeywords(input) {
@@ -67,30 +61,22 @@ function normalizeKeywords(input) {
 function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const srcWakeup = src.wakeup && typeof src.wakeup === 'object' ? src.wakeup : {};
-  const sendAs = ['auto', 'user', 'bot'].includes(src.sendAs) ? src.sendAs : 'auto';
   const wakeupMode = ['active-pane', 'new-conversation', 'send-message'].includes(srcWakeup.mode)
     ? srcWakeup.mode
     : 'active-pane';
 
   const userToken = typeof src.userToken === 'string' ? src.userToken.trim() : '';
-  const botToken = typeof src.botToken === 'string' ? src.botToken.trim() : '';
-  const appToken = typeof src.appToken === 'string' ? src.appToken.trim() : '';
-  const oauthClientId = typeof src.oauthClientId === 'string' ? src.oauthClientId.trim() : '';
-  const oauthClientSecret = typeof src.oauthClientSecret === 'string' ? src.oauthClientSecret.trim() : '';
+  const refreshToken = typeof src.refreshToken === 'string' ? src.refreshToken.trim() : '';
+  const tokenExpiresAt = clampTokenExpiresAt(src.tokenExpiresAt);
   const teamName = typeof src.teamName === 'string' ? src.teamName.trim() : '';
 
-  const hasAnyToken = Boolean(userToken || botToken || appToken);
-  const demoMode = typeof src.demoMode === 'boolean' ? src.demoMode : !hasAnyToken;
+  const demoMode = typeof src.demoMode === 'boolean' ? src.demoMode : !Boolean(userToken);
 
   return {
     userToken,
-    botToken,
-    appToken,
-    oauthClientId,
-    oauthClientSecret,
-    oauthPort: clampOauthPort(src.oauthPort),
+    refreshToken,
+    tokenExpiresAt,
     teamName,
-    sendAs,
     demoMode,
     pollIntervalSec: clampPollInterval(src.pollIntervalSec),
     wakeup: {
@@ -144,22 +130,13 @@ export const CONFIG_SCHEMA_DOCS = [
     description: 'Enable local Demo mode with simulated Slack channels and messages.',
   },
   {
-    key: 'sendAs',
-    type: 'enum(auto|user|bot)',
-    default: 'auto',
-    env: 'SLACK_SEND_AS',
-    secret: false,
-    editableByModel: true,
-    description: 'Default sender identity when posting messages to Slack (recommended: user or auto).',
-  },
-  {
     key: 'pollIntervalSec',
     type: 'integer(3..60)',
-    default: 5,
+    default: 3,
     env: 'SLACK_POLL_INTERVAL_SEC',
     secret: false,
     editableByModel: true,
-    description: 'Fallback polling interval in seconds for User Token (slows down to >=15s safety net while user Socket Mode is connected).',
+    description: 'Pure-user polling interval in seconds for active Slack channels and DMs (3-60).',
   },
   {
     key: 'wakeup.enabled',
@@ -253,57 +230,30 @@ export const CONFIG_SCHEMA_DOCS = [
   },
   {
     key: 'userToken',
-    type: 'secret(xoxp-)',
+    type: 'secret(xoxp-/xoxe.xoxp-)',
     default: '',
     env: 'SLACK_USER_TOKEN',
     secret: true,
     editableByModel: false,
-    description: 'Primary Slack User OAuth Token (xoxp-) for logged-in user reads/writes and user_events real-time Socket Mode push (with xapp-).',
+    description: 'Primary Slack User OAuth Token obtained via one-click PKCE browser sign-in (auto-refreshed on rotation).',
   },
   {
-    key: 'botToken',
-    type: 'secret(xoxb-)',
+    key: 'refreshToken',
+    type: 'secret(xoxe-)',
     default: '',
-    env: 'SLACK_BOT_TOKEN',
+    env: 'SLACK_REFRESH_TOKEN',
     secret: true,
     editableByModel: false,
-    description: 'Optional Slack Bot User OAuth Token (xoxb-) — unnecessary in pure user-identity Socket Mode (xoxp- + xapp- + user_events).',
+    description: 'Single-use rotating Slack refresh token (valid up to 30 days under PKCE; never exposed to the model).',
   },
   {
-    key: 'appToken',
-    type: 'secret(xapp-)',
-    default: '',
-    env: 'SLACK_APP_TOKEN',
-    secret: true,
-    editableByModel: false,
-    description: 'Slack App-Level Token (xapp-, connections:write) for real-time Socket Mode WebSocket push (supports pure user_events with xoxp-).',
-  },
-  {
-    key: 'oauthClientId',
-    type: 'string',
-    default: '',
-    env: 'SLACK_OAUTH_CLIENT_ID',
+    key: 'tokenExpiresAt',
+    type: 'number',
+    default: 0,
+    env: 'SLACK_TOKEN_EXPIRES_AT',
     secret: false,
     editableByModel: false,
-    description: 'Slack App Client ID used for guided local browser OAuth 2.0 user sign-in.',
-  },
-  {
-    key: 'oauthClientSecret',
-    type: 'secret',
-    default: '',
-    env: 'SLACK_OAUTH_CLIENT_SECRET',
-    secret: true,
-    editableByModel: false,
-    description: 'Slack App Client Secret for local OAuth code exchange (never exposed to the model).',
-  },
-  {
-    key: 'oauthPort',
-    type: 'integer(1024..65535)',
-    default: 29481,
-    env: 'SLACK_OAUTH_PORT',
-    secret: false,
-    editableByModel: false,
-    description: 'Localhost loopback HTTP callback port for Slack OAuth 2.0 redirect.',
+    description: 'Epoch timestamp in milliseconds when the current rotating Slack User Token expires (0 if non-rotating).',
   },
 ];
 
@@ -318,14 +268,10 @@ function parseEnvBool(raw) {
 export function loadConfig() {
   const stored = loadStoredConfig();
   const envUser = process.env.SLACK_USER_TOKEN?.trim();
-  const envBot = process.env.SLACK_BOT_TOKEN?.trim();
-  const envApp = process.env.SLACK_APP_TOKEN?.trim();
-  const envClientId = process.env.SLACK_OAUTH_CLIENT_ID?.trim();
-  const envClientSecret = process.env.SLACK_OAUTH_CLIENT_SECRET?.trim();
-  const envOauthPort = process.env.SLACK_OAUTH_PORT?.trim();
+  const envRefresh = process.env.SLACK_REFRESH_TOKEN?.trim();
+  const envExpiresAt = process.env.SLACK_TOKEN_EXPIRES_AT?.trim();
 
   const envDemoMode = parseEnvBool(process.env.SLACK_DEMO_MODE);
-  const envSendAs = process.env.SLACK_SEND_AS?.trim();
   const envPollInterval = process.env.SLACK_POLL_INTERVAL_SEC?.trim();
   const envWakeEnabled = parseEnvBool(process.env.SLACK_WAKEUP_ENABLED);
   const envWakeMode = process.env.SLACK_WAKEUP_MODE?.trim();
@@ -341,22 +287,20 @@ export function loadConfig() {
   let demoMode = stored.demoMode;
   if (envDemoMode !== undefined) {
     demoMode = envDemoMode;
-  } else if ((envUser || envBot || envApp) && !fs.existsSync(getConfigPath())) {
+  } else if (envUser && !fs.existsSync(getConfigPath())) {
     demoMode = false;
   }
 
   return normalizeConfig({
     ...stored,
     userToken: envUser || stored.userToken,
-    botToken: envBot || stored.botToken,
-    appToken: envApp || stored.appToken,
-    oauthClientId: envClientId || stored.oauthClientId,
-    oauthClientSecret: envClientSecret || stored.oauthClientSecret,
-    oauthPort: envOauthPort !== undefined && envOauthPort !== '' ? Number(envOauthPort) : stored.oauthPort,
+    refreshToken: envRefresh || stored.refreshToken,
+    tokenExpiresAt:
+      envExpiresAt !== undefined && envExpiresAt !== '' ? Number(envExpiresAt) : stored.tokenExpiresAt,
     teamName: stored.teamName,
     demoMode,
-    sendAs: envSendAs || stored.sendAs,
-    pollIntervalSec: envPollInterval !== undefined && envPollInterval !== '' ? Number(envPollInterval) : stored.pollIntervalSec,
+    pollIntervalSec:
+      envPollInterval !== undefined && envPollInterval !== '' ? Number(envPollInterval) : stored.pollIntervalSec,
     wakeup: {
       ...stored.wakeup,
       enabled: envWakeEnabled !== undefined ? envWakeEnabled : stored.wakeup.enabled,
@@ -380,33 +324,27 @@ export function saveConfig(patch) {
   const p = patch && typeof patch === 'object' ? patch : {};
 
   let nextUserToken = current.userToken;
-  if (p.clearUserToken === true) nextUserToken = '';
-  else if (typeof p.userToken === 'string' && p.userToken.trim()) nextUserToken = p.userToken.trim();
+  let nextRefreshToken = current.refreshToken;
+  let nextTokenExpiresAt = current.tokenExpiresAt;
 
-  let nextBotToken = current.botToken;
-  if (p.clearBotToken === true) nextBotToken = '';
-  else if (typeof p.botToken === 'string' && p.botToken.trim()) nextBotToken = p.botToken.trim();
-
-  let nextAppToken = current.appToken;
-  if (p.clearAppToken === true) nextAppToken = '';
-  else if (typeof p.appToken === 'string' && p.appToken.trim()) nextAppToken = p.appToken.trim();
-
-  let nextOauthClientId = current.oauthClientId;
-  if (typeof p.oauthClientId === 'string') nextOauthClientId = p.oauthClientId.trim();
-
-  let nextOauthClientSecret = current.oauthClientSecret;
-  if (p.clearOauthClientSecret === true) nextOauthClientSecret = '';
-  else if (typeof p.oauthClientSecret === 'string' && p.oauthClientSecret.trim()) {
-    nextOauthClientSecret = p.oauthClientSecret.trim();
+  if (p.clearUserToken === true) {
+    nextUserToken = '';
+    nextRefreshToken = '';
+    nextTokenExpiresAt = 0;
+  } else {
+    if (typeof p.userToken === 'string' && p.userToken.trim()) {
+      nextUserToken = p.userToken.trim();
+    }
+    if (typeof p.refreshToken === 'string') {
+      nextRefreshToken = p.refreshToken.trim();
+    }
+    if (p.tokenExpiresAt !== undefined) {
+      nextTokenExpiresAt = clampTokenExpiresAt(p.tokenExpiresAt);
+    }
   }
 
   const nextTeamName = typeof p.teamName === 'string' ? p.teamName.trim() : current.teamName;
-
-  const tokensAddedNow = Boolean(
-    (typeof p.userToken === 'string' && p.userToken.trim()) ||
-      (typeof p.botToken === 'string' && p.botToken.trim()) ||
-      (typeof p.appToken === 'string' && p.appToken.trim())
-  );
+  const tokensAddedNow = Boolean(typeof p.userToken === 'string' && p.userToken.trim());
 
   let nextDemoMode = current.demoMode;
   if (typeof p.demoMode === 'boolean') {
@@ -418,13 +356,9 @@ export function saveConfig(patch) {
   const next = normalizeConfig({
     ...current,
     userToken: nextUserToken,
-    botToken: nextBotToken,
-    appToken: nextAppToken,
-    oauthClientId: nextOauthClientId,
-    oauthClientSecret: nextOauthClientSecret,
-    oauthPort: p.oauthPort ?? current.oauthPort,
+    refreshToken: nextRefreshToken,
+    tokenExpiresAt: nextTokenExpiresAt,
     teamName: nextTeamName,
-    sendAs: p.sendAs ?? current.sendAs,
     demoMode: nextDemoMode,
     pollIntervalSec: p.pollIntervalSec ?? current.pollIntervalSec,
     wakeup: {
@@ -452,19 +386,11 @@ export function maskToken(token) {
 export function getSafeConfigSummary(cfg = loadConfig()) {
   return {
     hasUserToken: Boolean(cfg.userToken),
-    hasBotToken: Boolean(cfg.botToken),
-    hasAppToken: Boolean(cfg.appToken),
     userTokenMasked: maskToken(cfg.userToken),
-    botTokenMasked: maskToken(cfg.botToken),
-    appTokenMasked: maskToken(cfg.appToken),
-    oauthClientId: cfg.oauthClientId,
-    hasOauthClientId: Boolean(cfg.oauthClientId),
-    hasOauthClientSecret: Boolean(cfg.oauthClientSecret),
-    oauthClientSecretMasked: maskToken(cfg.oauthClientSecret),
-    oauthPort: cfg.oauthPort,
-    oauthRedirectUri: `http://localhost:${cfg.oauthPort}/oauth/callback`,
+    hasRefreshToken: Boolean(cfg.refreshToken),
+    refreshTokenMasked: maskToken(cfg.refreshToken),
+    tokenExpiresAt: cfg.tokenExpiresAt,
     teamName: cfg.teamName,
-    sendAs: cfg.sendAs,
     demoMode: cfg.demoMode,
     pollIntervalSec: cfg.pollIntervalSec,
     wakeup: {

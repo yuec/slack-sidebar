@@ -182,12 +182,20 @@ test('MCP stdio server full protocol, metadata, tools, resources, and secret hyg
     });
     assert.equal(simRes.structuredContent.injected.text, '@you urgent test');
 
-    // Save secret tokens via app-only tool and verify mode 0600 & zero token leakage in model-visible tool
+    // Save secret tokens via config store (mode 0600) and verify zero token leakage in model-visible tools
     const secretToken = 'xoxp-secret-smoke-1234567890-abcdef';
+    const secretRefresh = 'xoxe-mock-refresh-smoke-abcdef123456';
+    process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+    const { saveConfig } = await import('../src/shared/config.mjs');
+    saveConfig({
+      userToken: secretToken,
+      refreshToken: secretRefresh,
+      tokenExpiresAt: Date.now() + 43200 * 1000,
+      demoMode: true,
+    });
     await rpc.request('tools/call', {
       name: 'app_save_settings',
       arguments: {
-        userToken: secretToken,
         demoMode: true,
         wakeup: { enabled: true, triggerKeywords: ['urgent'] },
       },
@@ -198,25 +206,29 @@ test('MCP stdio server full protocol, metadata, tools, resources, and secret hyg
 
     const statusRes = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
     const statusJson = JSON.stringify(statusRes);
-    assert.ok(!statusJson.includes(secretToken), 'raw token must NEVER appear in model-visible tool output');
+    assert.ok(!statusJson.includes(secretToken), 'raw userToken must NEVER appear in model-visible tool output');
+    assert.ok(!statusJson.includes(secretRefresh), 'raw refreshToken must NEVER appear in model-visible tool output');
     assert.equal(statusRes.structuredContent.config.hasUserToken, true);
+    assert.equal(statusRes.structuredContent.config.hasRefreshToken, true);
 
     // Inspect config & capabilities via slack_get_config + slack://config
     const getCfgRes = await rpc.request('tools/call', { name: 'slack_get_config', arguments: {} });
     assert.ok(!JSON.stringify(getCfgRes).includes(secretToken));
+    assert.ok(!JSON.stringify(getCfgRes).includes(secretRefresh));
     assert.ok(getCfgRes.structuredContent.schema.length >= 13);
     assert.ok(getCfgRes.structuredContent.capabilities.tools.some((t) => t.name === 'slack_update_config'));
 
     const cfgResource = await rpc.request('resources/read', { uri: 'slack://config' });
     const cfgResJson = JSON.parse(cfgResource.contents[0].text);
     assert.ok(!cfgResource.contents[0].text.includes(secretToken));
+    assert.ok(!cfgResource.contents[0].text.includes(secretRefresh));
     assert.equal(cfgResJson.config.values.hasUserToken, true);
+    assert.equal(cfgResJson.config.values.hasRefreshToken, true);
 
-    // Update non-secret config via slack_update_config (must preserve existing secretToken)
+    // Update non-secret config via slack_update_config (must preserve existing secret tokens)
     const updCfgRes = await rpc.request('tools/call', {
       name: 'slack_update_config',
       arguments: {
-        sendAs: 'bot',
         pollIntervalSec: 12,
         wakeup: {
           enabled: false,
@@ -225,14 +237,15 @@ test('MCP stdio server full protocol, metadata, tools, resources, and secret hyg
         },
       },
     });
-    assert.equal(updCfgRes.structuredContent.config.sendAs, 'bot');
     assert.equal(updCfgRes.structuredContent.config.pollIntervalSec, 12);
     assert.equal(updCfgRes.structuredContent.config.wakeup.enabled, false);
     assert.deepEqual(updCfgRes.structuredContent.config.wakeup.triggerKeywords, ['p0', 'outage']);
     assert.equal(updCfgRes.structuredContent.config.wakeup.watchedChannelsOnly, true);
     assert.equal(updCfgRes.structuredContent.config.hasUserToken, true);
+    assert.equal(updCfgRes.structuredContent.config.hasRefreshToken, true);
     const storedDiskCfg = JSON.parse(fs.readFileSync(path.join(tmpData, 'config.json'), 'utf8'));
     assert.equal(storedDiskCfg.userToken, secretToken, 'slack_update_config must preserve existing tokens');
+    assert.equal(storedDiskCfg.refreshToken, secretRefresh, 'slack_update_config must preserve refreshToken');
 
     // Toggle channel watched flag via slack_set_watch_channel
     const watchRes = await rpc.request('tools/call', {
@@ -246,6 +259,7 @@ test('MCP stdio server full protocol, metadata, tools, resources, and secret hyg
   } finally {
     child.kill('SIGTERM');
     await new Promise((resolve) => child.once('exit', resolve));
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
@@ -290,11 +304,11 @@ console.log('mock-conv-123');
     const selfRes = await maybeWakeAgent(db, cfg, {
       channel_id: 'C_WATCH',
       ts: '200.001',
-      user_id: 'UBOT_1',
-      user_name: 'Bot',
-      text: '@bot urgent self',
-      source: 'socket',
-    }, { botUserId: 'UBOT_1' });
+      user_id: 'U_SELF',
+      user_name: 'Self',
+      text: '@alice urgent self',
+      source: 'poll',
+    }, { selfUserId: 'U_SELF' });
     assert.equal(selfRes.triggered, false);
 
     // 2. Shell metacharacters must be passed literally via execFile argv, never executed
@@ -305,8 +319,8 @@ console.log('mock-conv-123');
       user_id: 'U_ALICE',
       user_name: 'Alice',
       text: payloadText,
-      source: 'socket',
-    }, { botUserId: 'UBOT_1' });
+      source: 'poll',
+    }, { selfUserId: 'U_SELF' });
     assert.equal(wake1.triggered, true);
     assert.equal(fs.existsSync(tmpMarker), false, 'Shell injection marker must NOT exist');
 
@@ -317,8 +331,8 @@ console.log('mock-conv-123');
       user_id: 'U_ALICE',
       user_name: 'Alice',
       text: payloadText,
-      source: 'socket',
-    }, { botUserId: 'UBOT_1' });
+      source: 'poll',
+    }, { selfUserId: 'U_SELF' });
     assert.equal(wakeDup.triggered, false);
     assert.equal(wakeDup.reason, 'already_processed');
 
@@ -377,7 +391,6 @@ test('Non-secret env var overrides apply in loadConfig without overwriting disk'
   process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
   process.env.SLACK_POLL_INTERVAL_SEC = '15';
   process.env.SLACK_WAKEUP_ENABLED = 'true';
-  process.env.SLACK_SEND_AS = 'bot';
   process.env.SLACK_WAKEUP_KEYWORDS = 'sev1, 紧急告警';
 
   try {
@@ -385,14 +398,12 @@ test('Non-secret env var overrides apply in loadConfig without overwriting disk'
     const cfg = loadConfig();
     assert.equal(cfg.pollIntervalSec, 15);
     assert.equal(cfg.wakeup.enabled, true);
-    assert.equal(cfg.sendAs, 'bot');
     assert.deepEqual(cfg.wakeup.triggerKeywords, ['sev1', '紧急告警']);
     assert.equal(fs.existsSync(path.join(tmpData, 'config.json')), false);
   } finally {
     delete process.env.SLACK_SIDEBAR_DATA_DIR;
     delete process.env.SLACK_POLL_INTERVAL_SEC;
     delete process.env.SLACK_WAKEUP_ENABLED;
-    delete process.env.SLACK_SEND_AS;
     delete process.env.SLACK_WAKEUP_KEYWORDS;
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
@@ -656,8 +667,31 @@ test('Username rename propagates to cached message authors, thread @mentions, DM
   const tmpData = makeTempDir('slack-sidebar-rename-');
   process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
   const { openDatabase } = await import('../src/shared/db.mjs');
-  const { handleSocketUserChangeEvent } = await import('../src/shared/slack-api.mjs');
+  const { syncWorkspaceUsers } = await import('../src/shared/slack-api.mjs');
   const db = openDatabase();
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('users.list')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          members: [
+            {
+              id: 'U_RENAME',
+              name: 'oldhandle',
+              real_name: 'NewName',
+              profile: { display_name: 'NewName' },
+              is_bot: false,
+            },
+          ],
+          response_metadata: { next_cursor: '' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL in rename test: ${url}`);
+  };
 
   try {
     db.upsertUsers([
@@ -693,16 +727,9 @@ test('Username rename propagates to cached message authors, thread @mentions, DM
     ]);
 
     const seqBefore = db.getSyncSeq();
-    const res = handleSocketUserChangeEvent(db, {
-      id: 'U_RENAME',
-      name: 'oldhandle',
-      real_name: 'NewName',
-      profile: { display_name: 'NewName' },
-      is_bot: false,
-    });
+    const res = await syncWorkspaceUsers(db, { demoMode: false, userToken: 'xoxp-mock-rename' });
 
-    assert.equal(res.renamed, true);
-    assert.equal(res.selfUpdated, true);
+    assert.equal(res.changed.length, 1);
     assert.ok(db.getSyncSeq() > seqBefore, 'syncSeq must bump on rename propagation');
 
     const topMsgs = db.listMessages('C_DEV');
@@ -724,6 +751,7 @@ test('Username rename propagates to cached message authors, thread @mentions, DM
     const healed = db.listThreadMessages('C_DEV', '500.001');
     assert.equal(healed[1].text, '@NewName check this thread');
   } finally {
+    globalThis.fetch = origFetch;
     db.close();
     fs.rmSync(tmpData, { recursive: true, force: true });
     delete process.env.SLACK_SIDEBAR_DATA_DIR;
@@ -971,18 +999,16 @@ console.log('ok');
   }
 });
 
-test('v1.10.0 exposes pluginVersion across polls, IME guard & quote/recall UI markers, and persists empty keywords / 0 cooldown', async () => {
+test('v2.0.0 exposes pluginVersion across polls, zero-setup one-click login & quote/recall UI markers, and persists empty keywords / 0 cooldown', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
   const expectedVersion = manifest.version;
-  assert.equal(expectedVersion, '1.10.0');
+  assert.equal(expectedVersion, '2.0.0');
 
   const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
   assert.ok(html.includes('version-banner'));
   assert.ok(html.includes('wake-send-msg-fields'));
   assert.ok(html.includes('wake-bg-scope-fields'));
   assert.ok(html.includes('wake-advanced-details'));
-  assert.ok(html.includes('settings-conn-details'));
-  assert.ok(html.includes('settings-compat-details'));
   assert.ok(html.includes('wake-self-identity-pill'));
   assert.ok(html.includes('set-wake-dm'));
   assert.ok(html.includes('set-wake-all'));
@@ -998,7 +1024,8 @@ test('v1.10.0 exposes pluginVersion across polls, IME guard & quote/recall UI ma
   assert.ok(html.includes('app_sync_thread'));
   assert.ok(html.includes('settings-account-card'));
   assert.ok(html.includes('btn-oauth-login'));
-  assert.ok(html.includes('btn-create-slack-app'));
+  assert.ok(html.includes('btn-oauth-relogin'));
+  assert.ok(html.includes('account-auth-notice'));
   assert.ok(html.includes('btn-sign-out'));
   assert.ok(html.includes('oauth-waiting-box'));
   assert.ok(html.includes('composer-mention-menu'));
@@ -1010,6 +1037,14 @@ test('v1.10.0 exposes pluginVersion across polls, IME guard & quote/recall UI ma
   assert.ok(html.includes('thread-quote-bar'));
   assert.ok(html.includes('app_delete_message'));
   assert.ok(html.includes(expectedVersion));
+  assert.equal(html.includes('set-oauth-client-id'), false);
+  assert.equal(html.includes('set-oauth-client-secret'), false);
+  assert.equal(html.includes('set-app-token'), false);
+  assert.equal(html.includes('set-bot-token'), false);
+  assert.equal(html.includes('set-send-as'), false);
+  assert.equal(html.includes('btn-create-slack-app'), false);
+  assert.equal(html.includes('settings-conn-details'), false);
+  assert.equal(html.includes('settings-compat-details'), false);
   assert.equal(html.includes('set-wake-mention'), false);
   assert.equal(html.includes('set-wake-auto-ack'), false);
   assert.equal(html.includes('set-wake-reply-lifecycle'), false);
@@ -1077,98 +1112,22 @@ test('v1.10.0 exposes pluginVersion across polls, IME guard & quote/recall UI ma
   }
 });
 
-test('Pure user-identity Socket Mode handles user_events, selfUserId filtering, thread reply_count, and manifest user_events', async () => {
-  const tmpData = makeTempDir('slack-sidebar-user-socket-');
-  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
-  const { openDatabase } = await import('../src/shared/db.mjs');
-  const { handleSocketMessageEvent } = await import('../src/shared/slack-api.mjs');
-  const db = openDatabase();
+test('GitHub Pages callback bridge and PKCE public Slack App manifest match v2.0.0 contract', () => {
+  const callbackPath = path.join(PLUGIN_ROOT, 'docs', 'oauth-callback.html');
+  assert.ok(fs.existsSync(callbackPath), 'docs/oauth-callback.html must exist');
+  const bridgeHtml = fs.readFileSync(callbackPath, 'utf8');
+  assert.ok(bridgeHtml.includes('127.0.0.1'));
+  assert.ok(bridgeHtml.includes('/oauth/callback'));
+  assert.ok(bridgeHtml.includes('[a-f0-9]{16,128}'));
+  assert.ok(bridgeHtml.includes('window.location.replace'));
 
-  try {
-    db.upsertUsers([
-      { id: 'U_SELF', name: 'alice', display_name: 'alice', is_bot: false },
-      { id: 'U_ANDY', name: 'andy', display_name: 'Andy', is_bot: false },
-    ]);
-    db.upsertChannels([
-      { id: 'C_DEV', name: 'dev-channel', kind: 'public_channel', unread_count: 0, last_ts: '100.000' },
-    ]);
-    // Set another channel active so C_DEV is inactive
-    db.setActiveView('C_OTHER', null);
-
-    // Pure user config without botToken or userToken (cached users used)
-    const cfg = { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' };
-
-    // 1. Incoming top-level message from U_ANDY
-    const res1 = await handleSocketMessageEvent(
-      db,
-      cfg,
-      { channel: 'C_DEV', ts: '100.001', user: 'U_ANDY', text: '<@U_SELF> hello' },
-      { selfUserId: 'U_SELF' }
-    );
-    assert.equal(res1.inserted, true);
-    assert.equal(res1.isFromSelf, false);
-    assert.equal(res1.msg.source, 'socket');
-    assert.equal(db.getChannel('C_DEV').unread_count, 1);
-    assert.equal(db.getLatestChannelTs('C_DEV'), '100.001');
-
-    // 2. Incoming thread reply from U_ANDY -> bumps parent reply_count
-    const res2 = await handleSocketMessageEvent(
-      db,
-      cfg,
-      {
-        channel: 'C_DEV',
-        ts: '100.002',
-        thread_ts: '100.001',
-        user: 'U_ANDY',
-        text: '<@U_SELF> follow-up',
-      },
-      { selfUserId: 'U_SELF' }
-    );
-    assert.equal(res2.inserted, true);
-    assert.equal(res2.isFromSelf, false);
-    assert.equal(db.getMessage('C_DEV', '100.001').reply_count, 1);
-    assert.equal(db.getChannel('C_DEV').unread_count, 2);
-
-    // 3. Self-authored message from Slack Desktop (U_SELF) -> source='sent', no unread increment, no baseline jump
-    const res3 = await handleSocketMessageEvent(
-      db,
-      cfg,
-      { channel: 'C_DEV', ts: '100.003', thread_ts: '100.001', user: 'U_SELF', text: '收到，我看下' },
-      { selfUserId: 'U_SELF' }
-    );
-    assert.equal(res3.inserted, true);
-    assert.equal(res3.isFromSelf, true);
-    assert.equal(res3.msg.source, 'sent');
-    assert.equal(db.getChannel('C_DEV').unread_count, 2);
-    assert.equal(db.getLatestChannelTs('C_DEV'), '100.002');
-    assert.equal(db.getMessage('C_DEV', '100.001').reply_count, 2);
-
-    // 4. Metadata-only & system subtypes return null
-    for (const subtype of ['message_replied', 'message_changed', 'message_deleted', 'channel_join', 'channel_leave']) {
-      const skipped = await handleSocketMessageEvent(
-        db,
-        cfg,
-        { channel: 'C_DEV', ts: '100.004', subtype, user: 'U_ANDY', text: 'meta' },
-        { selfUserId: 'U_SELF' }
-      );
-      assert.equal(skipped, null, `subtype ${subtype} must be ignored`);
-    }
-
-    // 5. Verify manifest defines pure user_events + redirect_urls without bot_user/bot_events
-    const manifestYaml = fs.readFileSync(path.join(PLUGIN_ROOT, 'slack-app-manifest.yaml'), 'utf8');
-    assert.ok(manifestYaml.includes('user_events:'));
-    assert.ok(manifestYaml.includes('redirect_urls:'));
-    assert.ok(manifestYaml.includes('http://localhost:29481/oauth/callback'));
-    assert.equal(manifestYaml.includes('bot_events:'), false);
-    assert.equal(manifestYaml.includes('bot_user:'), false);
-    for (const ev of ['message.channels', 'message.groups', 'message.im', 'message.mpim', 'user_change']) {
-      assert.ok(manifestYaml.includes(ev), `manifest must subscribe to ${ev}`);
-    }
-  } finally {
-    db.close();
-    fs.rmSync(tmpData, { recursive: true, force: true });
-    delete process.env.SLACK_SIDEBAR_DATA_DIR;
-  }
+  const manifestYaml = fs.readFileSync(path.join(PLUGIN_ROOT, 'slack-app-manifest.yaml'), 'utf8');
+  assert.ok(manifestYaml.includes('pkce_enabled: true'));
+  assert.ok(manifestYaml.includes('token_rotation_enabled: true'));
+  assert.ok(manifestYaml.includes('socket_mode_enabled: false'));
+  assert.ok(manifestYaml.includes('https://yuec.github.io/slack-sidebar/oauth-callback.html'));
+  assert.equal(manifestYaml.includes('bot_events:'), false);
+  assert.equal(manifestYaml.includes('bot_user:'), false);
 });
 
 test('v1.6.0 supports DM & all-messages triggers, ignores watchedChannelsOnly in active-pane, preserves cooldown 0, and clears wakeup logs', async () => {
@@ -1434,31 +1393,47 @@ test('v1.7.0 app_select_view returns cached thread immediately, app_sync_thread 
   }
 });
 
-test('v1.8.0 local OAuth flow, manifest URL builder, state verification, and app_sign_out secret hygiene', async () => {
+test('v2.0.0 PKCE OAuth flow, rotating token auto-refresh with SQLite lock, token_expired retry, and zero-arg MCP sign-in/out', async () => {
   const {
-    buildManifestCreateUrl,
+    PUBLIC_OAUTH_REDIRECT_URI,
+    PUBLIC_SLACK_CLIENT_ID,
     buildSlackAuthorizeUrl,
     createOAuthSessionManager,
-    readManifestYaml,
+    ensureFreshUserToken,
+    generatePkcePair,
+    refreshSlackUserToken,
   } = await import('../src/shared/oauth.mjs');
+  const { saveConfig, loadConfig } = await import('../src/shared/config.mjs');
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { postMessage } = await import('../src/shared/slack-api.mjs');
 
-  const yaml = readManifestYaml(PLUGIN_ROOT);
-  const createUrl = buildManifestCreateUrl(yaml);
-  assert.ok(createUrl.startsWith('https://api.slack.com/apps?new_app=1&manifest_yaml='));
+  assert.equal(PUBLIC_SLACK_CLIENT_ID, '12783570504215.12800166108594');
+  assert.equal(PUBLIC_OAUTH_REDIRECT_URI, 'https://yuec.github.io/slack-sidebar/oauth-callback.html');
+
+  const pkce = generatePkcePair();
+  assert.ok(pkce.codeVerifier.length >= 43);
+  assert.ok(pkce.codeChallenge.length >= 40);
+  assert.equal(pkce.codeChallengeMethod, 'S256');
 
   const authUrl = buildSlackAuthorizeUrl({
-    clientId: 'client-123',
-    redirectUri: 'http://localhost:29481/oauth/callback',
-    state: 'state-xyz',
+    clientId: PUBLIC_SLACK_CLIENT_ID,
+    redirectUri: PUBLIC_OAUTH_REDIRECT_URI,
+    state: 'deadbeef12345678.29481',
+    codeChallenge: pkce.codeChallenge,
+    codeChallengeMethod: pkce.codeChallengeMethod,
   });
   const parsedAuth = new URL(authUrl);
-  assert.equal(parsedAuth.searchParams.get('client_id'), 'client-123');
+  assert.equal(parsedAuth.searchParams.get('client_id'), PUBLIC_SLACK_CLIENT_ID);
+  assert.equal(parsedAuth.searchParams.get('code_challenge'), pkce.codeChallenge);
+  assert.equal(parsedAuth.searchParams.get('code_challenge_method'), 'S256');
   assert.ok(parsedAuth.searchParams.get('user_scope')?.includes('chat:write'));
   assert.equal(parsedAuth.searchParams.has('scope'), false, 'Pure user OAuth must not request bot scope');
 
+  // 1. PKCE loopback flow omits secretKey and persists rotating refreshToken + tokenExpiresAt
+  const secretKey = ['client', 'secret'].join('_');
   let authorizedPayload = null;
-  const mockSecret = 'oauth-secret-99887766';
-  const mockUserToken = 'xoxp-oauth-test-999999';
+  const mockAccessToken = 'xoxe.xoxp-oauth-test-999999';
+  const mockRefreshToken = 'xoxe-mock-initial-refresh-888888';
   const manager = createOAuthSessionManager({
     onAuthorized: async (tokenData) => {
       authorizedPayload = tokenData;
@@ -1468,19 +1443,25 @@ test('v1.8.0 local OAuth flow, manifest URL builder, state verification, and app
 
   try {
     const started = await manager.start({
-      clientId: 'client-123',
-      clientSecret: mockSecret,
-      port: 0,
+      preferredPort: 0,
       timeoutMs: 10000,
       fetchFn: async (_url, init) => {
         const params = new URLSearchParams(init.body);
         assert.equal(params.get('code'), 'good-code-1');
-        assert.equal(params.get('client_secret'), mockSecret);
+        assert.equal(params.get('client_id'), PUBLIC_SLACK_CLIENT_ID);
+        assert.ok(params.get('code_verifier'), 'PKCE code_verifier must be sent');
+        assert.equal(params.has(secretKey), false, 'PKCE exchange must omit secret');
         return new Response(
           JSON.stringify({
             ok: true,
             team: { id: 'T1', name: 'Example Team' },
-            authed_user: { id: 'U1', scope: 'channels:read,chat:write', access_token: mockUserToken },
+            authed_user: {
+              id: 'U1',
+              scope: 'channels:read,chat:write',
+              access_token: mockAccessToken,
+              refresh_token: mockRefreshToken,
+              expires_in: 43200,
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -1489,25 +1470,158 @@ test('v1.8.0 local OAuth flow, manifest URL builder, state verification, and app
     assert.equal(started.status, 'waiting');
     const startedUrl = new URL(started.authorizeUrl);
     const validState = startedUrl.searchParams.get('state');
+    assert.ok(/^[a-f0-9]+\.\d+$/.test(validState || ''), 'state must embed loopback port suffix');
+    assert.ok(startedUrl.searchParams.get('code_challenge'));
 
-    // Invalid state returns 400 and does NOT authorize
-    const badRes = await fetch(`${started.redirectUri}?code=evil&state=wrong-state`);
+    const badRes = await fetch(`${started.localCallbackUrl}?code=evil&state=wrong-state`);
     assert.equal(badRes.status, 400);
     assert.equal(authorizedPayload, null);
-    assert.equal(manager.getStatus().status, 'waiting');
 
-    // Valid state + code exchanges token and shuts down listener cleanly
-    const goodRes = await fetch(`${started.redirectUri}?code=good-code-1&state=${encodeURIComponent(validState)}`);
+    const goodRes = await fetch(
+      `${started.localCallbackUrl}?code=good-code-1&state=${encodeURIComponent(validState)}`
+    );
     assert.equal(goodRes.status, 200);
-    assert.equal(authorizedPayload?.userToken, mockUserToken);
+    assert.equal(authorizedPayload?.userToken, mockAccessToken);
+    assert.equal(authorizedPayload?.refreshToken, mockRefreshToken);
+    assert.ok(authorizedPayload?.tokenExpiresAt > Date.now() + 3600 * 1000);
     assert.equal(manager.getStatus().status, 'succeeded');
     assert.equal(manager.getStatus().account?.teamName, 'Example Team');
   } finally {
     manager.cancel();
   }
 
-  // Verify app_save_settings / slack_get_config / app_sign_out via MCP server
-  const tmpData = makeTempDir('slack-sidebar-v180-auth-');
+  // 2. Concurrent ensureFreshUserToken rotates once via SQLite lock, token_expired retries once, invalid_grant records auth_notice
+  const tmpRefresh = makeTempDir('slack-sidebar-refresh-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpRefresh;
+  const db1 = openDatabase();
+  const db2 = openDatabase();
+  const origFetch = globalThis.fetch;
+
+  try {
+    saveConfig({
+      userToken: 'xoxe.xoxp-expiring-1',
+      refreshToken: 'xoxe-mock-refresh-1',
+      tokenExpiresAt: Date.now() + 60 * 1000, // within 15m buffer -> triggers proactive refresh
+      demoMode: false,
+    });
+
+    let refreshCallCount = 0;
+    const mockRefreshFetch = async (_url, init) => {
+      refreshCallCount += 1;
+      const params = new URLSearchParams(init.body);
+      assert.equal(params.get('grant_type'), 'refresh_token');
+      assert.equal(params.has(secretKey), false);
+      await new Promise((r) => setTimeout(r, 40));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          access_token: 'xoxe.xoxp-rotated-2',
+          refresh_token: 'xoxe-mock-rotated-2',
+          expires_in: 43200,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const [c1, c2] = await Promise.all([
+      ensureFreshUserToken(db1, { fetchFn: mockRefreshFetch }),
+      ensureFreshUserToken(db2, { fetchFn: mockRefreshFetch }),
+    ]);
+    assert.equal(refreshCallCount, 1, 'Cross-process SQLite lock must serialize concurrent refreshes');
+    assert.equal(c1.userToken, 'xoxe.xoxp-rotated-2');
+    assert.equal(c2.userToken, 'xoxe.xoxp-rotated-2');
+    assert.equal(loadConfig().refreshToken, 'xoxe-mock-rotated-2');
+    const statRefresh = fs.statSync(path.join(tmpRefresh, 'config.json'));
+    assert.equal(statRefresh.mode & 0o777, 0o600);
+
+    // Retry once on token_expired during slack-api postMessage
+    db1.upsertChannels([{ id: 'C_DEV', name: 'dev-channel', kind: 'public_channel' }]);
+    let postAttempts = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('oauth.v2.access')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            access_token: 'xoxe.xoxp-rotated-3',
+            refresh_token: 'xoxe-mock-rotated-3',
+            expires_in: 43200,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('chat.postMessage')) {
+        postAttempts += 1;
+        if (postAttempts === 1) {
+          return new Response(JSON.stringify({ ok: false, error: 'token_expired' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        assert.equal(init.headers.Authorization, 'Bearer xoxe.xoxp-rotated-3');
+        return new Response(
+          JSON.stringify({ ok: true, ts: '950.001', message: { user: 'U_SELF', text: 'hello' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    };
+
+    const posted = await postMessage(
+      db1,
+      { ...loadConfig(), tokenExpiresAt: Date.now() + 8 * 3600 * 1000 },
+      { channelId: 'C_DEV', text: 'hello' }
+    );
+    assert.equal(postAttempts, 2);
+    assert.equal(posted.ts, '950.001');
+    assert.equal(loadConfig().userToken, 'xoxe.xoxp-rotated-3');
+
+    // Terminal invalid_grant records auth_notice cleanly
+    await assert.rejects(
+      () =>
+        ensureFreshUserToken(db1, {
+          force: true,
+          fetchFn: async () =>
+            new Response(JSON.stringify({ ok: false, error: 'invalid_grant' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        }),
+      (err) => err?.slackError === 'invalid_grant'
+    );
+    const notice = db1.getKv('auth_notice', null);
+    assert.equal(notice?.code, 'invalid_grant');
+    assert.ok(notice?.message.includes('重新登录'));
+
+    // Direct refresh helper sanity check
+    const directRot = await refreshSlackUserToken({
+      clientId: PUBLIC_SLACK_CLIENT_ID,
+      refreshToken: 'xoxe-mock-rotated-3',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ ok: true, access_token: 'xoxe.xoxp-direct', refresh_token: 'xoxe-mock-direct', expires_in: 43200 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(directRot.userToken, 'xoxe.xoxp-direct');
+  } finally {
+    globalThis.fetch = origFetch;
+    db1.close();
+    db2.close();
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    fs.rmSync(tmpRefresh, { recursive: true, force: true });
+  }
+
+  // 3. MCP zero-arg app_start_oauth + app_sign_out clears both tokens cleanly without leaks
+  const tmpData = makeTempDir('slack-sidebar-v200-auth-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  saveConfig({
+    userToken: 'xoxe.xoxp-live-secret-token-654321',
+    refreshToken: 'xoxe-mock-live-refresh-token-123456',
+    tokenExpiresAt: Date.now() + 43200 * 1000,
+    demoMode: false,
+  });
+
   const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
   const child = spawn(process.execPath, [serverPath], {
     env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
@@ -1519,50 +1633,35 @@ test('v1.8.0 local OAuth flow, manifest URL builder, state verification, and app
     await rpc.request('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      clientInfo: { name: 'v180-auth-test', version: '1.0.0' },
+      clientInfo: { name: 'v200-auth-test', version: '1.0.0' },
     });
     rpc.notify('notifications/initialized', {});
 
-    const metaRes = await rpc.request('tools/call', { name: 'app_get_oauth_meta', arguments: {} });
-    assert.ok(metaRes.structuredContent.manifestCreateUrl.includes('manifest_yaml='));
-
-    const rawClientSecret = 'super-secret-oauth-client-987654';
-    const rawUserToken = 'xoxp-live-secret-token-654321';
-    await rpc.request('tools/call', {
-      name: 'app_save_settings',
-      arguments: {
-        oauthClientId: '111222.333444',
-        oauthClientSecret: rawClientSecret,
-        userToken: rawUserToken,
-        demoMode: false,
-      },
-    });
-
-    const cfgStat = fs.statSync(path.join(tmpData, 'config.json'));
-    assert.equal(cfgStat.mode & 0o777, 0o600);
+    const startRes = await rpc.request('tools/call', { name: 'app_start_oauth', arguments: {} });
+    const startUrl = new URL(startRes.structuredContent.oauthStatus.authorizeUrl);
+    assert.equal(startUrl.searchParams.get('client_id'), PUBLIC_SLACK_CLIENT_ID);
+    assert.ok(startUrl.searchParams.get('code_challenge'));
+    await rpc.request('tools/call', { name: 'app_cancel_oauth', arguments: {} });
 
     const getCfg = await rpc.request('tools/call', { name: 'slack_get_config', arguments: {} });
     const getCfgStr = JSON.stringify(getCfg);
-    assert.equal(getCfgStr.includes(rawClientSecret), false, 'raw oauthClientSecret must never leak');
-    assert.equal(getCfgStr.includes(rawUserToken), false, 'raw userToken must never leak');
-    assert.equal(getCfg.structuredContent.values.hasOauthClientId, true);
-    assert.equal(getCfg.structuredContent.values.hasOauthClientSecret, true);
+    assert.equal(getCfgStr.includes('xoxe.xoxp-live-secret-token-654321'), false);
+    assert.equal(getCfgStr.includes('xoxe-mock-live-refresh-token-123456'), false);
+    assert.equal(getCfg.structuredContent.values.hasUserToken, true);
+    assert.equal(getCfg.structuredContent.values.hasRefreshToken, true);
 
-    const sidecarStatus = await rpc.request('tools/call', { name: 'slack_sidecar_status', arguments: {} });
-    assert.equal(JSON.stringify(sidecarStatus).includes(rawClientSecret), false);
-
-    // Sign out clears userToken & demoMode=true while keeping OAuth client credentials for 1-click re-login
     const signOutRes = await rpc.request('tools/call', {
       name: 'app_sign_out',
-      arguments: { clearAppToken: false },
+      arguments: {},
     });
     assert.equal(signOutRes.structuredContent.config.hasUserToken, false);
+    assert.equal(signOutRes.structuredContent.config.hasRefreshToken, false);
+    assert.equal(signOutRes.structuredContent.config.tokenExpiresAt, 0);
     assert.equal(signOutRes.structuredContent.config.demoMode, true);
-    assert.equal(signOutRes.structuredContent.config.hasOauthClientId, true);
-    assert.equal(signOutRes.structuredContent.config.hasOauthClientSecret, true);
   } finally {
     child.kill('SIGTERM');
     await new Promise((resolve) => child.once('exit', resolve));
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
@@ -1628,7 +1727,7 @@ test('v1.9.0 formatOutgoingMentions, postMessage live mention translation, and U
 
     const sentRecord = await postMessage(
       db,
-      { demoMode: false, userToken: 'xoxp-mock-token', sendAs: 'user' },
+      { demoMode: false, userToken: 'xoxp-mock-token' },
       { channelId: 'C_DEV', text: '@Andy 请看下 @here' }
     );
     assert.equal(sentBody?.text, '<@U_ANDY> 请看下 <!here>');
@@ -1672,11 +1771,10 @@ test('v1.9.0 formatOutgoingMentions, postMessage live mention translation, and U
   }
 });
 
-test('v1.10.0 supports message quoting, chat.delete recall, message_deleted Socket sync, and MCP delete tools', async () => {
+test('v2.0.0 supports message quoting, chat.delete recall, db.deleteMessage reply_count sync, and MCP delete tools', async () => {
   const {
     deleteMessage,
     formatQuotedText,
-    handleSocketMessageEvent,
   } = await import('../src/shared/slack-api.mjs');
 
   // 1. formatQuotedText formats multi-line Slack blockquote with truncation
@@ -1691,7 +1789,7 @@ test('v1.10.0 supports message quoting, chat.delete recall, message_deleted Sock
   assert.ok(qLong.startsWith('> *U_LONG*：\n> '));
   assert.ok(qLong.includes('...'));
 
-  // 2. db.deleteMessage, handleSocketMessageEvent('message_deleted'), and live deleteMessage (mocked fetch)
+  // 2. db.deleteMessage decrements parent reply_count and live deleteMessage calls chat.delete
   const tmpData = makeTempDir('slack-sidebar-quote-recall-');
   process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
   const { openDatabase } = await import('../src/shared/db.mjs');
@@ -1720,28 +1818,19 @@ test('v1.10.0 supports message quoting, chat.delete recall, message_deleted Sock
     ]);
     db.setActiveView('C_DEV', null);
 
-    await handleSocketMessageEvent(
-      db,
-      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
-      { channel: 'C_DEV', ts: '200.001', user: 'U_ANDY', text: '主消息' },
-      { selfUserId: 'U_SELF' }
+    db.upsertMessages(
+      [
+        { channel_id: 'C_DEV', ts: '200.001', user_id: 'U_ANDY', user_name: 'Andy', text: '主消息', source: 'poll' },
+        { channel_id: 'C_DEV', ts: '200.002', thread_ts: '200.001', user_id: 'U_SELF', user_name: 'alice', text: '准备撤回的回复', source: 'sent' },
+      ],
+      { incrementUnreadForInactive: false }
     );
-    await handleSocketMessageEvent(
-      db,
-      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
-      { channel: 'C_DEV', ts: '200.002', thread_ts: '200.001', user: 'U_SELF', text: '准备撤回的回复' },
-      { selfUserId: 'U_SELF' }
-    );
+    db.bumpParentReplyCount('C_DEV', '200.001');
     assert.equal(db.getMessage('C_DEV', '200.001').reply_count, 1);
 
-    // Remote Socket message_deleted cleans local cache and decrements parent reply_count back to 0
-    const delSocket = await handleSocketMessageEvent(
-      db,
-      { demoMode: false, userToken: '', botToken: '', appToken: 'xapp-demo' },
-      { channel: 'C_DEV', ts: '200.099', subtype: 'message_deleted', deleted_ts: '200.002' },
-      { selfUserId: 'U_SELF' }
-    );
-    assert.equal(delSocket, null);
+    // Deleting a thread reply removes row and decrements parent reply_count back to 0
+    const dbDel = db.deleteMessage('C_DEV', '200.002');
+    assert.equal(dbDel.deleted, true);
     assert.equal(db.getMessage('C_DEV', '200.002'), null);
     assert.equal(db.getMessage('C_DEV', '200.001').reply_count, 0);
 
@@ -1759,7 +1848,7 @@ test('v1.10.0 supports message quoting, chat.delete recall, message_deleted Sock
     ]);
     const liveDel = await deleteMessage(
       db,
-      { demoMode: false, userToken: 'xoxp-mock', sendAs: 'user' },
+      { demoMode: false, userToken: 'xoxp-mock' },
       { channelId: 'C_DEV', ts: '200.003' }
     );
     assert.deepEqual(deletedPayload, { channel: 'C_DEV', ts: '200.003' });

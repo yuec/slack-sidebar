@@ -53,9 +53,9 @@
     </div>
 
     <div id="demo-banner" class="demo-banner hidden">
-      <span class="demo-banner-text">当前为 <strong>Demo 演示模式</strong>（可模拟来信与唤醒，或浏览器一键登录 Slack）</span>
+      <span class="demo-banner-text">当前为 <strong>Demo 演示模式</strong>（可模拟来信与唤醒，或一键登录 Slack）</span>
       <div class="demo-banner-actions">
-        <button id="btn-demo-login" class="btn primary btn-compact">登录 Slack</button>
+        <button id="btn-demo-login" class="btn primary btn-compact">一键登录 Slack</button>
         <button id="btn-sim-msg" class="btn btn-compact">模拟来信</button>
         <button id="btn-sim-wake" class="btn btn-compact">模拟 @我 唤醒</button>
       </div>
@@ -139,7 +139,7 @@
         <div class="overlay-head">
           <div class="overlay-title-group">
             <span>设置</span>
-            <span id="settings-version-badge" class="badge accent">v1.10.0</span>
+            <span id="settings-version-badge" class="badge accent">v2.0.0</span>
           </div>
           <button id="btn-settings-close" class="btn icon-only" title="关闭设置" aria-label="关闭">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -160,46 +160,18 @@
                   <div id="account-meta" class="account-meta"></div>
                 </div>
               </div>
+              <div id="account-auth-notice" class="auth-notice-box hidden"></div>
               <div class="account-actions">
-                <button id="btn-open-login-flow" class="btn btn-compact">切换 / 重新登录</button>
-                <button id="btn-upgrade-realtime" class="btn btn-compact hidden">升级实时推送</button>
+                <button id="btn-oauth-relogin" class="btn btn-compact">切换 / 重新登录</button>
                 <button id="btn-sign-out" class="btn btn-compact btn-danger-subtle">退出登录</button>
               </div>
             </div>
 
             <div id="oauth-login-box" class="oauth-wizard">
-              <div class="oauth-step-box">
-                <div class="oauth-step-head">
-                  <strong>1. 创建纯用户 Slack App（首次一次）</strong>
-                  <div class="oauth-step-actions">
-                    <button id="btn-create-slack-app" class="btn btn-compact primary">一键创建 App</button>
-                    <button id="btn-copy-manifest" class="btn btn-compact">复制 Manifest</button>
-                  </div>
-                </div>
-                <span class="form-hint">点开后直接在 Slack 页面点击 Create（权限与本地回调已自动配好），再把 Client ID 与 Client Secret 填到下方。</span>
+              <div class="account-actions" style="margin-top:0;">
+                <button id="btn-oauth-login" class="btn primary" style="flex:1;padding:8px 12px;">使用 Slack 一键登录</button>
               </div>
-
-              <div class="form-group" style="gap:6px;">
-                <div class="form-group">
-                  <div class="form-label"><span>2. Slack App Client ID</span></div>
-                  <input id="set-oauth-client-id" class="input" type="text" placeholder="粘贴 Client ID（如 123456.789012）" autocomplete="off" />
-                </div>
-
-                <div class="form-group">
-                  <div class="form-label">
-                    <span>Client Secret</span>
-                    <span id="mask-oauth-secret" class="badge">未配置</span>
-                  </div>
-                  <input id="set-oauth-client-secret" class="input" type="password" placeholder="粘贴 Client Secret（已配置时留空即可）" autocomplete="off" />
-                </div>
-              </div>
-
-              <div id="oauth-redirect-hint" class="form-hint">回调地址：http://localhost:29481/oauth/callback</div>
-
-              <div class="account-actions">
-                <button id="btn-oauth-login" class="btn primary" style="flex:1;">使用 Slack 浏览器登录</button>
-                <button id="btn-close-login-box" class="btn hidden">收起</button>
-              </div>
+              <span class="form-hint">纯用户身份 PKCE 授权，无需创建 App 或填写任何密钥。</span>
 
               <div id="oauth-waiting-box" class="oauth-waiting-box hidden">
                 <div class="thin-progress"></div>
@@ -296,75 +268,26 @@
             </details>
           </div>
 
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <span>3. 同步设置</span>
+              <span class="form-hint">纯用户身份轮询</span>
+            </div>
+            <div class="form-group">
+              <div class="form-label"><span>消息轮询间隔（秒，3~60）</span></div>
+              <input id="set-poll-sec" class="input" type="number" min="3" max="60" value="3" />
+            </div>
+            <label class="checkbox-row">
+              <input id="set-demo-mode" type="checkbox" />
+              <span>启用 Demo 演示模式（关闭后使用已登录的 Slack 账号）</span>
+            </label>
+          </div>
+
           <div style="display:flex;gap:8px;">
             <button id="btn-save-settings" class="btn primary" style="flex:1;padding:7px 12px;">保存设置并同步</button>
           </div>
 
           <div id="settings-sync-msg" class="form-hint"></div>
-
-          <details id="settings-conn-details" class="settings-details">
-            <summary class="settings-details-summary">
-              <span id="conn-summary-text">连接与高级凭证（可选实时推送 xapp- / 手动 Token）</span>
-            </summary>
-            <div class="settings-details-body">
-              <div class="form-group">
-                <label class="checkbox-row">
-                  <input id="set-demo-mode" type="checkbox" />
-                  <span>启用 Demo 演示模式（关闭后将使用真实 Slack 凭证）</span>
-                </label>
-              </div>
-
-              <div class="form-group">
-                <div class="form-label">
-                  <span>可选升级：App-Level Token (xapp-)</span>
-                  <span id="mask-app-token" class="badge">未配置</span>
-                </div>
-                <input id="set-app-token" class="input" type="password" placeholder="粘贴新的 xapp-...（用于 Socket Mode 毫秒级实时推送）" autocomplete="off" />
-                <span class="form-hint">纯浏览器 OAuth 登录拿到的 xoxp- 已可正常工作；如需毫秒级实时推送，可在此补充 App-Level Token（connections:write）。</span>
-              </div>
-
-              <div class="form-group">
-                <div class="form-label">
-                  <span>手动覆盖 User OAuth Token (xoxp-)</span>
-                  <span id="mask-user-token" class="badge">未配置</span>
-                </div>
-                <input id="set-user-token" class="input" type="password" placeholder="粘贴新的 xoxp-...（留空保持不变）" autocomplete="off" />
-                <span class="form-hint">使用上方浏览器 OAuth 登录会自动获取并保存 xoxp-，无需手动粘贴；仅调试或手动覆盖时使用。</span>
-              </div>
-
-              <details id="settings-compat-details" class="nested-details">
-                <summary class="nested-details-summary">
-                  <span id="compat-summary-text">高级兼容选项（发送身份 / 兜底轮询 / Bot Token）</span>
-                </summary>
-                <div class="nested-details-body">
-                  <div class="form-group">
-                    <div class="form-label"><span>发送消息默认身份</span></div>
-                    <select id="set-send-as" class="input">
-                      <option value="auto">自动（优先本人身份 xoxp-）</option>
-                      <option value="user">本人身份 (xoxp- / 推荐)</option>
-                      <option value="bot">Bot 身份 (xoxb- / 兼容)</option>
-                    </select>
-                  </div>
-
-                  <div class="form-group">
-                    <div class="form-label"><span>兜底轮询间隔（秒，3~60；Socket 正常时自动降频）</span></div>
-                    <input id="set-poll-sec" class="input" type="number" min="3" max="60" value="5" />
-                  </div>
-
-                  <div class="form-group">
-                    <div class="form-label">
-                      <span>Bot User OAuth Token (xoxb-，可选兼容)</span>
-                      <span id="mask-bot-token" class="badge">未配置</span>
-                    </div>
-                    <input id="set-bot-token" class="input" type="password" placeholder="粘贴新的 xoxb-...（留空保持不变）" autocomplete="off" />
-                    <span class="form-hint">纯用户实时推送模式下可留空，仅在需兼容 Bot 发信时填写。</span>
-                  </div>
-
-                  <button id="btn-clear-tokens" class="btn" style="align-self:flex-start;" title="清除已保存的 Slack Token 并恢复 Demo">清除本地 Token 并切回 Demo</button>
-                </div>
-              </details>
-            </div>
-          </details>
 
           <div class="settings-card">
             <div class="settings-card-head">

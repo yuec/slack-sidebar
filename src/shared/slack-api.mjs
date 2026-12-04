@@ -1,4 +1,5 @@
-import { injectDemoMessage, ensureDemoData } from './demo-seed.mjs';
+import { ensureDemoData, injectDemoMessage } from './demo-seed.mjs';
+import { ensureFreshUserToken } from './oauth.mjs';
 
 const SLACK_API_BASE = 'https://slack.com/api';
 
@@ -6,22 +7,8 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function pickReadToken(cfg) {
-  if (cfg.userToken) return { token: cfg.userToken, kind: 'user' };
-  if (cfg.botToken) return { token: cfg.botToken, kind: 'bot' };
-  return { token: '', kind: 'none' };
-}
-
-export function pickWriteToken(cfg, sendAs = cfg.sendAs || 'auto') {
-  if (sendAs === 'user') {
-    return cfg.userToken ? { token: cfg.userToken, kind: 'user' } : { token: '', kind: 'none' };
-  }
-  if (sendAs === 'bot') {
-    return cfg.botToken ? { token: cfg.botToken, kind: 'bot' } : { token: '', kind: 'none' };
-  }
-  if (cfg.userToken) return { token: cfg.userToken, kind: 'user' };
-  if (cfg.botToken) return { token: cfg.botToken, kind: 'bot' };
-  return { token: '', kind: 'none' };
+export function pickUserToken(cfg) {
+  return cfg?.userToken ? { token: cfg.userToken, kind: 'user' } : { token: '', kind: 'none' };
 }
 
 export async function slackCall(
@@ -88,6 +75,36 @@ export async function slackCall(
   }
 
   throw new Error(`Slack rate limit exhausted on ${method}`);
+}
+
+async function runWithFreshToken(db, cfg, fn) {
+  let activeCfg = cfg;
+  if (db && activeCfg?.refreshToken && !activeCfg?.demoMode) {
+    try {
+      activeCfg = await ensureFreshUserToken(db);
+    } catch (err) {
+      if (['invalid_grant', 'token_revoked', 'account_inactive'].includes(err?.slackError || '')) {
+        throw new Error('Slack 登录凭证已过期，请点击「重新登录」完成授权。');
+      }
+    }
+  }
+  const initialToken = pickUserToken(activeCfg).token;
+  if (!initialToken) {
+    throw new Error('请先使用 Slack 一键登录');
+  }
+  try {
+    return await fn(initialToken, activeCfg);
+  } catch (err) {
+    if (err?.slackError === 'token_expired' && db && activeCfg?.refreshToken) {
+      const refreshedCfg = await ensureFreshUserToken(db, { force: true });
+      const nextToken = pickUserToken(refreshedCfg).token;
+      if (!nextToken) {
+        throw new Error('Slack 登录凭证已过期，请点击「重新登录」完成授权。');
+      }
+      return await fn(nextToken, refreshedCfg);
+    }
+    throw err;
+  }
 }
 
 export async function authTest(token) {
@@ -162,72 +179,49 @@ export async function resolveUserInfo(db, token, userId, { forceRefresh = false,
 }
 
 export async function syncWorkspaceUsers(db, cfg, { maxPages = 5 } = {}) {
-  if (cfg.demoMode) {
-    return { count: 0, changed: [] };
-  }
-  const { token } = pickReadToken(cfg);
-  if (!token) {
+  if (cfg.demoMode || !pickUserToken(cfg).token) {
     return { count: 0, changed: [] };
   }
 
-  let cursor = '';
-  const records = [];
-  const changed = [];
+  return runWithFreshToken(db, cfg, async (token) => {
+    let cursor = '';
+    const records = [];
+    const changed = [];
 
-  for (let page = 0; page < maxPages; page += 1) {
-    const res = await slackCall('users.list', token, {
-      limit: 200,
-      cursor: cursor || undefined,
-    });
-    for (const u of res.members || []) {
-      if (!u || !u.id || u.deleted) continue;
-      const record = normalizeSlackUser(u);
-      records.push(record);
-      const prev = db.getUser(record.id);
-      if (prev && (prev.display_name !== record.display_name || prev.name !== record.name)) {
-        changed.push({
-          id: record.id,
-          oldName: prev.name,
-          oldDisplayName: prev.display_name,
-          newName: record.name,
-          newDisplayName: record.display_name,
-        });
+    for (let page = 0; page < maxPages; page += 1) {
+      const res = await slackCall('users.list', token, {
+        limit: 200,
+        cursor: cursor || undefined,
+      });
+      for (const u of res.members || []) {
+        if (!u || !u.id || u.deleted) continue;
+        const record = normalizeSlackUser(u);
+        records.push(record);
+        const prev = db.getUser(record.id);
+        if (prev && (prev.display_name !== record.display_name || prev.name !== record.name)) {
+          changed.push({
+            id: record.id,
+            oldName: prev.name,
+            oldDisplayName: prev.display_name,
+            newName: record.name,
+            newDisplayName: record.display_name,
+          });
+        }
+        updateSelfIdentityIfMatched(db, record);
       }
-      updateSelfIdentityIfMatched(db, record);
+      cursor = res.response_metadata?.next_cursor || '';
+      if (!cursor) break;
     }
-    cursor = res.response_metadata?.next_cursor || '';
-    if (!cursor) break;
-  }
 
-  if (records.length > 0) {
-    db.upsertUsers(records);
-  }
-  if (changed.length > 0) {
-    db.propagateUserUpdates(changed);
-  }
+    if (records.length > 0) {
+      db.upsertUsers(records);
+    }
+    if (changed.length > 0) {
+      db.propagateUserUpdates(changed);
+    }
 
-  return { count: records.length, changed };
-}
-
-export function handleSocketUserChangeEvent(db, userObj) {
-  if (!userObj || !userObj.id) return null;
-  const record = normalizeSlackUser(userObj);
-  const prev = db.getUser(record.id);
-  db.upsertUsers([record]);
-  const renamed = Boolean(prev && (prev.display_name !== record.display_name || prev.name !== record.name));
-  if (renamed) {
-    db.propagateUserUpdates([
-      {
-        id: record.id,
-        oldName: prev.name,
-        oldDisplayName: prev.display_name,
-        newName: record.name,
-        newDisplayName: record.display_name,
-      },
-    ]);
-  }
-  const selfUpdated = updateSelfIdentityIfMatched(db, record);
-  return { record, renamed, selfUpdated };
+    return { count: records.length, changed };
+  });
 }
 
 export async function syncChannels(db, cfg, { maxPages = 3 } = {}) {
@@ -235,55 +229,57 @@ export async function syncChannels(db, cfg, { maxPages = 3 } = {}) {
     ensureDemoData(db);
     return db.listChannels();
   }
+  if (!pickUserToken(cfg).token) {
+    return db.listChannels();
+  }
 
-  const { token } = pickReadToken(cfg);
-  if (!token) return db.listChannels();
+  return runWithFreshToken(db, cfg, async (token) => {
+    const types = 'public_channel,private_channel,mpim,im';
+    let cursor = '';
+    const all = [];
 
-  const types = 'public_channel,private_channel,mpim,im';
-  let cursor = '';
-  const all = [];
+    for (let page = 0; page < maxPages; page += 1) {
+      const res = await slackCall('conversations.list', token, {
+        types,
+        exclude_archived: true,
+        limit: 100,
+        cursor: cursor || undefined,
+      });
 
-  for (let page = 0; page < maxPages; page += 1) {
-    const res = await slackCall('conversations.list', token, {
-      types,
-      exclude_archived: true,
-      limit: 100,
-      cursor: cursor || undefined,
-    });
+      for (const ch of res.channels || []) {
+        let kind = 'public_channel';
+        let name = ch.name || ch.id;
+        if (ch.is_im) {
+          kind = 'im';
+          const partner = await resolveUserInfo(db, token, ch.user);
+          name = `DM: ${partner.display_name || partner.name || ch.user || ch.id}`;
+        } else if (ch.is_mpim) {
+          kind = 'mpim';
+          name = ch.purpose?.value || ch.name || ch.id;
+        } else if (ch.is_private) {
+          kind = 'private_channel';
+        }
 
-    for (const ch of res.channels || []) {
-      let kind = 'public_channel';
-      let name = ch.name || ch.id;
-      if (ch.is_im) {
-        kind = 'im';
-        const partner = await resolveUserInfo(db, token, ch.user);
-        name = `DM: ${partner.display_name || partner.name || ch.user || ch.id}`;
-      } else if (ch.is_mpim) {
-        kind = 'mpim';
-        name = ch.purpose?.value || ch.name || ch.id;
-      } else if (ch.is_private) {
-        kind = 'private_channel';
+        all.push({
+          id: ch.id,
+          name,
+          kind,
+          topic: ch.topic?.value || ch.purpose?.value || '',
+          is_member: ch.is_im ? true : ch.is_member !== false,
+          unread_count: 0,
+          last_ts: '0',
+        });
       }
 
-      all.push({
-        id: ch.id,
-        name,
-        kind,
-        topic: ch.topic?.value || ch.purpose?.value || '',
-        is_member: ch.is_im ? true : ch.is_member !== false,
-        unread_count: 0,
-        last_ts: '0',
-      });
+      cursor = res.response_metadata?.next_cursor || '';
+      if (!cursor) break;
     }
 
-    cursor = res.response_metadata?.next_cursor || '';
-    if (!cursor) break;
-  }
-
-  if (all.length > 0) {
-    db.upsertChannels(all);
-  }
-  return db.listChannels();
+    if (all.length > 0) {
+      db.upsertChannels(all);
+    }
+    return db.listChannels();
+  });
 }
 
 function formatMessageText(rawMsg, resolvedNamesMap) {
@@ -366,70 +362,71 @@ export async function syncChannelHistory(
     return { fetched: 0, inserted: 0, newlyInserted: [], messages: db.listMessages(channelId, { limit }) };
   }
 
-  const { token } = pickReadToken(cfg);
-  if (!token || !channelId) {
+  if (!pickUserToken(cfg).token || !channelId) {
     return { fetched: 0, inserted: 0, newlyInserted: [], messages: db.listMessages(channelId, { limit }) };
   }
 
-  const res = await slackCall(
-    'conversations.history',
-    token,
-    {
-      channel: channelId,
-      limit: Math.max(1, Math.min(100, limit)),
-      oldest: oldest || undefined,
-    },
-    { retries, timeoutMs }
-  );
+  return runWithFreshToken(db, cfg, async (token) => {
+    const res = await slackCall(
+      'conversations.history',
+      token,
+      {
+        channel: channelId,
+        limit: Math.max(1, Math.min(100, limit)),
+        oldest: oldest || undefined,
+      },
+      { retries, timeoutMs }
+    );
 
-  const rawMsgs = res.messages || [];
-  const normalized = await normalizeSlackMessages(db, token, channelId, rawMsgs, 'poll');
-  const { inserted: topInserted, messages: topNewlyInserted } = db.upsertMessages(normalized, {
-    incrementUnreadForInactive: incrementUnread,
-  });
+    const rawMsgs = res.messages || [];
+    const normalized = await normalizeSlackMessages(db, token, channelId, rawMsgs, 'poll');
+    const { inserted: topInserted, messages: topNewlyInserted } = db.upsertMessages(normalized, {
+      incrementUnreadForInactive: incrementUnread,
+    });
 
-  let totalInserted = topInserted;
-  const allNewlyInserted = [...topNewlyInserted];
+    let totalInserted = topInserted;
+    const allNewlyInserted = [...topNewlyInserted];
 
-  if (syncUpdatedThreads) {
-    const updatedThreads = rawMsgs.filter((m) => m && m.ts && Number(m.reply_count || 0) > 0 && m.latest_reply);
-    let syncedThreads = 0;
-    for (const parent of updatedThreads) {
-      if (syncedThreads >= maxThreadsToSync) break;
-      const parentTs = String(parent.ts);
-      const cachedLatest = db.getThreadLatestTs(channelId, parentTs);
-      if (String(parent.latest_reply) > cachedLatest) {
-        syncedThreads += 1;
-        try {
-          const repRes = await slackCall(
-            'conversations.replies',
-            token,
-            {
-              channel: channelId,
-              ts: parentTs,
-              limit: 100,
-            },
-            { retries: 0, timeoutMs: 8000 }
-          );
-          const repNorm = await normalizeSlackMessages(db, token, channelId, repRes.messages || [], 'thread_poll');
-          const { inserted: repInserted, messages: repNew } = db.upsertMessages(repNorm, {
-            incrementUnreadForInactive: false,
-          });
-          totalInserted += repInserted;
-          allNewlyInserted.push(...repNew);
-        } catch {
-          // ignore transient thread reply poll error
+    if (syncUpdatedThreads) {
+      const updatedThreads = rawMsgs.filter((m) => m && m.ts && Number(m.reply_count || 0) > 0 && m.latest_reply);
+      let syncedThreads = 0;
+      for (const parent of updatedThreads) {
+        if (syncedThreads >= maxThreadsToSync) break;
+        const parentTs = String(parent.ts);
+        const cachedLatest = db.getThreadLatestTs(channelId, parentTs);
+        if (String(parent.latest_reply) > cachedLatest) {
+          syncedThreads += 1;
+          try {
+            const repRes = await slackCall(
+              'conversations.replies',
+              token,
+              {
+                channel: channelId,
+                ts: parentTs,
+                limit: 100,
+              },
+              { retries: 0, timeoutMs: 8000 }
+            );
+            const repNorm = await normalizeSlackMessages(db, token, channelId, repRes.messages || [], 'thread_poll');
+            const { inserted: repInserted, messages: repNew } = db.upsertMessages(repNorm, {
+              incrementUnreadForInactive: false,
+            });
+            totalInserted += repInserted;
+            allNewlyInserted.push(...repNew);
+          } catch {
+            // ignore transient thread reply poll error
+          }
         }
       }
     }
-  }
 
-  return {
-    fetched: normalized.length,
-    inserted: totalInserted,
-    newlyInserted: allNewlyInserted,
-    messages: db.listMessages(channelId, { limit }),
-  };
+    return {
+      fetched: normalized.length,
+      inserted: totalInserted,
+      newlyInserted: allNewlyInserted,
+      messages: db.listMessages(channelId, { limit }),
+    };
+  });
 }
 
 export async function syncThreadReplies(
@@ -444,25 +441,26 @@ export async function syncThreadReplies(
     return db.listThreadMessages(channelId, threadTs, { limit });
   }
 
-  const { token } = pickReadToken(cfg);
-  if (!token || !channelId || !threadTs) {
+  if (!pickUserToken(cfg).token || !channelId || !threadTs) {
     return db.listThreadMessages(channelId, threadTs, { limit });
   }
 
-  const res = await slackCall(
-    'conversations.replies',
-    token,
-    {
-      channel: channelId,
-      ts: threadTs,
-      limit: Math.max(1, Math.min(100, limit)),
-    },
-    { retries, timeoutMs }
-  );
+  return runWithFreshToken(db, cfg, async (token) => {
+    const res = await slackCall(
+      'conversations.replies',
+      token,
+      {
+        channel: channelId,
+        ts: threadTs,
+        limit: Math.max(1, Math.min(100, limit)),
+      },
+      { retries, timeoutMs }
+    );
 
-  const normalized = await normalizeSlackMessages(db, token, channelId, res.messages || [], 'thread_poll');
-  db.upsertMessages(normalized, { incrementUnreadForInactive: false });
-  return db.listThreadMessages(channelId, threadTs, { limit });
+    const normalized = await normalizeSlackMessages(db, token, channelId, res.messages || [], 'thread_poll');
+    db.upsertMessages(normalized, { incrementUnreadForInactive: false });
+    return db.listThreadMessages(channelId, threadTs, { limit });
+  });
 }
 
 export function formatOutgoingMentions(text, users = []) {
@@ -581,7 +579,7 @@ export function formatOutgoingMentions(text, users = []) {
   return { slackText: slackOut, displayText: displayOut, resolvedCount };
 }
 
-export async function postMessage(db, cfg, { channelId, text, threadTs = null, sendAs = cfg.sendAs } = {}) {
+export async function postMessage(db, cfg, { channelId, text, threadTs = null } = {}) {
   const cleanText = String(text || '').trim();
   if (!channelId) throw new Error('channelId is required');
   if (!cleanText) throw new Error('Message text cannot be empty');
@@ -606,42 +604,39 @@ export async function postMessage(db, cfg, { channelId, text, threadTs = null, s
     });
   }
 
-  const { token, kind } = pickWriteToken(cfg, sendAs);
-  if (!token) {
-    throw new Error(`No Slack token available for sendAs="${sendAs}"`);
-  }
+  return runWithFreshToken(db, cfg, async (token) => {
+    const payload = {
+      channel: channelId,
+      text: slackText,
+    };
+    if (threadTs) {
+      payload.thread_ts = threadTs;
+    }
 
-  const payload = {
-    channel: channelId,
-    text: slackText,
-  };
-  if (threadTs) {
-    payload.thread_ts = threadTs;
-  }
+    const res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
+    const ts = String(res.ts || (Date.now() / 1000).toFixed(6));
+    const msgObj = res.message || {};
+    const userId = msgObj.user || 'self';
+    const userInfo = await resolveUserInfo(db, token, msgObj.user);
 
-  const res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
-  const ts = String(res.ts || (Date.now() / 1000).toFixed(6));
-  const msgObj = res.message || {};
-  const userId = msgObj.user || (kind === 'user' ? 'self' : 'bot');
-  const userInfo = await resolveUserInfo(db, token, msgObj.user);
-
-  const record = {
-    channel_id: channelId,
-    ts,
-    thread_ts: threadTs || null,
-    user_id: userId,
-    user_name: userInfo?.display_name || msgObj.username || (kind === 'user' ? 'You' : 'Antigravity Bot'),
-    text: displayText,
-    reply_count: 0,
-    reactions: [],
-    source: 'sent',
-    raw_json: JSON.stringify(res),
-  };
-  db.upsertMessages([record], { incrementUnreadForInactive: false });
-  if (threadTs) {
-    db.bumpParentReplyCount(channelId, threadTs);
-  }
-  return record;
+    const record = {
+      channel_id: channelId,
+      ts,
+      thread_ts: threadTs || null,
+      user_id: userId,
+      user_name: userInfo?.display_name || msgObj.username || 'You',
+      text: displayText,
+      reply_count: 0,
+      reactions: [],
+      source: 'sent',
+      raw_json: JSON.stringify(res),
+    };
+    db.upsertMessages([record], { incrementUnreadForInactive: false });
+    if (threadTs) {
+      db.bumpParentReplyCount(channelId, threadTs);
+    }
+    return record;
+  });
 }
 
 export function formatQuotedText(quoteMsg, replyText) {
@@ -664,7 +659,7 @@ export function formatQuotedText(quoteMsg, replyText) {
     : `> *${author}*：\n${quotedLines.join('\n')}`;
 }
 
-export async function deleteMessage(db, cfg, { channelId, ts, sendAs = cfg.sendAs } = {}) {
+export async function deleteMessage(db, cfg, { channelId, ts } = {}) {
   const cleanChannel = String(channelId || '').trim();
   const cleanTs = String(ts || '').trim();
   if (!cleanChannel) throw new Error('channelId is required');
@@ -676,135 +671,51 @@ export async function deleteMessage(db, cfg, { channelId, ts, sendAs = cfg.sendA
     return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
   }
 
-  const { token } = pickWriteToken(cfg, sendAs);
-  if (!token) {
-    throw new Error(`No Slack token available for sendAs="${sendAs}"`);
-  }
-
-  try {
-    await slackCall(
-      'chat.delete',
-      token,
-      { channel: cleanChannel, ts: cleanTs },
-      { httpMethod: 'POST', retries: 0, timeoutMs: 8000 }
-    );
-  } catch (err) {
-    if (err?.slackError === 'cant_delete_message') {
-      throw new Error('无法撤回该消息：Slack 仅允许撤回本人发送的消息');
+  return runWithFreshToken(db, cfg, async (token) => {
+    try {
+      await slackCall(
+        'chat.delete',
+        token,
+        { channel: cleanChannel, ts: cleanTs },
+        { httpMethod: 'POST', retries: 0, timeoutMs: 8000 }
+      );
+    } catch (err) {
+      if (err?.slackError === 'cant_delete_message') {
+        throw new Error('无法撤回该消息：Slack 仅允许撤回本人发送的消息');
+      }
+      if (err?.slackError !== 'message_not_found') {
+        throw err;
+      }
     }
-    if (err?.slackError !== 'message_not_found') {
-      throw err;
-    }
-  }
 
-  const res = db.deleteMessage(cleanChannel, cleanTs);
-  return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
+    const res = db.deleteMessage(cleanChannel, cleanTs);
+    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
+  });
 }
 
 export async function searchSlackApiMessages(db, cfg, query, { count = 20 } = {}) {
   if (cfg.demoMode || !cfg.userToken) {
     return { usedSlackApi: false, results: db.searchMessages(query, { limit: count }) };
   }
-  const res = await slackCall('search.messages', cfg.userToken, {
-    query,
-    count: Math.max(1, Math.min(50, count)),
-    sort: 'timestamp',
-    sort_dir: 'desc',
+  return runWithFreshToken(db, cfg, async (token) => {
+    const res = await slackCall('search.messages', token, {
+      query,
+      count: Math.max(1, Math.min(50, count)),
+      sort: 'timestamp',
+      sort_dir: 'desc',
+    });
+    const matches = res.messages?.matches || [];
+    const results = matches.map((m) => ({
+      channel_id: m.channel?.id || '',
+      channel_name: m.channel?.name || m.channel?.id || '',
+      ts: String(m.ts || ''),
+      thread_ts: m.thread_ts || null,
+      user_id: m.user || '',
+      user_name: m.username || m.user || 'Unknown',
+      text: m.text || '',
+      permalink: m.permalink || '',
+      source: 'slack_search',
+    }));
+    return { usedSlackApi: true, results };
   });
-  const matches = res.messages?.matches || [];
-  const results = matches.map((m) => ({
-    channel_id: m.channel?.id || '',
-    channel_name: m.channel?.name || m.channel?.id || '',
-    ts: String(m.ts || ''),
-    thread_ts: m.thread_ts || null,
-    user_id: m.user || '',
-    user_name: m.username || m.user || 'Unknown',
-    text: m.text || '',
-    permalink: m.permalink || '',
-    source: 'slack_search',
-  }));
-  return { usedSlackApi: true, results };
-}
-
-export async function openSocketConnection(appToken) {
-  const res = await slackCall('apps.connections.open', appToken, {}, { httpMethod: 'POST' });
-  if (!res.url) {
-    throw new Error('Slack apps.connections.open did not return a WebSocket URL');
-  }
-  return res.url;
-}
-
-export async function handleSocketMessageEvent(db, cfg, event, { botUserId = '', selfUserId = '' } = {}) {
-  if (!event || !event.channel || !event.ts) return null;
-  if (event.subtype === 'message_deleted') {
-    const deletedTs = String(event.deleted_ts || event.previous_message?.ts || '').trim();
-    if (deletedTs) {
-      db.deleteMessage(String(event.channel), deletedTs);
-    }
-    return null;
-  }
-  if (
-    ['message_changed', 'message_replied', 'channel_join', 'channel_leave'].includes(
-      event.subtype
-    )
-  ) {
-    return null;
-  }
-
-  const { token } = pickReadToken(cfg);
-  const uid = event.user || event.bot_id || 'bot';
-  const userInfo = event.user ? await resolveUserInfo(db, token, event.user) : null;
-  const userName = userInfo?.display_name || event.username || event.bot_profile?.name || uid;
-
-  const namesMap = new Map();
-  if (event.user && userName) namesMap.set(event.user, userName);
-  const mentions = String(event.text || '').matchAll(/<@([A-Z0-9_]+)>/g);
-  for (const match of mentions) {
-    const mInfo = await resolveUserInfo(db, token, match[1]);
-    namesMap.set(match[1], mInfo.display_name || mInfo.name || match[1]);
-  }
-
-  const isFromOwnBot = Boolean(botUserId && uid === botUserId) || Boolean(event.bot_id);
-  const isFromSelf = Boolean(selfUserId && uid === selfUserId);
-
-  const msg = {
-    channel_id: String(event.channel),
-    ts: String(event.ts),
-    thread_ts: event.thread_ts ? String(event.thread_ts) : null,
-    user_id: uid,
-    user_name: userName,
-    text: formatMessageText(event, namesMap),
-    reply_count: 0,
-    reactions: [],
-    source: isFromSelf ? 'sent' : 'socket',
-    raw_json: JSON.stringify(event),
-  };
-
-  const wasKnownChannel = Boolean(db.getChannel(msg.channel_id));
-  if (!wasKnownChannel) {
-    db.upsertChannels([
-      {
-        id: msg.channel_id,
-        name: msg.channel_id,
-        kind: msg.channel_id.startsWith('D') ? 'im' : msg.channel_id.startsWith('G') ? 'private_channel' : 'public_channel',
-        last_ts: msg.ts,
-      },
-    ]);
-  }
-
-  const { inserted } = db.upsertMessages([msg], {
-    incrementUnreadForInactive: !isFromOwnBot && !isFromSelf,
-  });
-
-  if (inserted > 0 && msg.thread_ts && msg.thread_ts !== msg.ts) {
-    db.bumpParentReplyCount(msg.channel_id, msg.thread_ts);
-  }
-
-  return {
-    msg,
-    inserted: inserted > 0,
-    isFromOwnBot,
-    isFromSelf,
-    isNewChannel: !wasKnownChannel,
-  };
 }

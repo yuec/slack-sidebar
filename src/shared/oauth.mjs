@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
-import path from 'node:path';
+import { loadConfig, saveConfig } from './config.mjs';
+
+export const PUBLIC_SLACK_CLIENT_ID = '12783570504215.12800166108594';
+export const PUBLIC_OAUTH_REDIRECT_URI = 'https://yuec.github.io/slack-sidebar/oauth-callback.html';
 
 export const USER_OAUTH_SCOPES = [
   'channels:history',
@@ -17,18 +19,37 @@ export const USER_OAUTH_SCOPES = [
   'users:read',
 ];
 
-export function readManifestYaml(pluginRoot) {
-  return fs.readFileSync(path.join(pluginRoot, 'slack-app-manifest.yaml'), 'utf8');
+const DEFAULT_OAUTH_PORT = 29481;
+const OAUTH_REFRESH_LOCK_KEY = 'oauth_refresh_lock';
+const TERMINAL_REFRESH_ERRORS = new Set(['invalid_grant', 'token_revoked', 'account_inactive']);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function buildManifestCreateUrl(manifestYaml) {
-  return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(String(manifestYaml || ''))}`;
+export function getOAuthClientConfig() {
+  return {
+    clientId: process.env.SLACK_OAUTH_CLIENT_ID?.trim() || PUBLIC_SLACK_CLIENT_ID,
+    redirectUri: process.env.SLACK_OAUTH_REDIRECT_URI?.trim() || PUBLIC_OAUTH_REDIRECT_URI,
+  };
+}
+
+export function generatePkcePair() {
+  const codeVerifier = crypto.randomBytes(48).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: 'S256',
+  };
 }
 
 export function buildSlackAuthorizeUrl({
   clientId,
   redirectUri,
   state,
+  codeChallenge,
+  codeChallengeMethod = 'S256',
   userScopes = USER_OAUTH_SCOPES,
 }) {
   const url = new URL('https://slack.com/oauth/v2/authorize');
@@ -36,20 +57,24 @@ export function buildSlackAuthorizeUrl({
   url.searchParams.set('user_scope', Array.from(userScopes).join(','));
   url.searchParams.set('redirect_uri', String(redirectUri || ''));
   url.searchParams.set('state', String(state || ''));
+  if (codeChallenge) {
+    url.searchParams.set('code_challenge', String(codeChallenge));
+    url.searchParams.set('code_challenge_method', String(codeChallengeMethod || 'S256'));
+  }
   return url.toString();
 }
 
 export async function exchangeSlackOAuthCode({
   clientId,
-  clientSecret,
   code,
+  codeVerifier,
   redirectUri,
   fetchFn = fetch,
 }) {
   const body = new URLSearchParams({
     client_id: String(clientId || '').trim(),
-    client_secret: String(clientSecret || '').trim(),
     code: String(code || '').trim(),
+    code_verifier: String(codeVerifier || '').trim(),
     redirect_uri: String(redirectUri || ''),
   });
 
@@ -63,26 +88,182 @@ export async function exchangeSlackOAuthCode({
   });
 
   if (!res.ok) {
-    throw new Error(`Slack OAuth HTTP ${res.status}`);
+    const err = new Error(`Slack OAuth HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
 
   const data = await res.json();
   if (!data?.ok) {
-    throw new Error(`Slack OAuth error: ${data?.error || 'unknown_error'}`);
+    const err = new Error(`Slack OAuth error: ${data?.error || 'unknown_error'}`);
+    err.slackError = data?.error || 'unknown_error';
+    throw err;
   }
 
-  const userToken = String(data?.authed_user?.access_token || '').trim();
+  const userToken = String(data?.authed_user?.access_token || data?.access_token || '').trim();
   if (!userToken) {
-    throw new Error('Slack 未返回用户身份令牌 (authed_user.access_token)，请确认已在 App Manifest 配置 User Scopes。');
+    throw new Error('Slack 未返回用户身份令牌 (authed_user.access_token)，请确认应用已开启 User Scopes。');
   }
+
+  const refreshToken = String(data?.authed_user?.refresh_token || data?.refresh_token || '').trim();
+  const rawExpires = Number(data?.authed_user?.expires_in || data?.expires_in || 0);
+  const expiresIn = Number.isFinite(rawExpires) && rawExpires > 0 ? Math.round(rawExpires) : 0;
+  const tokenExpiresAt = expiresIn > 0 ? Date.now() + expiresIn * 1000 : 0;
 
   return {
     userToken,
+    refreshToken,
+    expiresIn,
+    tokenExpiresAt,
     userId: String(data?.authed_user?.id || '').trim(),
     teamId: String(data?.team?.id || '').trim(),
     teamName: String(data?.team?.name || '').trim(),
-    scope: String(data?.authed_user?.scope || '').trim(),
+    scope: String(data?.authed_user?.scope || data?.scope || '').trim(),
   };
+}
+
+export async function refreshSlackUserToken({
+  clientId,
+  refreshToken,
+  fetchFn = fetch,
+} = {}) {
+  const cleanClientId = String(clientId || getOAuthClientConfig().clientId).trim();
+  const cleanRefresh = String(refreshToken || '').trim();
+  if (!cleanClientId || !cleanRefresh) {
+    throw new Error('Missing clientId or refreshToken for Slack token refresh');
+  }
+
+  const body = new URLSearchParams({
+    client_id: cleanClientId,
+    grant_type: 'refresh_token',
+    refresh_token: cleanRefresh,
+  });
+
+  const res = await fetchFn('https://slack.com/api/oauth.v2.access', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) {
+    const err = new Error(`Slack OAuth refresh HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  if (!data?.ok) {
+    const err = new Error(`Slack OAuth refresh error: ${data?.error || 'unknown_error'}`);
+    err.slackError = data?.error || 'unknown_error';
+    throw err;
+  }
+
+  const userToken = String(data?.authed_user?.access_token || data?.access_token || '').trim();
+  if (!userToken) {
+    throw new Error('Slack refresh did not return a new access_token');
+  }
+
+  const nextRefresh = String(data?.authed_user?.refresh_token || data?.refresh_token || cleanRefresh).trim();
+  const rawExpires = Number(data?.authed_user?.expires_in || data?.expires_in || 0);
+  const expiresIn = Number.isFinite(rawExpires) && rawExpires > 0 ? Math.round(rawExpires) : 0;
+  const tokenExpiresAt = expiresIn > 0 ? Date.now() + expiresIn * 1000 : 0;
+
+  return {
+    userToken,
+    refreshToken: nextRefresh,
+    expiresIn,
+    tokenExpiresAt,
+  };
+}
+
+export async function ensureFreshUserToken(
+  db,
+  { force = false, bufferMs = 15 * 60 * 1000, fetchFn = fetch, clientId } = {}
+) {
+  const cfg = loadConfig();
+  if (cfg.demoMode || !cfg.userToken || !cfg.refreshToken) {
+    return cfg;
+  }
+  if (!force && (!cfg.tokenExpiresAt || Date.now() + bufferMs < cfg.tokenExpiresAt)) {
+    return cfg;
+  }
+
+  const hasLockApi = Boolean(db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function');
+  const ownerId = `${process.pid}-${crypto.randomUUID()}`;
+  let acquired = !hasLockApi;
+
+  if (hasLockApi) {
+    acquired = db.tryAcquireLock(OAUTH_REFRESH_LOCK_KEY, ownerId, 15000);
+    if (!acquired) {
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline) {
+        await sleep(250);
+        const reloaded = loadConfig();
+        if (reloaded.refreshToken !== cfg.refreshToken || reloaded.userToken !== cfg.userToken) {
+          return reloaded;
+        }
+        if (db.tryAcquireLock(OAUTH_REFRESH_LOCK_KEY, ownerId, 15000)) {
+          acquired = true;
+          break;
+        }
+      }
+      if (!acquired) {
+        return loadConfig();
+      }
+    }
+  }
+
+  try {
+    const latest = loadConfig();
+    if (latest.demoMode || !latest.userToken || !latest.refreshToken) {
+      return latest;
+    }
+    if (latest.refreshToken !== cfg.refreshToken || latest.userToken !== cfg.userToken) {
+      if (force || !latest.tokenExpiresAt || Date.now() + bufferMs < latest.tokenExpiresAt) {
+        return latest;
+      }
+    }
+    if (!force && (!latest.tokenExpiresAt || Date.now() + bufferMs < latest.tokenExpiresAt)) {
+      return latest;
+    }
+
+    const rotated = await refreshSlackUserToken({
+      clientId: clientId || getOAuthClientConfig().clientId,
+      refreshToken: latest.refreshToken,
+      fetchFn,
+    });
+
+    const nextCfg = saveConfig({
+      userToken: rotated.userToken,
+      refreshToken: rotated.refreshToken,
+      tokenExpiresAt: rotated.tokenExpiresAt,
+    });
+    if (db && typeof db.setKv === 'function') {
+      db.setKv('auth_notice', null);
+    }
+    return nextCfg;
+  } catch (err) {
+    const code = err?.slackError || '';
+    if (TERMINAL_REFRESH_ERRORS.has(code) && db && typeof db.setKv === 'function') {
+      db.setKv('auth_notice', {
+        code,
+        message: 'Slack 登录凭证已过期，请点击「重新登录」完成授权。',
+        updatedAt: Date.now(),
+      });
+    }
+    throw err;
+  } finally {
+    if (hasLockApi && acquired) {
+      try {
+        db.releaseLock(OAUTH_REFRESH_LOCK_KEY, ownerId);
+      } catch {
+        // ignore lock cleanup error
+      }
+    }
+  }
 }
 
 function escapeHtml(str) {
@@ -188,6 +369,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
     status: 'idle', // 'idle' | 'waiting' | 'exchanging' | 'succeeded' | 'failed' | 'expired' | 'cancelled'
     authorizeUrl: '',
     redirectUri: '',
+    localCallbackUrl: '',
     port: 0,
     error: '',
     account: null,
@@ -225,6 +407,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       status: session.status,
       authorizeUrl: session.authorizeUrl,
       redirectUri: session.redirectUri,
+      localCallbackUrl: session.localCallbackUrl,
       port: session.port,
       error: session.error,
       account: session.account ? { ...session.account } : null,
@@ -250,26 +433,26 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
 
   async function start({
     clientId,
-    clientSecret,
-    port = 29481,
+    redirectUri,
+    preferredPort = DEFAULT_OAUTH_PORT,
     timeoutMs = 5 * 60 * 1000,
     fetchFn = fetch,
   } = {}) {
-    const cleanClientId = String(clientId || '').trim();
-    const cleanClientSecret = String(clientSecret || '').trim();
-    if (!cleanClientId || !cleanClientSecret) {
-      throw new Error('请先填写 Slack App 的 Client ID 和 Client Secret。');
+    const defaults = getOAuthClientConfig();
+    const cleanClientId = String(clientId ?? defaults.clientId).trim();
+    if (!cleanClientId) {
+      throw new Error('Slack 公共客户端 Client ID 未配置。');
     }
 
     closeServers();
     const gen = ++sessionGen;
-    expectedState = crypto.randomBytes(24).toString('hex');
+    const pkce = generatePkcePair();
     let completed = false;
     let boundRedirectUri = '';
 
     const requestHandler = async (req, res) => {
       try {
-        const reqUrl = new URL(req.url || '/', 'http://localhost');
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         if (reqUrl.pathname !== '/oauth/callback') {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Not Found');
@@ -348,8 +531,8 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
         try {
           const tokenData = await exchangeSlackOAuthCode({
             clientId: cleanClientId,
-            clientSecret: cleanClientSecret,
             code,
+            codeVerifier: pkce.codeVerifier,
             redirectUri: boundRedirectUri,
             fetchFn,
           });
@@ -385,7 +568,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: true,
               title: 'Slack 授权成功',
-              detail: '已保存你的用户凭证并切回实时消息，请返回 Antigravity 侧边栏（可关闭此页面）。',
+              detail: '已保存你的用户凭证并切回同步模式，请返回 Antigravity 侧边栏（可关闭此页面）。',
             })
           );
         } catch (err) {
@@ -402,7 +585,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: false,
               title: '换取 Slack 凭证失败',
-              detail: err?.message || '请检查 Client ID / Secret 或回调地址是否一致后重试。',
+              detail: err?.message || '请返回 Antigravity 重新点击登录按钮再试。',
             })
           );
         } finally {
@@ -410,7 +593,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
           const fallbackClose = setTimeout(() => closeServers(), 150);
           fallbackClose.unref?.();
         }
-      } catch (err) {
+      } catch {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Internal Error');
@@ -419,25 +602,39 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       }
     };
 
-    const primaryPort = Number(port);
-    const primaryServer = http.createServer(requestHandler);
+    const desiredPort = Number.isFinite(Number(preferredPort)) ? Number(preferredPort) : DEFAULT_OAUTH_PORT;
+    let primaryServer = http.createServer(requestHandler);
     try {
-      await listenServer(primaryServer, primaryPort, '127.0.0.1');
+      await listenServer(primaryServer, desiredPort, '127.0.0.1');
     } catch (err) {
       try {
         primaryServer.close();
-      } catch {}
-      if (err?.code === 'EADDRINUSE') {
-        throw new Error(`本地 OAuth 回调端口 ${primaryPort} 已被占用，请释放端口或通过 SLACK_OAUTH_PORT 修改后重试。`);
+      } catch {
+        // ignore
       }
-      throw new Error(`启动本地 OAuth 回调服务失败: ${err?.message || err}`);
+      if (err?.code === 'EADDRINUSE' && desiredPort > 0) {
+        primaryServer = http.createServer(requestHandler);
+        try {
+          await listenServer(primaryServer, 0, '127.0.0.1');
+        } catch (fallbackErr) {
+          try {
+            primaryServer.close();
+          } catch {
+            // ignore
+          }
+          throw new Error(`启动本地 OAuth 回调服务失败: ${fallbackErr?.message || fallbackErr}`);
+        }
+      } else {
+        throw new Error(`启动本地 OAuth 回调服务失败: ${err?.message || err}`);
+      }
     }
 
     activeServers.push(primaryServer);
-    const actualPort = primaryServer.address()?.port || primaryPort;
-    boundRedirectUri = `http://localhost:${actualPort}/oauth/callback`;
+    const actualPort = primaryServer.address()?.port || desiredPort;
+    const localCallbackUrl = `http://127.0.0.1:${actualPort}/oauth/callback`;
+    expectedState = `${crypto.randomBytes(24).toString('hex')}.${actualPort}`;
 
-    if (primaryPort > 0) {
+    if (actualPort > 0) {
       const ipv6Server = http.createServer(requestHandler);
       try {
         await listenServer(ipv6Server, actualPort, '::1');
@@ -445,14 +642,25 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       } catch {
         try {
           ipv6Server.close();
-        } catch {}
+        } catch {
+          // ignore
+        }
       }
     }
+
+    boundRedirectUri =
+      typeof redirectUri === 'string' && redirectUri.trim()
+        ? redirectUri.trim()
+        : Number(preferredPort) === 0 && !process.env.SLACK_OAUTH_REDIRECT_URI
+          ? localCallbackUrl
+          : defaults.redirectUri;
 
     const authorizeUrl = buildSlackAuthorizeUrl({
       clientId: cleanClientId,
       redirectUri: boundRedirectUri,
       state: expectedState,
+      codeChallenge: pkce.codeChallenge,
+      codeChallengeMethod: pkce.codeChallengeMethod,
     });
 
     const now = Date.now();
@@ -460,6 +668,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       status: 'waiting',
       authorizeUrl,
       redirectUri: boundRedirectUri,
+      localCallbackUrl,
       port: actualPort,
       error: '',
       account: null,

@@ -1,10 +1,10 @@
 display_information:
   name: Antigravity Slack Sidebar
-  description: Pure user-identity Slack viewer and real-time Sidecar for Google Antigravity
+  description: Zero-setup Slack side panel for Google Antigravity
   background_color: "#4A154B"
 oauth_config:
   redirect_urls:
-    - http://localhost:29481/oauth/callback
+    - https://yuec.github.io/slack-sidebar/oauth-callback.html
   scopes:
     user:
       - channels:history
@@ -18,16 +18,10 @@ oauth_config:
       - mpim:read
       - search:read
       - users:read
+  pkce_enabled: true
 settings:
-  event_subscriptions:
-    user_events:
-      - message.channels
-      - message.groups
-      - message.im
-      - message.mpim
-      - user_change
   interactivity:
     is_enabled: false
   org_deploy_enabled: false
-  socket_mode_enabled: true
-  token_rotation_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: true
