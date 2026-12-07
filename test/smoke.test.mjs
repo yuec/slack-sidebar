@@ -1013,10 +1013,10 @@ console.log('ok');
   }
 });
 
-test('v2.0.0 exposes pluginVersion across polls, zero-setup one-click login & quote/recall UI markers, and persists empty keywords / 0 cooldown', async () => {
+test('v2.1.0 exposes pluginVersion across polls, zero-setup one-click login & quote/recall UI markers, and persists empty keywords / 0 cooldown', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
   const expectedVersion = manifest.version;
-  assert.equal(expectedVersion, '2.0.0');
+  assert.equal(expectedVersion, '2.1.0');
 
   const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
   assert.ok(html.includes('version-banner'));
@@ -1051,6 +1051,38 @@ test('v2.0.0 exposes pluginVersion across polls, zero-setup one-click login & qu
   assert.ok(html.includes('thread-quote-bar'));
   assert.ok(html.includes('app_delete_message'));
   assert.ok(html.includes(expectedVersion));
+  // Official shadcn/ui AI Elements data-slot markers
+  assert.ok(html.includes('message-scroller'));
+  assert.ok(html.includes('message-scroller-button'));
+  assert.ok(html.includes('bubble-group'));
+  assert.ok(html.includes('bubble-reactions'));
+  assert.ok(html.includes('input-group'));
+  assert.ok(html.includes('attachment'));
+  assert.ok(html.includes('marker'));
+  assert.ok(html.includes('item-group'));
+  assert.ok(html.includes('empty'));
+  // Message panel search markers
+  assert.ok(html.includes('btn-msg-search'));
+  assert.ok(html.includes('msg-search-bar'));
+  assert.ok(html.includes('msg-search-input'));
+  assert.ok(html.includes('msg-search-highlight'));
+  assert.ok(html.includes('app_search_messages'));
+  // Crash-prevention & CSS regressions
+  assert.equal(html.includes('content-visibility:auto'), false);
+  assert.equal(html.includes('contain:content'), false);
+  assert.equal(html.includes('oklch(from'), false);
+  assert.equal(html.includes('--font-sans:var(--font-sans'), false);
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] || '';
+  assert.equal(styleBlock.includes('mask-image'), false);
+  assert.equal(styleBlock.includes('backdrop-filter'), false);
+  assert.equal(styleBlock.includes('scrollbar-gutter'), false);
+  const uiFiles = fs.readdirSync(path.join(PLUGIN_ROOT, 'src', 'ui'), { recursive: true, withFileTypes: true });
+  for (const ent of uiFiles) {
+    if (!ent.isFile() || !/\.(tsx?|css|html)$/.test(ent.name)) continue;
+    const p = path.join(ent.parentPath || ent.path, ent.name);
+    const txt = fs.readFileSync(p, 'utf8');
+    assert.equal(txt.includes('scrollIntoView'), false, `Unexpected scrollIntoView in ${p}`);
+  }
   assert.equal(html.includes('set-oauth-client-id'), false);
   assert.equal(html.includes('set-oauth-client-secret'), false);
   assert.equal(html.includes('set-app-token'), false);
@@ -2059,5 +2091,111 @@ test('Compact wakeup prompt formatting, always-on plugin rule, and MCP server in
     child.kill('SIGTERM');
     await new Promise((resolve) => child.once('exit', resolve));
     fs.rmSync(tmpMcp, { recursive: true, force: true });
+  }
+});
+
+test('app_search_messages supports single-channel, cross-channel, thread reply, sender-name, and empty queries', async () => {
+  const tmpData = makeTempDir('slack-sidebar-msgsearch-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, SLACK_SIDEBAR_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'msgsearch-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    await rpc.request('tools/call', {
+      name: 'app_get_bootstrap',
+      arguments: { paneId: 'pane-search' },
+    });
+
+    const db = openDatabase();
+    try {
+      db.upsertMessages(
+        [
+          {
+            channel_id: 'DEMO_ENG_INCIDENTS',
+            ts: '900.001',
+            user_id: 'UDEMO_ALEX',
+            user_name: 'Alex Chen',
+            text: '网关超时排查主贴 #search-root',
+            source: 'demo',
+          },
+          {
+            channel_id: 'DEMO_ENG_INCIDENTS',
+            ts: '900.002',
+            thread_ts: '900.001',
+            user_id: 'UDEMO_SARAH',
+            user_name: 'SarahLin',
+            text: '线程回复补充链路日志 #unique-needle',
+            source: 'demo',
+          },
+          {
+            channel_id: 'DEMO_SUPPLY_CHAIN',
+            ts: '900.003',
+            user_id: 'UDEMO_MIKE',
+            user_name: 'MikeOps',
+            text: '跨频道库存同步告警 #unique-needle',
+            source: 'demo',
+          },
+        ],
+        { incrementUnreadForInactive: false }
+      );
+    } finally {
+      db.close();
+    }
+
+    // 1. Single-channel text search includes thread reply and scopes to channelId
+    const chRes = await rpc.request('tools/call', {
+      name: 'app_search_messages',
+      arguments: { query: '#unique-needle', channelId: 'DEMO_ENG_INCIDENTS' },
+    });
+    assert.equal(chRes.structuredContent.usedSlackApi, false);
+    assert.equal(chRes.structuredContent.results.length, 1);
+    assert.equal(chRes.structuredContent.results[0].ts, '900.002');
+    assert.equal(chRes.structuredContent.results[0].thread_ts, '900.001');
+
+    // 2. Cross-channel search finds matches across both channels
+    const allRes = await rpc.request('tools/call', {
+      name: 'app_search_messages',
+      arguments: { query: '#unique-needle' },
+    });
+    assert.equal(allRes.structuredContent.results.length, 2);
+    assert.ok(
+      allRes.structuredContent.results.some((r) => r.channel_id === 'DEMO_ENG_INCIDENTS')
+    );
+    assert.ok(
+      allRes.structuredContent.results.some((r) => r.channel_id === 'DEMO_SUPPLY_CHAIN')
+    );
+
+    // 3. Sender display name search matches user_name
+    const senderRes = await rpc.request('tools/call', {
+      name: 'app_search_messages',
+      arguments: { query: 'SarahLin', channelId: 'DEMO_ENG_INCIDENTS' },
+    });
+    assert.equal(senderRes.structuredContent.results.length, 1);
+    assert.equal(senderRes.structuredContent.results[0].ts, '900.002');
+
+    // 4. Empty query returns clean empty array
+    const emptyRes = await rpc.request('tools/call', {
+      name: 'app_search_messages',
+      arguments: { query: '   ', channelId: 'DEMO_ENG_INCIDENTS' },
+    });
+    assert.deepEqual(emptyRes.structuredContent.results, []);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

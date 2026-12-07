@@ -1,6 +1,6 @@
 {
   "name": "slack-sidebar",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Zero-setup Slack side panel and Sidecar for Antigravity: one-click PKCE pure-user sign-in, 3s channel/DM polling with auto-refreshing tokens, message quoting/recall, and event-driven auto-wakeup.",
@@ -13,6 +13,8 @@
     "url": "https://github.com/yuec/slack-sidebar.git"
   },
   "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "node scripts/build-ui.mjs",
     "test": "node --test test/smoke.test.mjs"
   },
@@ -22,6 +24,32 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "@radix-ui/react-avatar": "^1.3.3",
+    "@radix-ui/react-collapsible": "^1.2.3",
+    "@radix-ui/react-label": "^2.1.19",
+    "@radix-ui/react-scroll-area": "^1.4.2",
+    "@radix-ui/react-select": "^2.4.3",
+    "@radix-ui/react-separator": "^1.2.2",
+    "@radix-ui/react-slot": "^1.5.2",
+    "@radix-ui/react-switch": "^1.4.3",
+    "@radix-ui/react-tabs": "^1.2.3",
+    "@radix-ui/react-tooltip": "^1.4.3",
+    "@shadcn/react": "^0.3.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "esbuild": "^0.28.2",
+    "lucide-react": "^1.88.0",
+    "radix-ui": "^1.8.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
   }
 }

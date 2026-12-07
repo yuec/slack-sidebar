@@ -509,21 +509,21 @@ function wrapDb(db) {
             `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.created_at
              FROM messages m
              LEFT JOIN channels c ON c.id = m.channel_id
-             WHERE m.channel_id = ? AND LOWER(m.text) LIKE ?
+             WHERE m.channel_id = ? AND (LOWER(m.text) LIKE ? OR LOWER(COALESCE(m.user_name, '')) LIKE ?)
              ORDER BY m.ts DESC
              LIMIT ?`
           )
-          .all(String(channelId), like, lim)
+          .all(String(channelId), like, like, lim)
       : db
           .prepare(
             `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.created_at
              FROM messages m
              LEFT JOIN channels c ON c.id = m.channel_id
-             WHERE LOWER(m.text) LIKE ?
+             WHERE (LOWER(m.text) LIKE ? OR LOWER(COALESCE(m.user_name, '')) LIKE ?)
              ORDER BY m.ts DESC
              LIMIT ?`
           )
-          .all(like, lim);
+          .all(like, like, lim);
     return rows.map((r) => ({
       ...mapMessageRow(r),
       channel_name: r.channel_name || r.channel_id,

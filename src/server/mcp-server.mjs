@@ -38,9 +38,9 @@ let lastWorkspaceUserSyncAt = 0;
 function getPluginVersion() {
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
-    return String(manifest?.version || '2.0.0');
+    return String(manifest?.version || '2.1.0');
   } catch {
-    return '2.0.0';
+    return '2.1.0';
   }
 }
 
@@ -1764,6 +1764,96 @@ server.registerTool(
         messages: db.listMessages(channelId, { limit: 60 }),
         config: getSafeConfigSummary(cfg),
         seq: db.getSyncSeq(),
+      },
+    };
+  }
+);
+
+server.registerTool(
+  'app_search_messages',
+  {
+    title: 'App Search Slack Messages',
+    description: 'Internal UI action to search cached messages or live Slack workspace search.',
+    inputSchema: {
+      query: z.string(),
+      channelId: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      useSlackApi: z.boolean().optional(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}) => {
+    const db = getDb();
+    const cfg = loadConfig();
+    if (cfg.demoMode) ensureDemoData(db);
+
+    const cleanQuery = String(args.query || '').trim();
+    const limit = args.limit ?? 50;
+    if (!cleanQuery) {
+      return {
+        content: [{ type: 'text', text: 'empty' }],
+        structuredContent: {
+          query: '',
+          channelId: args.channelId || null,
+          usedSlackApi: false,
+          results: [],
+        },
+      };
+    }
+
+    if (args.useSlackApi && !cfg.demoMode && cfg.userToken) {
+      let apiQuery = cleanQuery;
+      if (args.channelId) {
+        const ch = db.getChannel(args.channelId);
+        if (ch && (ch.kind === 'public_channel' || ch.kind === 'private_channel') && ch.name) {
+          const cleanName = String(ch.name).replace(/^#/, '').trim();
+          if (cleanName) apiQuery = `in:${cleanName} ${cleanQuery}`;
+        }
+      }
+      try {
+        const apiRes = await searchSlackApiMessages(db, cfg, apiQuery, {
+          count: Math.min(50, limit),
+        });
+        return {
+          content: [{ type: 'text', text: `api:${apiRes.results.length}` }],
+          structuredContent: {
+            query: cleanQuery,
+            channelId: args.channelId || null,
+            usedSlackApi: Boolean(apiRes.usedSlackApi),
+            results: apiRes.results || [],
+          },
+        };
+      } catch (err) {
+        const fallback = db.searchMessages(cleanQuery, {
+          channelId: args.channelId || null,
+          limit,
+        });
+        return {
+          content: [{ type: 'text', text: `fallback:${fallback.length}` }],
+          structuredContent: {
+            query: cleanQuery,
+            channelId: args.channelId || null,
+            usedSlackApi: false,
+            apiError: err instanceof Error ? err.message : String(err),
+            results: fallback,
+          },
+        };
+      }
+    }
+
+    const results = db.searchMessages(cleanQuery, {
+      channelId: args.channelId || null,
+      limit,
+    });
+    return {
+      content: [{ type: 'text', text: `cached:${results.length}` }],
+      structuredContent: {
+        query: cleanQuery,
+        channelId: args.channelId || null,
+        usedSlackApi: false,
+        results,
       },
     };
   }

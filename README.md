@@ -1,7 +1,7 @@
 # Slack Sidebar for Google Antigravity
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-![Version](https://img.shields.io/badge/version-2.0.0-4A154B)
+![Version](https://img.shields.io/badge/version-2.1.0-4A154B)
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5.0-339933)
 
 **Slack Sidebar** 是为 Google Antigravity 打造的右侧边栏（及全屏视图）**Slack 会话面板 + Sidecar 自动唤醒插件**。
@@ -40,7 +40,7 @@
 ```text
 +-----------------------------------+       MCP Tools / UI       +-----------------------------+
 |  Antigravity Side Panel / Global  | <------------------------> |   MCP Server (mcp-server)   |
-|  (HTML/JS/CSS Single Bundle UI)   |                            |  12 Model Tools + App Tools |
+| (React + shadcn/ui AI Elements)   |                            |  12 Model Tools + App Tools |
 +-----------------------------------+                            +--------------+--------------+
                                                                                 |
                                                                  SQLite WAL + Cross-Process Lock
@@ -99,6 +99,7 @@ npm run build
 
 - **发送与换行**：按 `Enter` 发送消息，按 `Shift+Enter` 换行；中文输入法拼写及中英文切换过程中按 `Enter` 不会误发送。
 - **`@` 成员补全**：在主输入框或 Thread 输入框输入 `@` 即可弹出成员列表与 `@here` / `@channel`，使用上下方向键和 `Enter` / `Tab` 插入。
+- **消息搜索（`Cmd/Ctrl+F` 或顶部搜索图标）**：支持在当前频道消息流内即时高亮与 `Enter` / `Shift+Enter`（`↑` / `↓`）上下跳转、切换 **「仅看命中」** 过滤、展开同一频道内 **更早历史缓存与 Thread 回复命中**，以及切换 **「全部频道」** 跨频道检索或开启 **「Slack 远端搜索」** 直接调用工作区搜索 API 并点击跳转到对应频道/线程。
 - **消息引用与撤回**：鼠标悬停在消息右上角：
   - 点击 **「引用」**：在对应输入框上方挂载引用预览条（主消息与 Thread 内均支持），可随时点击 `✕` 取消。
   - 点击 **「撤回」**（仅自己发送的消息显示）：按钮切换为 **「确认撤回?」**，再次点击即可删除消息（3.5 秒未二次点击自动复位）。
@@ -187,24 +188,28 @@ slack-sidebar/
 ├── plugin.json                      # Antigravity 插件元信息
 ├── mcp_config.json                  # MCP Server 启动定义
 ├── sidecars/realtime/sidecar.json   # 后台轮询与唤醒 Sidecar 定义
+├── components.json                  # shadcn/ui 配置（New York 风格）
+├── vite.config.ts                   # Vite + Tailwind CSS v4 IIFE 构建配置
+├── tsconfig.json                    # 前端 TypeScript 严格类型检查配置
 ├── docs/oauth-callback.html         # GitHub Pages 静态 HTTPS OAuth 回调转发页
 ├── slack-app-manifest.yaml          # 参考 Public PKCE Slack App Manifest 模板
 ├── assets/logo.svg                  # 插件图标
 ├── rules/AGENTS.md                  # 常驻唤醒处理规范（避免在聊天中重复灌水提示词）
 ├── skills/slack-sidebar/SKILL.md    # 供 Agent 参考的插件工作流技能说明
-├── scripts/build-ui.mjs             # esbuild 单文件 UI 构建脚本（输出 dist/app.html）
+├── scripts/build-ui.mjs             # Vite 构建并内联生成单文件 dist/app.html
 ├── src/
 │   ├── server/mcp-server.mjs        # MCP Server（模型工具 / 资源 / App 内部工具）
 │   ├── sidecar/realtime-sidecar.mjs # 后台 Sidecar（Token 自动续期 / 轮询 / 唤醒分发）
 │   ├── shared/                      # config / db / oauth / slack-api / wakeup-matcher / demo-seed
-│   └── ui/                          # 侧边栏前端源码（index.html / styles.css / app.mjs）
+│   └── ui/                          # React 19 + TypeScript + shadcn/ui + AI Elements 前端源码（MessageScroller / Message / Bubble / Marker / InputGroup / Attachment / Item / Empty）
 └── test/smoke.test.mjs              # 集成与冒烟测试套件
 ```
 
 ### 常用命令
 
 ```bash
-# 1. 构建单文件侧边栏前端（生成 dist/app.html）
+# 1. 类型检查与构建单文件侧边栏前端（生成 dist/app.html）
+npm run typecheck
 npm run build
 
 # 2. 运行全套集成与冒烟测试
