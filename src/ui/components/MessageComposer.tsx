@@ -38,6 +38,7 @@ interface MessageComposerProps {
   mode: 'main' | 'thread';
   users: SlackUser[];
   selfIdentity: SelfIdentity | null;
+  senderLabel?: string;
   quote: QuoteItem | null;
   focusSignal: number;
   disabled?: boolean;
@@ -49,6 +50,7 @@ export function MessageComposer({
   mode,
   users,
   selfIdentity,
+  senderLabel,
   quote,
   focusSignal,
   disabled = false,
@@ -356,7 +358,15 @@ export function MessageComposer({
           rows={1}
           disabled={disabled}
           value={text}
-          placeholder={isThread ? '在 Thread 中回复...' : '发送消息到当前频道...'}
+          placeholder={
+            senderLabel
+              ? isThread
+                ? `以 @${senderLabel} 身份在 Thread 中回复...`
+                : `以 @${senderLabel} 身份发送到当前频道...`
+              : isThread
+                ? '在 Thread 中回复...'
+                : '发送消息到当前频道...'
+          }
           className="min-h-[38px] max-h-[132px] px-3 py-2 text-[13px]"
           onChange={(e) => {
             const val = e.target.value;

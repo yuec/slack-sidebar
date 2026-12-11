@@ -28,8 +28,6 @@
 - **与 Antigravity Agent 深度协同**
   - **一键上下文传递**：工具栏 **「附带」** 与 **「问 Agent」** 可快速将当前频道或 Thread 会话送入左侧对话。
   - **事件驱动自动唤醒（绝不代答）**：支持 `active-pane`（侧边栏联动当前对话，推荐）、`send-message`（唤醒指定 Conversation ID）、`new-conversation`（新建对话）三种模式，支持 **被 `@我` 时**、**收到 1:1 私信（DM）时**、**当前频道所有消息** 与 **额外关键词 + 冷却时间** 规则。插件仅向 Agent 投递精简的 `[Slack]` 事件通知（静态交互指令已沉入插件 `rules/AGENTS.md` 与 MCP `instructions`），是否回复及如何回复完全由模型与用户决定。
-- **开箱即用 Demo 模式**
-  - 未登录前自动提供本地 Demo 演示数据，支持「模拟来信」与「模拟 `@我` 唤醒」按钮随时验证联动效果。
 
 ---
 
@@ -87,9 +85,9 @@ npm run build
 
 1. 在 Antigravity 插件管理中确认启用 **Slack Sidebar**（如先前已安装旧版，刷新 MCP Servers 并关闭重开右侧 `Slack` 标签页即可）。
 2. 点击 Antigravity 右侧边栏的 **`+`** 号选择 **Slack**（或让 Agent 调用 `open_slack_sidebar`）。
-3. 点击 Demo 横幅中的 **「一键登录 Slack」**（或右上角 **⚙ 设置 -> 「使用 Slack 一键登录」**）。
+3. 在引导页按 **1 一次性授权 -> 2 填英文名创建 -> 3 选群加入** 新建专用 Bot，或展开「已有 Bot 或其他接入方式」粘贴 `xoxb-` / 使用真人账号一键登录。
 4. 在打开的浏览器页面选择工作区并点击 **Allow**（如所在企业开启了应用审批，首次需工作区管理员批准一次）。
-5. 浏览器跳回提示「Slack 授权成功」后，侧边栏会自动退出 Demo 模式并同步你的频道与私信。
+5. 浏览器跳回提示「Slack 授权成功」后，侧边栏会自动绑定身份并等待或同步频道与私信。
 
 > **关于 Refresh Token 生命周期**：Slack 对开启 PKCE 的公开应用默认启用 Token Rotation（Access Token 约 12 小时自动无感刷新，Refresh Token 最长 30 天有效）。若连续超过 30 天未使用导致凭证失效，侧边栏账号卡片会弹出提示，点击一次 **「切换 / 重新登录」** 即可恢复。
 
@@ -125,7 +123,7 @@ npm run build
 | `slack_delete_message` | 撤回或删除本人发送的 Slack 消息或 Thread 回复（调用 `chat.delete` 并同步本地缓存） |
 | `slack_sidecar_status` | 查看 Sidecar 运行心跳、轮询同步状态、关注频道与最近唤醒日志 |
 | `slack_get_config` | 查看全部非敏感配置项、Schema 说明、环境变量覆盖、掩码 Token 状态与能力清单 |
-| `slack_update_config` | 动态修改非敏感运行参数（`demoMode` / `pollIntervalSec`）与自动唤醒规则 |
+| `slack_update_config` | 动态修改非敏感运行参数（`pollIntervalSec`、`listenScope`）与自动唤醒规则 |
 | `slack_set_watch_channel` | 为指定频道添加或取消星标关注（`watched`） |
 
 ### 对模型暴露的 MCP 资源（3 个）
@@ -144,7 +142,6 @@ npm run build
 
 | 配置项 | 类型 / 默认值 | 环境变量覆盖 | 模型可读写 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `demoMode` | `boolean` (`true`) | `SLACK_DEMO_MODE` | 是 | 是否启用本地 Demo 演示模式 |
 | `pollIntervalSec` | `integer 3..60` (`3`) | `SLACK_POLL_INTERVAL_SEC` | 是 | 纯用户轮询同步活跃频道与 DM 的间隔（秒） |
 | `wakeup.enabled` | `boolean` (`false`) | `SLACK_WAKEUP_ENABLED` | 是 | 是否启用消息事件自动唤醒 |
 | `wakeup.mode` | `active-pane \| send-message \| new-conversation` (`active-pane`) | `SLACK_WAKEUP_MODE` | 是 | 唤醒分发方式（侧边栏联动当前对话 / 指定对话 / 新建对话） |
@@ -200,7 +197,7 @@ slack-sidebar/
 ├── src/
 │   ├── server/mcp-server.mjs        # MCP Server（模型工具 / 资源 / App 内部工具）
 │   ├── sidecar/realtime-sidecar.mjs # 后台 Sidecar（Token 自动续期 / 轮询 / 唤醒分发）
-│   ├── shared/                      # config / db / oauth / slack-api / wakeup-matcher / demo-seed
+│   ├── shared/                      # config / db / oauth / slack-api / wakeup-matcher
 │   └── ui/                          # React 19 + TypeScript + shadcn/ui + AI Elements 前端源码（MessageScroller / Message / Bubble / Marker / InputGroup / Attachment / Item / Empty）
 └── test/smoke.test.mjs              # 集成与冒烟测试套件
 ```

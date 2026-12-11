@@ -8,7 +8,7 @@ import { defineConfig } from 'vite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'plugin.json'), 'utf8'));
-const pluginVersion = String(manifest?.version || '2.1.0');
+const pluginVersion = String(manifest?.version || '3.0.0');
 
 export default defineConfig(({ mode }) => {
   const isProd = mode !== 'development';

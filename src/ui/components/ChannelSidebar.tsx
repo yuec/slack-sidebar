@@ -1,17 +1,40 @@
-import { AtSign, Hash, Lock, Search, Star, Users } from 'lucide-react';
+import { useCallback, useState } from 'react';
+import {
+  AtSign,
+  BellOff,
+  ChevronDown,
+  Hash,
+  Lock,
+  Plus,
+  RefreshCw,
+  Search,
+  Star,
+  Undo2,
+  Users,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Item, ItemActions, ItemContent, ItemGroup, ItemMedia, ItemTitle } from '@/components/ui/item';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn, displayChannelTitle } from '@/lib/utils';
-import type { SlackChannel } from '@/types';
+import type { PublicChannelOption, SlackChannel } from '@/types';
 
 interface ChannelSidebarProps {
   channels: SlackChannel[];
   activeChannelId: string | null;
   searchQuery: string;
   drawerOpen: boolean;
+  showReturnToWait?: boolean;
+  onReturnToWait?: () => void;
+  canBrowsePublicChannels?: boolean;
+  onListPublicChannels?: () => Promise<{ channels: PublicChannelOption[]; error: string }>;
+  onJoinPublicChannel?: (
+    channelId: string,
+    channelName?: string
+  ) => Promise<{ joined: boolean; missingScope?: boolean; inviteCommand?: string }>;
   onSearchChange: (q: string) => void;
   onSelectChannel: (channelId: string) => void;
   onCloseDrawer: () => void;
@@ -29,10 +52,43 @@ export function ChannelSidebar({
   activeChannelId,
   searchQuery,
   drawerOpen,
+  showReturnToWait,
+  onReturnToWait,
+  canBrowsePublicChannels,
+  onListPublicChannels,
+  onJoinPublicChannel,
   onSearchChange,
   onSelectChannel,
   onCloseDrawer,
 }: ChannelSidebarProps) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState('');
+  const [publicChannels, setPublicChannels] = useState<PublicChannelOption[]>([]);
+  const [joiningId, setJoiningId] = useState<string | null>(null);
+  const [missingScopeInfo, setMissingScopeInfo] = useState<{
+    channelName: string;
+    inviteCommand: string;
+  } | null>(null);
+
+  const loadPublic = useCallback(async () => {
+    if (!onListPublicChannels) return;
+    setPickerLoading(true);
+    setMissingScopeInfo(null);
+    try {
+      const res = await onListPublicChannels();
+      setPublicChannels(res.channels || []);
+      setPickerError(res.error || '');
+    } finally {
+      setPickerLoading(false);
+    }
+  }, [onListPublicChannels]);
+
+  const pickerFilter = pickerQuery.trim().toLowerCase();
+  const visiblePublicChannels = publicChannels.filter(
+    (ch) => !pickerFilter || ch.name.toLowerCase().includes(pickerFilter)
+  );
   const q = searchQuery.trim().toLowerCase();
   const filtered = channels.filter((c) => !q || c.name.toLowerCase().includes(q));
 
@@ -85,6 +141,18 @@ export function ChannelSidebar({
 
         <ScrollArea className="flex-1">
           <div id="channel-list" className="space-y-3 p-2">
+            {showReturnToWait && onReturnToWait ? (
+              <Button
+                id="btn-return-wait-channel"
+                variant="outline"
+                size="xs"
+                className="w-full justify-start border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                onClick={onReturnToWait}
+              >
+                <Undo2 className="h-3 w-3 shrink-0" />
+                <span className="truncate">未加入频道，返回入群引导</span>
+              </Button>
+            ) : null}
             {groups.map((g) => {
               if (g.items.length === 0) return null;
               return (
@@ -95,6 +163,7 @@ export function ChannelSidebar({
                   <ItemGroup className="gap-0.5">
                     {g.items.map((c) => {
                       const isActive = activeChannelId === c.id;
+                      const isMuted = Boolean(c.muted);
                       return (
                         <Item
                           key={c.id}
@@ -104,7 +173,8 @@ export function ChannelSidebar({
                             'w-full flex-nowrap gap-1.5 px-2 py-1.5 text-left text-xs cursor-pointer',
                             isActive
                               ? 'bg-primary/12 font-medium text-primary'
-                              : 'text-foreground/85 hover:bg-accent hover:text-accent-foreground'
+                              : 'text-foreground/85 hover:bg-accent hover:text-accent-foreground',
+                            isMuted && !isActive && 'opacity-60'
                           )}
                         >
                           <button type="button" onClick={() => onSelectChannel(c.id)}>
@@ -116,6 +186,9 @@ export function ChannelSidebar({
                                 <span className={cn('truncate', isActive && 'font-medium')}>
                                   {displayChannelTitle(c)}
                                 </span>
+                                {isMuted ? (
+                                  <BellOff className="h-3 w-3 shrink-0 text-muted-foreground" />
+                                ) : null}
                                 {c.watched ? (
                                   <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-500" />
                                 ) : null}
@@ -154,6 +227,125 @@ export function ChannelSidebar({
             ) : null}
           </div>
         </ScrollArea>
+
+        {canBrowsePublicChannels && onListPublicChannels && onJoinPublicChannel ? (
+          <div className="border-t border-border bg-card/80 p-2 space-y-2">
+            {pickerOpen ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1">
+                  <Input
+                    value={pickerQuery}
+                    onChange={(e) => setPickerQuery(e.target.value)}
+                    placeholder="筛选公开频道..."
+                    className="h-7 flex-1 text-xs"
+                  />
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    disabled={pickerLoading}
+                    onClick={() => void loadPublic()}
+                    title="刷新公开频道列表"
+                    aria-label="刷新公开频道列表"
+                  >
+                    <RefreshCw className={cn('h-3 w-3', pickerLoading && 'animate-spin')} />
+                  </Button>
+                </div>
+
+                {pickerError ? (
+                  <p className="text-[11px] text-destructive">{pickerError}</p>
+                ) : pickerLoading && publicChannels.length === 0 ? (
+                  <p className="py-2 text-center text-[11px] text-muted-foreground">加载中...</p>
+                ) : visiblePublicChannels.length === 0 ? (
+                  <p className="py-2 text-center text-[11px] text-muted-foreground">
+                    无匹配公开频道
+                  </p>
+                ) : (
+                  <div className="max-h-44 space-y-0.5 overflow-y-auto rounded border border-border bg-background p-1">
+                    {visiblePublicChannels.map((ch) => {
+                      const isJoining = joiningId === ch.id;
+                      return (
+                        <div
+                          key={ch.id}
+                          className="flex items-center justify-between gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-accent/50"
+                        >
+                          <span className="flex min-w-0 items-center gap-1">
+                            <Hash className="h-3 w-3 shrink-0 text-muted-foreground" />
+                            <span className="truncate">{ch.name}</span>
+                          </span>
+                          {ch.isMember ? (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="h-5 px-1.5 text-[10px]"
+                              onClick={() => {
+                                onSelectChannel(ch.id);
+                                setPickerOpen(false);
+                              }}
+                            >
+                              打开
+                            </Button>
+                          ) : (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              className="h-5 px-1.5 text-[10px]"
+                              disabled={Boolean(joiningId)}
+                              onClick={async () => {
+                                setJoiningId(ch.id);
+                                setMissingScopeInfo(null);
+                                try {
+                                  const res = await onJoinPublicChannel(ch.id, ch.name);
+                                  if (res.missingScope) {
+                                    setMissingScopeInfo({
+                                      channelName: ch.name,
+                                      inviteCommand: res.inviteCommand || '/invite @bot',
+                                    });
+                                  } else if (res.joined) {
+                                    setPickerOpen(false);
+                                  }
+                                } finally {
+                                  setJoiningId(null);
+                                }
+                              }}
+                            >
+                              {isJoining ? '...' : '加入'}
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {missingScopeInfo ? (
+                  <p className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] leading-relaxed text-foreground">
+                    {`缺少 channels:join 权限，已复制 ${missingScopeInfo.inviteCommand}，发到 #${missingScopeInfo.channelName} 即可`}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            <Button
+              id="btn-sidebar-browse-public"
+              variant="outline"
+              size="xs"
+              className="w-full justify-between"
+              onClick={() => {
+                const next = !pickerOpen;
+                setPickerOpen(next);
+                if (next) void loadPublic();
+              }}
+            >
+              <span className="flex items-center gap-1">
+                <Plus className="h-3 w-3" />
+                <span>{pickerOpen ? '收起公开频道列表' : '加入公开频道'}</span>
+              </span>
+              <ChevronDown
+                className={cn('h-3 w-3 transition-transform', pickerOpen && 'rotate-180')}
+              />
+            </Button>
+          </div>
+        ) : null}
       </aside>
     </>
   );

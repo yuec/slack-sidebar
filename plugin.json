@@ -1,8 +1,8 @@
 {
   "name": "slack-sidebar",
   "displayName": "Slack Sidebar",
-  "version": "2.1.0",
-  "description": "Zero-setup Slack side panel and Sidecar for Antigravity: one-click PKCE pure-user sign-in, 3s channel/DM polling with auto-refreshing tokens, message quoting/recall, and event-driven auto-wakeup.",
+  "version": "3.0.0",
+  "description": "Peer-to-peer multi-identity Slack side panel and Sidecar for Antigravity: dedicated Slack Bots (App Factory or manual xoxb-) and PKCE human accounts per conversation, auto-discovered channels, and dual-channel event wakeup.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Slack sidebar and summarize unread messages",

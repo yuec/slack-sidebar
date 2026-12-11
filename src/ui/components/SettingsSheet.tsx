@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, Copy, ExternalLink, LogIn, LogOut, Trash2, X } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Bot,
+  ChevronDown,
+  KeyRound,
+  RefreshCw,
+  Trash2,
+  User,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -21,186 +31,183 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { avatarColor, avatarInitials, cn } from '@/lib/utils';
 import type {
+  AgentApiInfo,
   AuthNotice,
+  HostCapabilities,
+  InboxItem,
+  ListenScope,
   OAuthStatus,
+  SafeAppFactory,
   SafeConfig,
-  SelfIdentity,
-  WakeupLogEntry,
+  SafeIdentity,
 } from '@/types';
 
 interface SettingsSheetProps {
   open: boolean;
   clientUiVersion: string;
+  boundIdentity: SafeIdentity | null;
   config: SafeConfig | null;
-  selfIdentity: SelfIdentity | null;
+  appFactory: SafeAppFactory | null;
+  agentApi: AgentApiInfo | null;
   oauthStatus: OAuthStatus | null;
   authNotice: AuthNotice | null;
-  wakeupLogs: WakeupLogEntry[];
+  inboxItems: InboxItem[];
+  capabilities: HostCapabilities;
   onClose: () => void;
-  onStartOAuth: () => void;
-  onReopenOAuthUrl: (url: string) => void;
-  onCopyOAuthUrl: (url: string) => void;
-  onCancelOAuth: () => void;
-  onSignOut: () => Promise<void>;
+  onSwitchIdentity: (opts?: { clearBoundConversation?: boolean }) => Promise<void>;
+  onSendHandshake: (identityId: string) => Promise<void>;
+  onReauthIdentity: (identityId: string) => Promise<void>;
+  onReplaceBotToken: (identityId: string, name: string, botToken: string) => Promise<void>;
+  onRemoveIdentity: (identityId: string) => Promise<void>;
+  onSaveAppFactory: (payload: {
+    configToken?: string;
+    configRefreshToken?: string;
+    clear?: boolean;
+  }) => Promise<void>;
   onSaveSettings: (patch: {
-    demoMode: boolean;
+    identityId?: string;
+    name?: string;
+    aliases?: string;
+    enabled?: boolean;
+    listenScope?: ListenScope;
     pollIntervalSec: number;
-    wakeup: {
+    clearBoundConversation?: boolean;
+    wakeup?: {
       enabled: boolean;
-      mode: string;
-      targetConversationId: string;
-      triggerOnSelfMention: boolean;
+      triggerOnMention: boolean;
       triggerOnDirectMessage: boolean;
       triggerOnAllMessages: boolean;
-      activeChannelOnly: boolean;
-      watchedChannelsOnly: boolean;
       triggerKeywords: string;
+      maxAutomatedHops: number;
       cooldownSec: number;
+      autoHandshake: boolean;
     };
   }) => Promise<string>;
-  onClearLogs: () => Promise<void>;
+  onClearLogs: (identityId: string) => Promise<void>;
 }
 
-const MODE_DESCRIPTIONS: Record<string, string> = {
-  'active-pane':
-    '仅当本对话右侧边栏当前选中的频道/私信收到匹配消息（含主消息与线程回复）时，精准唤醒当前对话。',
-  'send-message':
-    '由后台 Sidecar 通过 agentapi send-message 追加到下方指定的 Antigravity Conversation ID。',
-  'new-conversation':
-    '由后台 Sidecar 通过 agentapi new-conversation 为每条触发消息新建一个 Antigravity 对话。',
+const LISTEN_SCOPE_DESC: Record<ListenScope, string> = {
+  all_joined: '监听该身份已加入的所有未静音频道及私信（Bot 多群协作推荐）。',
+  active_only: '仅监听当前侧边栏正在查看的频道及加星标（★）的频道（真人账号推荐）。',
 };
 
 export function SettingsSheet({
   open,
   clientUiVersion,
+  boundIdentity,
   config,
-  selfIdentity,
+  appFactory,
+  agentApi,
   oauthStatus,
   authNotice,
-  wakeupLogs,
+  inboxItems,
+  capabilities,
   onClose,
-  onStartOAuth,
-  onReopenOAuthUrl,
-  onCopyOAuthUrl,
-  onCancelOAuth,
-  onSignOut,
+  onSwitchIdentity,
+  onSendHandshake,
+  onReauthIdentity,
+  onReplaceBotToken,
+  onRemoveIdentity,
+  onSaveAppFactory,
   onSaveSettings,
   onClearLogs,
 }: SettingsSheetProps) {
-  const [wakeEnabled, setWakeEnabled] = useState(false);
-  const [wakeMode, setWakeMode] = useState('active-pane');
-  const [wakeConv, setWakeConv] = useState('');
-  const [wakeSelfMention, setWakeSelfMention] = useState(true);
+  const [identName, setIdentName] = useState('');
+  const [aliases, setAliases] = useState('');
+  const [listenScope, setListenScope] = useState<ListenScope>('all_joined');
+  const [wakeEnabled, setWakeEnabled] = useState(true);
+  const [wakeMention, setWakeMention] = useState(true);
   const [wakeDm, setWakeDm] = useState(true);
   const [wakeAll, setWakeAll] = useState(false);
-  const [wakeActiveOnly, setWakeActiveOnly] = useState(true);
-  const [wakeWatched, setWakeWatched] = useState(false);
   const [wakeKeywords, setWakeKeywords] = useState('');
-  const [wakeCooldown, setWakeCooldown] = useState('0');
+  const [maxHops, setMaxHops] = useState('10');
+  const [cooldown, setCooldown] = useState('0');
+  const [autoHandshake, setAutoHandshake] = useState(true);
   const [pollSec, setPollSec] = useState('3');
-  const [demoMode, setDemoMode] = useState(true);
+
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [factoryOpen, setFactoryOpen] = useState(false);
+  const [replaceTokenOpen, setReplaceTokenOpen] = useState(false);
+  const [newBotToken, setNewBotToken] = useState('');
+  const [factoryRefreshInput, setFactoryRefreshInput] = useState('');
+  const [factoryTokenInput, setFactoryTokenInput] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!open || !config) return;
-    const w = config.wakeup || {};
-    setWakeEnabled(Boolean(w.enabled));
-    setWakeMode(w.mode || 'active-pane');
-    setWakeConv(w.targetConversationId || '');
-    setWakeSelfMention(w.triggerOnSelfMention !== false);
-    setWakeDm(w.triggerOnDirectMessage !== false);
-    setWakeAll(Boolean(w.triggerOnAllMessages));
-    setWakeActiveOnly(w.activeChannelOnly !== false);
-    setWakeWatched(Boolean(w.watchedChannelsOnly));
-    const kwList = Array.isArray(w.triggerKeywords) ? w.triggerKeywords : [];
-    setWakeKeywords(kwList.join(', '));
-    setWakeCooldown(String(Number(w.cooldownSec ?? 0)));
-    setPollSec(String(config.pollIntervalSec || 3));
-    setDemoMode(Boolean(config.demoMode));
-  }, [open, config]);
-
-  useEffect(() => {
-    if (open) {
-      setAdvancedOpen(false);
-      setSyncMsg('');
+    if (!open) return;
+    setPollSec(String(config?.pollIntervalSec || 3));
+    if (boundIdentity) {
+      setIdentName(boundIdentity.name || '');
+      setAliases((boundIdentity.aliases || []).join(', '));
+      setListenScope(boundIdentity.listenScope || 'all_joined');
+      setWakeEnabled(Boolean(boundIdentity.wakeup?.enabled));
+      setWakeMention(boundIdentity.wakeup?.triggerOnMention !== false);
+      setWakeDm(boundIdentity.wakeup?.triggerOnDirectMessage !== false);
+      setWakeAll(Boolean(boundIdentity.wakeup?.triggerOnAllMessages));
+      setWakeKeywords((boundIdentity.wakeup?.triggerKeywords || []).join(', '));
+      setMaxHops(String(Number(boundIdentity.wakeup?.maxAutomatedHops ?? 10)));
+      setCooldown(String(Number(boundIdentity.wakeup?.cooldownSec ?? 0)));
+      setAutoHandshake(boundIdentity.wakeup?.autoHandshake !== false);
     }
-  }, [open]);
+    setConfirmDelete(false);
+    setReplaceTokenOpen(false);
+    setNewBotToken('');
+    setSyncMsg('');
+  }, [open, boundIdentity, config?.pollIntervalSec]);
 
   if (!open) return null;
 
-  const isLoggedIn = Boolean(!config?.demoMode && config?.hasUserToken);
+  const isRealIdentity = Boolean(boundIdentity);
+  const isBot = boundIdentity?.kind === 'bot';
   const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
 
-  const idLabel =
-    selfIdentity?.displayName || selfIdentity?.name || selfIdentity?.userId || 'Slack 用户';
-  const metaParts: string[] = [];
-  if (selfIdentity?.userId) metaParts.push(selfIdentity.userId);
-  if (config?.teamName) metaParts.push(config.teamName);
-  metaParts.push(`自动同步 ${config?.pollIntervalSec || 3}s`);
-
-  let accountBadgeVariant: 'secondary' | 'destructive' | 'success' = 'secondary';
-  let accountBadgeText = '未登录 (Demo)';
-  if (isLoggedIn && authNotice) {
-    accountBadgeVariant = 'destructive';
-    accountBadgeText = '登录已过期';
-  } else if (isLoggedIn) {
-    accountBadgeVariant = 'success';
-    accountBadgeText = `自动同步 ${config?.pollIntervalSec || 3}s`;
-  }
-
-  let selfPillText = '当前本人账号：等待 Sidecar 同步身份...';
-  if (config?.demoMode) {
-    selfPillText = '当前身份：Demo 演示账号 (@you)';
-  } else if (selfIdentity?.userId) {
-    selfPillText = `当前本人账号：@${idLabel} (${selfIdentity.userId})`;
-  }
-
   const parsedKwList = wakeKeywords
-    .split(',')
+    .split(/[,，\n]/)
     .map((s) => s.trim())
     .filter(Boolean);
-  const cdNum = Number(wakeCooldown || 0);
+  const parsedAliasList = aliases
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cdNum = Number(cooldown || 0);
+  const hopsNum = Number(maxHops || 10);
   const advParts: string[] = [];
+  if (parsedAliasList.length) advParts.push(`${parsedAliasList.length} 个别名`);
   if (parsedKwList.length) advParts.push(`${parsedKwList.length} 个关键词`);
+  if (hopsNum > 0) advParts.push(`防环 ${hopsNum}`);
   if (cdNum > 0) advParts.push(`冷却 ${cdNum}s`);
 
   async function handleSave() {
     setSaving(true);
     try {
-      const rawCooldown = wakeCooldown.trim();
-      const cooldownSec = rawCooldown === '' ? 0 : Math.max(0, Number(rawCooldown) || 0);
-      const resultMsg = await onSaveSettings({
-        demoMode,
+      const cleanCooldown = cooldown.trim();
+      const cleanHops = maxHops.trim();
+      const msg = await onSaveSettings({
+        identityId: isRealIdentity ? boundIdentity?.id : undefined,
+        name: identName.trim() || undefined,
+        aliases,
+        listenScope,
         pollIntervalSec: Math.max(3, Math.min(60, Number(pollSec) || 3)),
         wakeup: {
           enabled: wakeEnabled,
-          mode: wakeMode,
-          targetConversationId: wakeConv.trim(),
-          triggerOnSelfMention: wakeSelfMention,
+          triggerOnMention: wakeMention,
           triggerOnDirectMessage: wakeDm,
           triggerOnAllMessages: wakeAll,
-          activeChannelOnly: wakeMode === 'active-pane' ? true : wakeActiveOnly,
-          watchedChannelsOnly: wakeWatched,
           triggerKeywords: wakeKeywords,
-          cooldownSec,
+          maxAutomatedHops:
+            cleanHops === '' ? 10 : Math.max(0, Math.min(100, Number(cleanHops) || 0)),
+          cooldownSec:
+            cleanCooldown === '' ? 0 : Math.max(0, Math.min(3600, Number(cleanCooldown) || 0)),
+          autoHandshake,
         },
       });
-      setSyncMsg(resultMsg);
+      setSyncMsg(msg);
     } catch (err) {
       setSyncMsg(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
-    }
-  }
-
-  async function handleSignOutClick() {
-    try {
-      await onSignOut();
-      setSyncMsg('已退出当前 Slack 账号，可随时再次一键登录。');
-    } catch {
-      // handled in parent
     }
   }
 
@@ -229,318 +236,370 @@ export function SettingsSheet({
       </div>
 
       <div className="flex-1 space-y-3 overflow-y-auto p-3">
-        {/* Slack Account Card */}
-        <Card id="settings-account-card">
-          <CardHeader>
-            <CardTitle>Slack 账号</CardTitle>
-            <Badge id="account-transport-badge" variant={accountBadgeVariant}>
-              {accountBadgeText}
-            </Badge>
-          </CardHeader>
-          <CardContent className="space-y-2.5">
-            {isLoggedIn ? (
-              <div id="account-logged-in" className="space-y-2.5">
-                <div className="flex items-center gap-2.5">
-                  <Avatar id="account-avatar" className="h-9 w-9">
-                    <AvatarFallback
-                      style={{ backgroundColor: avatarColor(selfIdentity?.userId || idLabel) }}
-                    >
-                      {avatarInitials(idLabel)}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="min-w-0 flex-1">
-                    <div id="account-name" className="truncate text-[13px] font-semibold">
-                      {idLabel.startsWith('@') ? idLabel : `@${idLabel}`}
-                    </div>
-                    <div id="account-meta" className="truncate text-[11px] text-muted-foreground">
-                      {metaParts.join(' / ')}
-                    </div>
+        {/* 1. Bound Identity Card */}
+        {boundIdentity ? (
+          <Card id="settings-identity-card">
+            <CardHeader>
+              <CardTitle>当前绑定身份</CardTitle>
+              <Badge variant={isBot ? 'accent' : 'secondary'}>
+                {isBot ? 'Bot' : '真人账号'}
+              </Badge>
+            </CardHeader>
+            <CardContent className="space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <Avatar className="h-9 w-9">
+                  <AvatarFallback
+                    className="text-xs text-white"
+                    style={{
+                      backgroundColor: avatarColor(boundIdentity.userId || boundIdentity.id),
+                    }}
+                  >
+                    {avatarInitials(boundIdentity.name)}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    {isBot ? (
+                      <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    ) : (
+                      <User className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    )}
+                    <span className="truncate text-[13px] font-semibold">
+                      {`@${boundIdentity.name}`}
+                    </span>
+                  </div>
+                  <div className="truncate text-[11px] text-muted-foreground">
+                    {`${boundIdentity.id} / ${boundIdentity.teamName || boundIdentity.teamId || 'Slack'}`}
                   </div>
                 </div>
+              </div>
 
-                {authNotice?.message ? (
-                  <div
-                    id="account-auth-notice"
-                    className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive"
-                  >
-                    {authNotice.message}
+              {isRealIdentity ? (
+                <div className="space-y-1 rounded-md border border-border bg-secondary/45 px-2.5 py-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">后台对话绑定</span>
+                    <span className="font-mono text-foreground">
+                      {boundIdentity.boundConversationId || '未登记'}
+                    </span>
                   </div>
-                ) : null}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">agentapi 离线唤醒</span>
+                    <span className="text-foreground">
+                      {agentApi?.found ? '可用' : '未检测到可执行文件'}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
 
-                <div className="flex items-center gap-2">
-                  <Button id="btn-oauth-relogin" variant="outline" size="xs" onClick={onStartOAuth}>
-                    切换 / 重新登录
-                  </Button>
+              {authNotice?.message ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive">
+                  {authNotice.message}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button variant="outline" size="xs" onClick={() => void onSwitchIdentity()}>
+                  <ArrowLeftRight className="h-3 w-3" />
+                  <span>切换身份</span>
+                </Button>
+
+                {isRealIdentity && boundIdentity.boundConversationId ? (
                   <Button
-                    id="btn-sign-out"
-                    variant="destructive"
+                    id="btn-unbind-clear-bg"
+                    variant="outline"
                     size="xs"
-                    onClick={() => void handleSignOutClick()}
+                    onClick={() => void onSwitchIdentity({ clearBoundConversation: true })}
                   >
-                    <LogOut className="h-3 w-3" />
-                    <span>退出登录</span>
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-
-            {!isLoggedIn || oauthWaiting ? (
-              <div id="oauth-login-box" className="space-y-2">
-                {!oauthWaiting ? (
-                  <Button id="btn-oauth-login" className="w-full" onClick={onStartOAuth}>
-                    <LogIn className="h-3.5 w-3.5" />
-                    <span>使用 Slack 一键登录</span>
+                    退出并停用后台
                   </Button>
                 ) : null}
-                <p className="text-[11px] text-muted-foreground">
-                  纯用户身份 PKCE 授权，无需创建 App 或填写任何密钥。
-                </p>
 
-                {oauthWaiting ? (
-                  <div
-                    id="oauth-waiting-box"
-                    className="space-y-2 rounded-md border border-border bg-secondary/50 p-2.5"
+                {isRealIdentity && capabilities?.message ? (
+                  <Button
+                    id="btn-sync-handshake"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => void onSendHandshake(boundIdentity.id)}
                   >
-                    <div className="relative h-0.5 w-full overflow-hidden rounded-full bg-muted">
-                      <div className="thin-progress-bar h-full w-1/3 rounded-full bg-primary" />
-                    </div>
-                    <div id="oauth-waiting-text" className="text-xs font-medium text-foreground">
-                      {oauthStatus?.status === 'exchanging'
-                        ? '已收到回调，正在换取 Slack 凭证并同步工作区...'
-                        : '正在等待浏览器完成 Slack 授权...'}
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <Button
-                        id="btn-oauth-reopen"
-                        variant="outline"
-                        size="xs"
-                        onClick={() =>
-                          oauthStatus?.authorizeUrl && onReopenOAuthUrl(oauthStatus.authorizeUrl)
-                        }
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        <span>重新打开授权页</span>
-                      </Button>
-                      <Button
-                        id="btn-oauth-copy-url"
-                        variant="outline"
-                        size="xs"
-                        onClick={() =>
-                          oauthStatus?.authorizeUrl && onCopyOAuthUrl(oauthStatus.authorizeUrl)
-                        }
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>复制链接</span>
-                      </Button>
-                      <Button id="btn-oauth-cancel" variant="ghost" size="xs" onClick={onCancelOAuth}>
-                        取消
-                      </Button>
-                    </div>
-                  </div>
+                    <RefreshCw className="h-3 w-3" />
+                    <span>同步身份到本对话</span>
+                  </Button>
+                ) : null}
+
+                {isRealIdentity && boundIdentity.boundConversationId ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={async () => {
+                      await onSaveSettings({
+                        identityId: boundIdentity.id,
+                        pollIntervalSec: Math.max(3, Math.min(60, Number(pollSec) || 3)),
+                        clearBoundConversation: true,
+                      });
+                    }}
+                  >
+                    仅清除后台绑定
+                  </Button>
+                ) : null}
+
+                {isRealIdentity && (!isBot || boundIdentity.hasClientCredentials) ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={oauthWaiting}
+                    onClick={() => void onReauthIdentity(boundIdentity.id)}
+                  >
+                    重新授权
+                  </Button>
+                ) : null}
+
+                {isRealIdentity && isBot ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setReplaceTokenOpen((v) => !v)}
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    <span>更换 xoxb-</span>
+                  </Button>
+                ) : null}
+
+                {isRealIdentity ? (
+                  <Button
+                    id="btn-remove-identity"
+                    variant={confirmDelete ? 'destructive' : 'ghost'}
+                    size="xs"
+                    onClick={() => {
+                      if (!confirmDelete) {
+                        setConfirmDelete(true);
+                      } else {
+                        void onRemoveIdentity(boundIdentity.id);
+                      }
+                    }}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>{confirmDelete ? '确认删除身份?' : '删除身份'}</span>
+                  </Button>
                 ) : null}
               </div>
-            ) : null}
-          </CardContent>
-        </Card>
 
-        {/* 1. Wakeup Mode */}
-        <Card>
-          <CardHeader>
-            <CardTitle>1. 唤醒方式</CardTitle>
-            <span className="text-[11px] text-muted-foreground">选择触发目标</span>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="set-wake-enabled" className="text-xs font-semibold cursor-pointer">
-                启用消息事件唤醒
-              </Label>
-              <Switch
-                id="set-wake-enabled"
-                checked={wakeEnabled}
-                onCheckedChange={setWakeEnabled}
-              />
-            </div>
-
-            <div id="wake-config-body" className={cn('space-y-2.5', !wakeEnabled && 'opacity-55')}>
-              <div className="space-y-1.5">
-                <Label htmlFor="set-wake-mode">唤醒模式</Label>
-                <Select value={wakeMode} onValueChange={setWakeMode}>
-                  <SelectTrigger id="set-wake-mode">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="active-pane">当前对话（侧边栏联动 / 推荐）</SelectItem>
-                    <SelectItem value="send-message">指定对话（后台 Sidecar / agentapi）</SelectItem>
-                    <SelectItem value="new-conversation">新建对话（后台 Sidecar / agentapi）</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div
-                id="wake-mode-desc"
-                className="rounded-md border border-border bg-secondary/45 px-2.5 py-2 text-[11px] text-muted-foreground"
-              >
-                {MODE_DESCRIPTIONS[wakeMode] || MODE_DESCRIPTIONS['active-pane']}
-              </div>
-
-              {wakeMode === 'send-message' ? (
-                <div id="wake-send-msg-fields" className="space-y-2.5 pt-0.5">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="set-wake-conv">目标 Conversation ID</Label>
+              {replaceTokenOpen && isRealIdentity && isBot ? (
+                <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-2.5">
+                  <Label htmlFor="inp-replace-bot-token">粘贴新的 Bot Token (xoxb-...)</Label>
+                  <div className="flex items-center gap-1.5">
                     <Input
-                      id="set-wake-conv"
-                      value={wakeConv}
-                      onChange={(e) => setWakeConv(e.target.value)}
-                      placeholder="如 b7012c3b-..."
+                      id="inp-replace-bot-token"
+                      type="password"
+                      value={newBotToken}
+                      onChange={(e) => setNewBotToken(e.target.value)}
+                      placeholder="xoxb-..."
                     />
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor="set-wake-active-only" className="cursor-pointer font-normal">
-                      仅当右侧边栏当前选中该频道时唤醒
-                    </Label>
-                    <Switch
-                      id="set-wake-active-only"
-                      checked={wakeActiveOnly}
-                      onCheckedChange={setWakeActiveOnly}
-                    />
+                    <Button
+                      size="xs"
+                      disabled={!newBotToken.trim().startsWith('xoxb-')}
+                      onClick={async () => {
+                        await onReplaceBotToken(boundIdentity.id, identName, newBotToken.trim());
+                        setReplaceTokenOpen(false);
+                        setNewBotToken('');
+                      }}
+                    >
+                      更新
+                    </Button>
                   </div>
                 </div>
               ) : null}
+            </CardContent>
+          </Card>
+        ) : null}
 
-              {wakeMode !== 'active-pane' ? (
-                <div id="wake-bg-scope-fields" className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor="set-wake-watched" className="cursor-pointer font-normal">
-                      仅在已加星标（★）的频道触发
-                    </Label>
-                    <Switch
-                      id="set-wake-watched"
-                      checked={wakeWatched}
-                      onCheckedChange={setWakeWatched}
-                    />
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    后台模式推荐开启，避免非关注群消息误触发。
-                  </p>
-                </div>
-              ) : null}
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* 2. Triggers */}
-        <Card id="settings-card-triggers" className={cn(!wakeEnabled && 'opacity-55')}>
-          <CardHeader>
-            <CardTitle>2. 触发条件</CardTitle>
-            <span className="text-[11px] text-muted-foreground">主消息与线程回复均生效</span>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div
-              id="wake-self-identity-pill"
-              className="rounded-md border border-border bg-secondary/50 px-2.5 py-1.5 text-[11px] font-medium text-foreground"
-            >
-              {selfPillText}
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="space-y-0.5">
+        {/* 2. Per-Identity Listen Scope & Triggers */}
+        {isRealIdentity && boundIdentity ? (
+          <>
+            <Card>
+              <CardHeader>
+                <CardTitle>1. 监听范围与唤醒</CardTitle>
+                <span className="text-[11px] text-muted-foreground">按当前身份独立生效</span>
+              </CardHeader>
+              <CardContent className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="set-wake-self-mention" className="font-semibold cursor-pointer">
-                    被 @我 时触发
+                  <Label htmlFor="set-wake-enabled" className="text-xs font-semibold cursor-pointer">
+                    启用消息事件唤醒
                   </Label>
                   <Switch
-                    id="set-wake-self-mention"
-                    checked={wakeSelfMention}
-                    onCheckedChange={setWakeSelfMention}
+                    id="set-wake-enabled"
+                    checked={wakeEnabled}
+                    onCheckedChange={setWakeEnabled}
                   />
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  自动匹配你的 Slack 真实 ID 与当前昵称（群聊与线程均适用）。
-                </p>
-              </div>
 
-              <div className="space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
-                    收到私信 (1:1 DM) 时触发
-                  </Label>
-                  <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
+                <div className={cn('space-y-2.5', !wakeEnabled && 'opacity-55')}>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="set-listen-scope">频道监听范围</Label>
+                    <Select
+                      value={listenScope}
+                      onValueChange={(v) => setListenScope(v as ListenScope)}
+                    >
+                      <SelectTrigger id="set-listen-scope">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all_joined">全部已加入未静音频道 (Bot 推荐)</SelectItem>
+                        <SelectItem value="active_only">仅当前激活及星标频道 (真人推荐)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="rounded-md border border-border bg-secondary/45 px-2.5 py-2 text-[11px] text-muted-foreground">
+                    {LISTEN_SCOPE_DESC[listenScope]}
+                  </div>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  他人私聊发送消息时，无需 @我 直接触发唤醒。
-                </p>
-              </div>
+              </CardContent>
+            </Card>
 
-              <div className="space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="set-wake-all" className="font-normal cursor-pointer">
-                    接收当前频道的所有消息（含未 @我）
-                  </Label>
-                  <Switch id="set-wake-all" checked={wakeAll} onCheckedChange={setWakeAll} />
+            <Card className={cn(!wakeEnabled && 'opacity-55')}>
+              <CardHeader>
+                <CardTitle>2. 触发条件与防环熔断</CardTitle>
+                <span className="text-[11px] text-muted-foreground">主消息与线程均生效</span>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <Label htmlFor="set-wake-mention" className="font-semibold cursor-pointer">
+                        {`被 @${boundIdentity.name} 时触发`}
+                      </Label>
+                      <p className="text-[11px] text-muted-foreground">
+                        自动匹配 Slack ID、用户名及下方配置的别名
+                      </p>
+                    </div>
+                    <Switch
+                      id="set-wake-mention"
+                      checked={wakeMention}
+                      onCheckedChange={setWakeMention}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
+                        收到私信 (1:1 DM) 时触发
+                      </Label>
+                      <p className="text-[11px] text-muted-foreground">
+                        私聊发送消息时无需 @ 直接唤醒
+                      </p>
+                    </div>
+                    <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <Label htmlFor="set-wake-all" className="font-normal cursor-pointer">
+                        接收范围频道内所有他人/其他 Bot 消息
+                      </Label>
+                      <p className="text-[11px] text-muted-foreground">
+                        多 Bot 同群时不建议开启，以免一句话同时唤醒全部 Agent
+                      </p>
+                    </div>
+                    <Switch id="set-wake-all" checked={wakeAll} onCheckedChange={setWakeAll} />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="set-auto-handshake" className="font-normal cursor-pointer">
+                      绑定侧边栏时自动同步 Conversation ID
+                    </Label>
+                    <Switch
+                      id="set-auto-handshake"
+                      checked={autoHandshake}
+                      onCheckedChange={setAutoHandshake}
+                    />
+                  </div>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  开启后，选中频道内他人发出的每条消息都会唤醒当前对话。
-                </p>
-              </div>
-            </div>
 
-            <Collapsible
-              id="wake-advanced-details"
-              open={advancedOpen}
-              onOpenChange={setAdvancedOpen}
-              className="rounded-md border border-border bg-secondary/35 px-2.5 py-2"
-            >
-              <CollapsibleTrigger asChild>
-                <button
-                  type="button"
-                  className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground cursor-pointer"
+                <Collapsible
+                  open={advancedOpen}
+                  onOpenChange={setAdvancedOpen}
+                  className="rounded-md border border-border bg-secondary/35 px-2.5 py-2"
                 >
-                  <span id="wake-advanced-summary-text">
-                    {advParts.length
-                      ? `高级过滤（${advParts.join(' / ')}）`
-                      : '高级过滤（关键词 / 冷却防刷屏）'}
-                  </span>
-                  <ChevronDown
-                    className={cn(
-                      'h-3.5 w-3.5 text-muted-foreground transition-transform',
-                      advancedOpen && 'rotate-180'
-                    )}
-                  />
-                </button>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="space-y-2.5 pt-2.5">
-                <div className="space-y-1.5">
-                  <Label htmlFor="set-wake-keywords">
-                    额外触发关键词（可选，逗号分隔，留空即可）
-                  </Label>
-                  <Input
-                    id="set-wake-keywords"
-                    value={wakeKeywords}
-                    onChange={(e) => setWakeKeywords(e.target.value)}
-                    placeholder="例如：urgent, 紧急（留空则不限制）"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="set-wake-cooldown">同频道唤醒冷却（秒，0 表示不冷却）</Label>
-                  <Input
-                    id="set-wake-cooldown"
-                    type="number"
-                    min={0}
-                    max={3600}
-                    value={wakeCooldown}
-                    onChange={(e) => setWakeCooldown(e.target.value)}
-                  />
-                </div>
-              </CollapsibleContent>
-            </Collapsible>
-          </CardContent>
-        </Card>
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground cursor-pointer"
+                    >
+                      <span>
+                        {advParts.length
+                          ? `高级参数（${advParts.join(' / ')}）`
+                          : '高级参数（名称 / 别名 / 关键词 / 防环 / 冷却）'}
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          'h-3.5 w-3.5 text-muted-foreground transition-transform',
+                          advancedOpen && 'rotate-180'
+                        )}
+                      />
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="space-y-2.5 pt-2.5">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="set-ident-name">身份显示名称</Label>
+                      <Input
+                        id="set-ident-name"
+                        value={identName}
+                        onChange={(e) => setIdentName(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="set-ident-aliases">@提及别名（逗号分隔，例如：主控, pm）</Label>
+                      <Input
+                        id="set-ident-aliases"
+                        value={aliases}
+                        onChange={(e) => setAliases(e.target.value)}
+                        placeholder="例如：主控, tech-lead"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="set-wake-keywords">额外触发关键词（逗号分隔，留空不限制）</Label>
+                      <Input
+                        id="set-wake-keywords"
+                        value={wakeKeywords}
+                        onChange={(e) => setWakeKeywords(e.target.value)}
+                        placeholder="例如：urgent, 审批"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="set-max-hops">线程防互 @ 熔断跳数</Label>
+                        <Input
+                          id="set-max-hops"
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={maxHops}
+                          onChange={(e) => setMaxHops(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="set-wake-cooldown">同频道冷却（秒）</Label>
+                        <Input
+                          id="set-wake-cooldown"
+                          type="number"
+                          min={0}
+                          max={3600}
+                          value={cooldown}
+                          onChange={(e) => setCooldown(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
+              </CardContent>
+            </Card>
+          </>
+        ) : null}
 
-        {/* 3. Sync Settings */}
+        {/* 3. Global Sync & App Factory */}
         <Card>
           <CardHeader>
-            <CardTitle>3. 同步设置</CardTitle>
-            <span className="text-[11px] text-muted-foreground">纯用户身份轮询</span>
+            <CardTitle>3. 全局轮询与 Bot 工厂</CardTitle>
+            <span className="text-[11px] text-muted-foreground">合并频道去重拉取</span>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="space-y-1.5">
@@ -555,12 +614,80 @@ export function SettingsSheet({
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="set-demo-mode" className="cursor-pointer font-normal">
-                启用 Demo 演示模式（关闭后使用已登录的 Slack 账号）
-              </Label>
-              <Switch id="set-demo-mode" checked={demoMode} onCheckedChange={setDemoMode} />
-            </div>
+            <Collapsible
+              open={factoryOpen}
+              onOpenChange={setFactoryOpen}
+              className="rounded-md border border-border bg-secondary/35 px-2.5 py-2"
+            >
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Wand2 className="h-3.5 w-3.5 text-primary" />
+                    <span>
+                      {appFactory?.configured
+                        ? `App Factory 凭证（已配置 ${appFactory.refreshTokenMasked || appFactory.configTokenMasked}）`
+                        : 'App Factory 凭证（未配置）'}
+                    </span>
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      'h-3.5 w-3.5 text-muted-foreground transition-transform',
+                      factoryOpen && 'rotate-180'
+                    )}
+                  />
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="space-y-2 pt-2.5">
+                <div className="space-y-1.5">
+                  <Label htmlFor="set-factory-refresh">App Configuration Refresh Token (xoxe-1-...)</Label>
+                  <Input
+                    id="set-factory-refresh"
+                    type="password"
+                    value={factoryRefreshInput}
+                    onChange={(e) => setFactoryRefreshInput(e.target.value)}
+                    placeholder="xoxe-1-..."
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="set-factory-token">Config Access Token（可选）</Label>
+                  <Input
+                    id="set-factory-token"
+                    type="password"
+                    value={factoryTokenInput}
+                    onChange={(e) => setFactoryTokenInput(e.target.value)}
+                    placeholder="xoxe.xoxp-..."
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    disabled={!factoryRefreshInput.trim() && !factoryTokenInput.trim()}
+                    onClick={async () => {
+                      await onSaveAppFactory({
+                        configRefreshToken: factoryRefreshInput.trim() || undefined,
+                        configToken: factoryTokenInput.trim() || undefined,
+                      });
+                      setFactoryRefreshInput('');
+                      setFactoryTokenInput('');
+                    }}
+                  >
+                    保存凭证
+                  </Button>
+                  {appFactory?.configured ? (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void onSaveAppFactory({ clear: true })}
+                    >
+                      清空
+                    </Button>
+                  ) : null}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
           </CardContent>
         </Card>
 
@@ -570,7 +697,7 @@ export function SettingsSheet({
           disabled={saving}
           onClick={() => void handleSave()}
         >
-          {saving ? '保存并同步中...' : '保存设置并同步'}
+          {saving ? '保存中...' : '保存设置'}
         </Button>
 
         {syncMsg ? (
@@ -579,46 +706,48 @@ export function SettingsSheet({
           </div>
         ) : null}
 
-        {/* Wakeup Logs */}
-        <Card>
-          <CardHeader>
-            <CardTitle>最近唤醒记录 (wakeup_log)</CardTitle>
-            <Button
-              id="btn-clear-logs"
-              variant="outline"
-              size="xs"
-              onClick={() => void onClearLogs()}
-              title="清空最近唤醒记录"
-            >
-              <Trash2 className="h-3 w-3" />
-              <span>清空记录</span>
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <div id="wakeup-logs" className="space-y-1.5">
-              {wakeupLogs.length === 0 ? (
-                <p className="text-[11px] text-muted-foreground">暂无唤醒记录</p>
-              ) : (
-                wakeupLogs.map((w, idx) => {
-                  const time = new Date(w.created_at).toLocaleTimeString([], { hour12: false });
-                  return (
-                    <div
-                      key={`${w.id ?? idx}-${w.created_at}`}
-                      className="rounded-md border border-border bg-secondary/35 px-2.5 py-1.5 text-[11px]"
-                    >
-                      <div className="font-medium text-foreground">
-                        {`[${time}] ${String(w.status || '').toUpperCase()} / ${w.channel_id} / ${w.matched_rule}`}
+        {/* 4. Identity Inbox / Wakeup Logs */}
+        {boundIdentity ? (
+          <Card>
+            <CardHeader>
+              <CardTitle>投递记录 (identity_inbox)</CardTitle>
+              <Button
+                id="btn-clear-logs"
+                variant="outline"
+                size="xs"
+                onClick={() => void onClearLogs(boundIdentity.id)}
+                title="清空投递记录"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>清空记录</span>
+              </Button>
+            </CardHeader>
+            <CardContent>
+              <div id="wakeup-logs" className="space-y-1.5">
+                {inboxItems.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground">暂无唤醒记录</p>
+                ) : (
+                  inboxItems.map((w) => {
+                    const time = new Date(w.created_at).toLocaleTimeString([], { hour12: false });
+                    return (
+                      <div
+                        key={w.id}
+                        className="rounded-md border border-border bg-secondary/35 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="font-medium text-foreground">
+                          {`[${time}] ${String(w.status || '').toUpperCase()} / ${w.channel_id} / ${w.matched_rule}`}
+                        </div>
+                        <div className="text-muted-foreground">
+                          {`${w.delivery_mode || 'queue'}${w.detail ? ` -> ${w.detail}` : ''}`}
+                        </div>
                       </div>
-                      <div className="text-muted-foreground">
-                        {`${w.command_mode}${w.detail ? ` → ${w.detail}` : ''}`}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </CardContent>
-        </Card>
+                    );
+                  })
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
       </div>
     </section>
   );

@@ -1,9 +1,9 @@
 {
   "name": "slack-sidebar",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "Zero-setup Slack side panel and Sidecar for Antigravity: one-click PKCE pure-user sign-in, 3s channel/DM polling with auto-refreshing tokens, message quoting/recall, and event-driven auto-wakeup.",
+  "description": "Peer-to-peer multi-identity Slack side panel and Sidecar for Antigravity: dedicated Slack Bots (App Factory or manual xoxb-) and PKCE human accounts per conversation, auto-discovered channels, and dual-channel event wakeup.",
   "license": "MIT",
   "engines": {
     "node": ">=22.5.0"

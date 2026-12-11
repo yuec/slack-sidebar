@@ -10,6 +10,7 @@ import {
 import { Banners } from '@/components/Banners';
 import { CapabilitiesSheet } from '@/components/CapabilitiesSheet';
 import { ChannelSidebar } from '@/components/ChannelSidebar';
+import { IdentityOnboarding } from '@/components/IdentityOnboarding';
 import { MessageComposer } from '@/components/MessageComposer';
 import { MessageList } from '@/components/MessageList';
 import { MessageSearchBar } from '@/components/MessageSearchBar';
@@ -19,18 +20,26 @@ import { SettingsSheet } from '@/components/SettingsSheet';
 import { ThreadSheet } from '@/components/ThreadSheet';
 import { ToastBanner } from '@/components/ToastBanner';
 import { TopBar } from '@/components/TopBar';
+import { WaitChannelView } from '@/components/WaitChannelView';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { buildQuotedPayload, buildTranscript } from '@/lib/utils';
 import type {
   ActiveView,
+  AgentApiInfo,
   AuthNotice,
   CapabilitiesCatalog,
   ConfigSchemaField,
   HostCapabilities,
+  IdentityStage,
+  InboxItem,
+  ListenScope,
   OAuthStatus,
   PendingWakeup,
+  PublicChannelOption,
   QuoteItem,
+  SafeAppFactory,
   SafeConfig,
+  SafeIdentity,
   SearchResultMessage,
   SelfIdentity,
   SidecarHealth,
@@ -38,11 +47,10 @@ import type {
   SlackMessage,
   SlackUser,
   UiPayload,
-  WakeupLogEntry,
 } from './types';
 
 const CLIENT_UI_VERSION =
-  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '2.1.0';
+  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '3.0.0';
 
 export function App() {
   const paneId = useMemo(
@@ -51,6 +59,15 @@ export function App() {
       `pane-${Math.random().toString(36).slice(2)}-${Date.now()}`,
     []
   );
+
+  const [stage, setStage] = useState<IdentityStage>('unbound');
+  const [boundIdentity, setBoundIdentity] = useState<SafeIdentity | null>(null);
+  const [identities, setIdentities] = useState<SafeIdentity[]>([]);
+  const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
+  const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
+  const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
+  const [blockedThreads, setBlockedThreads] = useState<InboxItem[]>([]);
+  const [autoHandshake, setAutoHandshake] = useState(true);
 
   const [channels, setChannels] = useState<SlackChannel[]>([]);
   const [users, setUsers] = useState<SlackUser[]>([]);
@@ -72,7 +89,7 @@ export function App() {
   const [capabilitiesCatalog, setCapabilitiesCatalog] = useState<CapabilitiesCatalog | null>(null);
   const [selfIdentity, setSelfIdentity] = useState<SelfIdentity | null>(null);
   const [serverPluginVersion, setServerPluginVersion] = useState<string | null>(null);
-  const [wakeupLogs, setWakeupLogs] = useState<WakeupLogEntry[]>([]);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [msgSearchOpen, setMsgSearchOpen] = useState(false);
   const [msgSearchQuery, setMsgSearchQuery] = useState('');
@@ -92,6 +109,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [capsOpen, setCapsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [browseDmsWhileWaiting, setBrowseDmsWhileWaiting] = useState(false);
   const [bootstrapped, setBootstrapped] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hostCapabilities, setHostCapabilities] = useState<HostCapabilities>(null);
@@ -99,10 +117,12 @@ export function App() {
   const appRef = useRef<McpApp | null>(null);
   const hostCapsRef = useRef<HostCapabilities>(null);
   const seqRef = useRef(0);
+  const boundIdentityIdRef = useRef<string | null>(null);
   const activeChannelIdRef = useRef<string | null>(null);
   const activeThreadTsRef = useRef<string | null>(null);
   const activeChannelRef = useRef<SlackChannel | null>(null);
-  const paneBaselineTsRef = useRef<string | null>(null);
+  const autoHandshakeRef = useRef(true);
+  const handshakenIdentitiesRef = useRef<Set<string>>(new Set());
   const pollingRef = useRef(false);
   const threadRequestIdRef = useRef(0);
   const searchReqIdRef = useRef(0);
@@ -110,6 +130,14 @@ export function App() {
   const oauthPollTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const initializedRef = useRef(false);
+
+  useEffect(() => {
+    autoHandshakeRef.current = autoHandshake;
+  }, [autoHandshake]);
+
+  useEffect(() => {
+    setBrowseDmsWhileWaiting(false);
+  }, [boundIdentity?.id, stage]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -121,18 +149,29 @@ export function App() {
 
   const mergePayload = useCallback((data: UiPayload | undefined | null) => {
     if (!data || typeof data !== 'object') return;
+    if (data.stage) setStage(data.stage);
+    if ('boundIdentity' in data) {
+      const nextBound = data.boundIdentity ?? null;
+      setBoundIdentity(nextBound);
+      boundIdentityIdRef.current = nextBound?.id ?? null;
+    }
+    if (Array.isArray(data.identities)) setIdentities(data.identities);
+    if (data.appFactory) setAppFactory(data.appFactory);
+    if (data.agentApi) setAgentApi(data.agentApi);
+    if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
+    if (Array.isArray(data.blockedThreads)) setBlockedThreads(data.blockedThreads);
     if (Array.isArray(data.channels)) setChannels(data.channels);
     if (Array.isArray(data.users)) setUsers(data.users);
     if (data.activeView) {
       setActiveView(data.activeView);
-      activeChannelIdRef.current = data.activeView.channelId ?? activeChannelIdRef.current;
+      activeChannelIdRef.current = data.activeView.channelId ?? null;
       activeThreadTsRef.current = data.activeView.threadTs ?? null;
     }
     if ('activeChannel' in data) {
       const nextCh = data.activeChannel ?? null;
       setActiveChannel(nextCh);
       activeChannelRef.current = nextCh;
-      if (nextCh?.id) activeChannelIdRef.current = nextCh.id;
+      activeChannelIdRef.current = nextCh?.id ?? null;
     }
     if (Array.isArray(data.messages)) setMessages(data.messages);
     if (Array.isArray(data.threadMessages)) setThreadMessages(data.threadMessages);
@@ -142,9 +181,8 @@ export function App() {
     if (data.config) setConfig(data.config);
     if (Array.isArray(data.configSchema)) setConfigSchema(data.configSchema);
     if (data.capabilities) setCapabilitiesCatalog(data.capabilities);
-    if ('selfIdentity' in data && data.selfIdentity) setSelfIdentity(data.selfIdentity);
+    if ('selfIdentity' in data) setSelfIdentity(data.selfIdentity ?? null);
     if (data.pluginVersion) setServerPluginVersion(data.pluginVersion);
-    if (Array.isArray(data.wakeupLogs)) setWakeupLogs(data.wakeupLogs);
     if (typeof data.seq === 'number') seqRef.current = data.seq;
   }, []);
 
@@ -264,20 +302,48 @@ export function App() {
     [copyTextSafe, showToast]
   );
 
+  const maybeSendHandshake = useCallback(
+    async (identityId: string | undefined | null, prompt: string | undefined | null, forceSend = false) => {
+      if (!identityId || !prompt) return;
+      if (!forceSend && !autoHandshakeRef.current) return;
+      if (!hostCapsRef.current?.message || !appRef.current) return;
+      if (!forceSend && handshakenIdentitiesRef.current.has(identityId)) return;
+
+      handshakenIdentitiesRef.current.add(identityId);
+      try {
+        await appRef.current.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: prompt }],
+        });
+        if (forceSend) {
+          showToast('已向当前对话发送身份握手同步');
+        }
+      } catch {
+        if (!forceSend) {
+          handshakenIdentitiesRef.current.delete(identityId);
+        }
+      }
+    },
+    [showToast]
+  );
+
   const dispatchPendingWakeups = useCallback(
     async (items: PendingWakeup[]) => {
       if (!Array.isArray(items) || items.length === 0) return;
       if (!hostCapsRef.current?.message || !appRef.current) return;
 
       for (const item of items) {
-        if (!item || item.channelId !== activeChannelIdRef.current) continue;
+        if (!item || item.identityId !== boundIdentityIdRef.current) continue;
         try {
-          const claimRes = await callAppTool('app_claim_pane_wakeup', {
-            paneId,
-            channelId: item.channelId,
-            ts: item.ts,
-            matchedRule: item.matchedRule,
-          });
+          const claimRes = await callAppTool(
+            'app_claim_inbox_wakeup',
+            {
+              paneId,
+              identityId: item.identityId,
+              inboxId: item.id,
+            },
+            { applyPayload: false }
+          );
           if (!claimRes?.claimed) continue;
 
           const sendRes = await appRef.current.sendMessage({
@@ -286,10 +352,9 @@ export function App() {
           });
 
           const ok = !sendRes?.isError;
-          await callAppTool('app_finish_pane_wakeup', {
-            paneId,
-            channelId: item.channelId,
-            ts: item.ts,
+          await callAppTool('app_finish_inbox_wakeup', {
+            inboxId: item.id,
+            identityId: item.identityId,
             status: ok ? 'sent' : 'failed',
             detail: ok ? 'dispatched via active-pane' : 'host rejected sendMessage',
           });
@@ -298,10 +363,9 @@ export function App() {
           }
         } catch (err) {
           try {
-            await callAppTool('app_finish_pane_wakeup', {
-              paneId,
-              channelId: item.channelId,
-              ts: item.ts,
+            await callAppTool('app_finish_inbox_wakeup', {
+              inboxId: item.id,
+              identityId: item.identityId,
               status: 'failed',
               detail: err instanceof Error ? err.message : 'sendMessage error',
             });
@@ -324,11 +388,7 @@ export function App() {
       if (initializedRef.current) return;
       initializedRef.current = true;
       try {
-        const boot = await callAppTool('app_get_bootstrap', { refresh: false, paneId });
-        paneBaselineTsRef.current =
-          boot?.latestChannelTs && boot.latestChannelTs !== '0'
-            ? boot.latestChannelTs
-            : String((Date.now() / 1000).toFixed(6));
+        await callAppTool('app_get_bootstrap', { paneId, refresh: false });
       } catch (err) {
         showToast(`初始化失败: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -339,6 +399,7 @@ export function App() {
     async function pollLoop() {
       if (cancelled || pollingRef.current) return;
       pollingRef.current = true;
+      const reqIdentityId = boundIdentityIdRef.current || undefined;
       const reqChannelId = activeChannelIdRef.current || undefined;
       const reqThreadTs = activeThreadTsRef.current ?? null;
       try {
@@ -346,30 +407,42 @@ export function App() {
           'app_poll_updates',
           {
             paneId,
+            identityId: reqIdentityId,
             lastSeq: seqRef.current,
             channelId: reqChannelId,
             threadTs: reqThreadTs,
-            wakeupSinceTs: paneBaselineTsRef.current || undefined,
           },
           { applyPayload: false }
         );
-        if (cancelled) return;
+        if (cancelled || !res) return;
+
+        if (res.leaseLost) {
+          boundIdentityIdRef.current = null;
+          activeChannelIdRef.current = null;
+          activeThreadTsRef.current = null;
+          activeChannelRef.current = null;
+          setBoundIdentity(null);
+          setChannels([]);
+          setMessages([]);
+          setThreadMessages([]);
+          setActiveChannel(null);
+          setActiveView({ channelId: null, threadTs: null });
+          setMsgSearchOpen(false);
+          mergePayload(res);
+          showToast('当前身份已在其他会话中被接管');
+          return;
+        }
+
         if (
-          res &&
+          (boundIdentityIdRef.current || undefined) === reqIdentityId &&
           (activeChannelIdRef.current || undefined) === reqChannelId &&
           (activeThreadTsRef.current ?? null) === reqThreadTs
         ) {
           mergePayload(res);
         }
-        if (Array.isArray(res?.pendingWakeups) && res.pendingWakeups.length > 0) {
+
+        if (Array.isArray(res.pendingWakeups) && res.pendingWakeups.length > 0) {
           await dispatchPendingWakeups(res.pendingWakeups);
-        }
-        if (
-          res?.latestChannelTs &&
-          res.latestChannelTs !== '0' &&
-          (!paneBaselineTsRef.current || res.latestChannelTs > paneBaselineTsRef.current)
-        ) {
-          paneBaselineTsRef.current = res.latestChannelTs;
         }
       } catch {
         // ignore transient poll errors
@@ -396,6 +469,44 @@ export function App() {
       if (pollTimer) window.clearTimeout(pollTimer);
     };
   }, [isConnected, app, paneId, callAppTool, mergePayload, dispatchPendingWakeups, showToast]);
+
+  const stopOAuthPolling = useCallback(() => {
+    if (oauthPollTimerRef.current) {
+      window.clearInterval(oauthPollTimerRef.current);
+      oauthPollTimerRef.current = null;
+    }
+  }, []);
+
+  const startOAuthPolling = useCallback(() => {
+    stopOAuthPolling();
+    oauthPollTimerRef.current = window.setInterval(async () => {
+      try {
+        const res = await callAppTool(
+          'app_get_oauth_status',
+          { paneId },
+          { applyPayload: false }
+        );
+        if (!res) return;
+        const status = res.oauthStatus?.status;
+        if (status === 'succeeded') {
+          stopOAuthPolling();
+          mergePayload(res);
+          if (res.boundIdentity?.id && res.handshakePrompt) {
+            void maybeSendHandshake(res.boundIdentity.id, res.handshakePrompt);
+          }
+          showToast('Slack 授权并绑定成功');
+        } else if (status === 'failed' || status === 'expired' || status === 'cancelled') {
+          stopOAuthPolling();
+          mergePayload(res);
+          if (res.oauthStatus?.error) showToast(res.oauthStatus.error);
+        } else {
+          mergePayload(res);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1500);
+  }, [callAppTool, maybeSendHandshake, mergePayload, paneId, showToast, stopOAuthPolling]);
 
   const cleanMsgSearchQuery = msgSearchQuery.trim();
   const qLower = cleanMsgSearchQuery.toLowerCase();
@@ -449,9 +560,10 @@ export function App() {
     setRemoteSearchError(undefined);
   }, []);
 
-  // Debounced app_search_messages for cached history, thread replies, and workspace/API search
+  // Debounced app_search_messages
   useEffect(() => {
-    if (!msgSearchOpen || !cleanMsgSearchQuery) {
+    const identId = boundIdentity?.id;
+    if (!msgSearchOpen || !cleanMsgSearchQuery || !identId || stage !== 'active') {
       searchReqIdRef.current += 1;
       setRemoteSearchResults([]);
       setRemoteSearchLoading(false);
@@ -467,10 +579,14 @@ export function App() {
         const res = await callAppTool(
           'app_search_messages',
           {
+            identityId: identId,
             query: cleanMsgSearchQuery,
             channelId: msgSearchScope === 'channel' ? activeChannel?.id || undefined : undefined,
             limit: msgSearchScope === 'channel' ? 50 : 40,
-            useSlackApi: msgSearchScope === 'workspace' ? msgSearchUseApi : false,
+            useSlackApi:
+              msgSearchScope === 'workspace' && Boolean(boundIdentity?.canRemoteSearch)
+                ? msgSearchUseApi
+                : false,
           },
           { applyPayload: false }
         );
@@ -491,13 +607,23 @@ export function App() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [msgSearchOpen, cleanMsgSearchQuery, msgSearchScope, msgSearchUseApi, activeChannel?.id, callAppTool]);
+  }, [
+    msgSearchOpen,
+    cleanMsgSearchQuery,
+    msgSearchScope,
+    msgSearchUseApi,
+    activeChannel?.id,
+    boundIdentity?.id,
+    boundIdentity?.canRemoteSearch,
+    stage,
+    callAppTool,
+  ]);
 
-  // Global Cmd/Ctrl+F opens message search; Escape closes topmost overlay
+  // Global Cmd/Ctrl+F & Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-        if (!settingsOpen && !capsOpen) {
+        if (!settingsOpen && !capsOpen && stage === 'active') {
           e.preventDefault();
           setMsgSearchOpen(true);
           setMsgSearchFocusSignal((n) => n + 1);
@@ -520,14 +646,16 @@ export function App() {
         setThreadQuote(null);
         setThreadJumpTs(null);
         const chId = activeChannelIdRef.current;
-        if (chId) {
+        const identId = boundIdentityIdRef.current;
+        if (chId && identId) {
           activeThreadTsRef.current = null;
           setActiveView({ channelId: chId, threadTs: null });
           void callAppTool('app_select_view', {
+            paneId,
+            identityId: identId,
             channelId: chId,
             threadTs: null,
             refresh: false,
-            paneId,
           }).catch((err) => showToast(err instanceof Error ? err.message : String(err)));
         }
         return;
@@ -545,6 +673,7 @@ export function App() {
   }, [
     capsOpen,
     settingsOpen,
+    stage,
     activeView.threadTs,
     msgSearchOpen,
     drawerOpen,
@@ -556,6 +685,8 @@ export function App() {
 
   const selectChannel = useCallback(
     async (channelId: string): Promise<SlackMessage[] | undefined> => {
+      const identId = boundIdentityIdRef.current;
+      if (!identId) return undefined;
       setDrawerOpen(false);
       setComposerQuote(null);
       setThreadQuote(null);
@@ -578,15 +709,12 @@ export function App() {
 
       try {
         const res = await callAppTool('app_select_view', {
+          paneId,
+          identityId: identId,
           channelId,
           threadTs: null,
           refresh: false,
-          paneId,
         });
-        paneBaselineTsRef.current =
-          res?.latestChannelTs && res.latestChannelTs !== '0'
-            ? res.latestChannelTs
-            : String((Date.now() / 1000).toFixed(6));
         return res?.messages;
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
@@ -599,10 +727,11 @@ export function App() {
   const openThread = useCallback(
     async (threadTs: string, { forceSync = false }: { forceSync?: boolean } = {}) => {
       const currentCh = activeChannelRef.current;
-      if (!currentCh || !threadTs) return;
+      const identId = boundIdentityIdRef.current;
+      if (!currentCh || !threadTs || !identId) return;
 
       const channelId = currentCh.id;
-      const cacheKey = `${channelId}:${threadTs}`;
+      const cacheKey = `${identId}:${channelId}:${threadTs}`;
       const reqId = ++threadRequestIdRef.current;
       const sameThread =
         activeChannelIdRef.current === channelId && activeThreadTsRef.current === threadTs;
@@ -623,10 +752,11 @@ export function App() {
         const selectRes = await callAppTool(
           'app_select_view',
           {
+            paneId,
+            identityId: identId,
             channelId,
             threadTs,
             refresh: false,
-            paneId,
           },
           { applyPayload: false }
         );
@@ -643,11 +773,11 @@ export function App() {
         const stale = Date.now() - lastSynced > 10000;
         const missingReplies = expectedTotal > cachedList.length;
 
-        if (!config?.demoMode && (forceSync || missingReplies || stale)) {
+        if (forceSync || missingReplies || stale) {
           setThreadSyncNote('同步最新回复...');
           const syncRes = await callAppTool(
             'app_sync_thread',
-            { channelId, threadTs },
+            { identityId: identId, channelId, threadTs },
             { applyPayload: false }
           );
           if (reqId !== threadRequestIdRef.current) return;
@@ -675,7 +805,7 @@ export function App() {
         }
       }
     },
-    [messages, config?.demoMode, callAppTool, mergePayload, paneId, showToast]
+    [messages, callAppTool, mergePayload, paneId, showToast]
   );
 
   const closeThread = useCallback(() => {
@@ -685,14 +815,16 @@ export function App() {
     setThreadQuote(null);
     setThreadJumpTs(null);
     const chId = activeChannelRef.current?.id || activeChannelIdRef.current;
+    const identId = boundIdentityIdRef.current;
     activeThreadTsRef.current = null;
-    if (chId) {
+    if (chId && identId) {
       setActiveView({ channelId: chId, threadTs: null });
       void callAppTool('app_select_view', {
+        paneId,
+        identityId: identId,
         channelId: chId,
         threadTs: null,
         refresh: false,
-        paneId,
       }).catch((err) => showToast(err instanceof Error ? err.message : String(err)));
     } else {
       setActiveView((prev) => ({ ...prev, threadTs: null }));
@@ -702,7 +834,8 @@ export function App() {
   const sendMessage = useCallback(
     async (rawText: string, threadTs: string | null) => {
       const ch = activeChannelRef.current;
-      if (!ch) return;
+      const identId = boundIdentityIdRef.current;
+      if (!ch || !identId) return;
       const isThread = Boolean(threadTs);
       const quote = isThread ? threadQuote : composerQuote;
       const finalText = quote ? buildQuotedPayload(quote, rawText) : rawText;
@@ -712,12 +845,14 @@ export function App() {
 
       try {
         await callAppTool('app_send_message', {
+          paneId,
+          identityId: identId,
           channelId: ch.id,
           text: finalText,
           threadTs,
         });
         if (threadTs) {
-          threadSyncedAtRef.current.set(`${ch.id}:${threadTs}`, Date.now());
+          threadSyncedAtRef.current.set(`${identId}:${ch.id}:${threadTs}`, Date.now());
         }
       } catch (err) {
         if (isThread) setThreadQuote(quote);
@@ -726,13 +861,16 @@ export function App() {
         throw err;
       }
     },
-    [composerQuote, threadQuote, callAppTool, showToast]
+    [composerQuote, threadQuote, callAppTool, paneId, showToast]
   );
 
   const deleteMessageItem = useCallback(
     async (m: SlackMessage) => {
+      const identId = boundIdentityIdRef.current;
+      if (!identId) return;
       try {
         await callAppTool('app_delete_message', {
+          identityId: identId,
           channelId: m.channel_id || activeChannelRef.current?.id,
           ts: m.ts,
           threadTs: activeThreadTsRef.current || null,
@@ -779,7 +917,9 @@ export function App() {
       }
       if (hostCapsRef.current?.updateModelContext && contextMessages.length > 0) {
         await appRef.current.updateModelContext({
-          content: [{ type: 'text', text: buildTranscript(activeChannelRef.current, contextMessages) }],
+          content: [
+            { type: 'text', text: buildTranscript(activeChannelRef.current, contextMessages) },
+          ],
         });
       }
       await appRef.current.sendMessage({
@@ -791,53 +931,168 @@ export function App() {
     [showToast]
   );
 
-  const stopOAuthPolling = useCallback(() => {
-    if (oauthPollTimerRef.current) {
-      window.clearInterval(oauthPollTimerRef.current);
-      oauthPollTimerRef.current = null;
-    }
-  }, []);
-
-  const startOAuthPolling = useCallback(() => {
-    stopOAuthPolling();
-    oauthPollTimerRef.current = window.setInterval(async () => {
+  const handleBindIdentity = useCallback(
+    async (identityId: string, force = false) => {
       try {
-        const res = await callAppTool('app_get_oauth_status', {}, { applyPayload: false });
+        const res = await callAppTool(
+          'app_bind_pane_identity',
+          { paneId, identityId, force },
+          { applyPayload: false }
+        );
         if (!res) return;
-        const status = res.oauthStatus?.status;
-        if (status === 'succeeded') {
-          stopOAuthPolling();
+        if (res.bound === false && res.conflict) {
           mergePayload(res);
-          if (res.latestChannelTs && res.latestChannelTs !== '0') {
-            paneBaselineTsRef.current = res.latestChannelTs;
-          }
-          showToast('Slack 一键登录成功');
-        } else if (status === 'failed' || status === 'expired' || status === 'cancelled') {
-          stopOAuthPolling();
-          mergePayload(res);
-          if (res.oauthStatus?.error) showToast(res.oauthStatus.error);
-        } else {
-          mergePayload(res);
+          showToast('该身份正在其他会话中使用');
+          return;
         }
-      } catch {
-        // ignore transient poll errors
+        mergePayload(res);
+        setSettingsOpen(false);
+        if (res.boundIdentity?.id && res.handshakePrompt) {
+          void maybeSendHandshake(res.boundIdentity.id, res.handshakePrompt);
+        }
+        showToast(`已绑定 @${res.boundIdentity?.name || identityId}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
       }
-    }, 1500);
-  }, [callAppTool, mergePayload, showToast, stopOAuthPolling]);
+    },
+    [callAppTool, maybeSendHandshake, mergePayload, paneId, showToast]
+  );
 
-  const openSettings = useCallback(() => {
-    setCapsOpen(false);
-    setSettingsOpen(true);
-    if (oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') {
-      startOAuthPolling();
-    }
-  }, [oauthStatus?.status, startOAuthPolling]);
+  const handleUnbindIdentity = useCallback(
+    async (opts?: { clearBoundConversation?: boolean }) => {
+      closeMsgSearch();
+      setDrawerOpen(false);
+      setSettingsOpen(false);
+      setCapsOpen(false);
+      const targetId = boundIdentityIdRef.current || undefined;
+      try {
+        await callAppTool('app_unbind_pane_identity', {
+          paneId,
+          identityId: targetId,
+          clearBoundConversation: Boolean(opts?.clearBoundConversation),
+        });
+        if (opts?.clearBoundConversation) {
+          if (targetId) {
+            handshakenIdentitiesRef.current.delete(targetId);
+          }
+          showToast('已退出并停用该身份的后台唤醒');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [callAppTool, closeMsgSearch, paneId, showToast]
+  );
 
-  const startOneClickOAuth = useCallback(async () => {
-    setCapsOpen(false);
-    setSettingsOpen(true);
+  const handleRemoveIdentity = useCallback(
+    async (identityId: string) => {
+      try {
+        await callAppTool('app_remove_identity', { paneId, identityId });
+        handshakenIdentitiesRef.current.delete(identityId);
+        setSettingsOpen(false);
+        showToast('已删除身份');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [callAppTool, paneId, showToast]
+  );
+
+  const handleSaveAppFactory = useCallback(
+    async (payload: { configToken?: string; configRefreshToken?: string; clear?: boolean }) => {
+      try {
+        await callAppTool('app_save_app_factory', payload);
+        showToast(payload.clear ? '已清空 Bot 工厂凭证' : 'Bot 工厂凭证已验证并保存');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    },
+    [callAppTool, showToast]
+  );
+
+  const handleCreateBotViaFactory = useCallback(
+    async (
+      name: string,
+      allowDuplicate = false
+    ): Promise<{ duplicate?: boolean; existingIdentity?: SafeIdentity | null } | void> => {
+      try {
+        const res = await callAppTool(
+          'app_create_bot_via_factory',
+          { paneId, name, allowDuplicate },
+          { applyPayload: false }
+        );
+        if (res?.duplicate) {
+          mergePayload(res);
+          showToast(
+            `本地身份池已存在同名 Bot @${res.existingIdentity?.name || name}，建议直接复用`
+          );
+          return {
+            duplicate: true,
+            existingIdentity: res.existingIdentity || null,
+          };
+        }
+        if (res) mergePayload(res);
+        const authUrl = res?.oauthStatus?.authorizeUrl;
+        if (authUrl) {
+          await openExternalUrl(authUrl);
+        }
+        startOAuthPolling();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    },
+    [callAppTool, mergePayload, openExternalUrl, paneId, showToast, startOAuthPolling]
+  );
+
+  const handleGetBotManifest = useCallback(
+    async (name: string) => {
+      try {
+        const res = await callAppTool(
+          'app_get_bot_manifest',
+          { name, includeOAuthRedirect: false },
+          { applyPayload: false }
+        );
+        if (res?.yaml && res?.createAppUrl) {
+          return { yaml: res.yaml, createAppUrl: res.createAppUrl };
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+      return undefined;
+    },
+    [callAppTool, showToast]
+  );
+
+  const handleAddBotToken = useCallback(
+    async (name: string, botToken: string, existingIdentityId?: string) => {
+      try {
+        const res = await callAppTool('app_add_bot_token', {
+          paneId,
+          name: name || undefined,
+          botToken,
+          existingIdentityId: existingIdentityId || undefined,
+        });
+        if (res?.boundIdentity?.id && res.handshakePrompt) {
+          void maybeSendHandshake(res.boundIdentity.id, res.handshakePrompt);
+        }
+        showToast(`已绑定 Bot @${res?.boundIdentity?.name || 'Slack Bot'}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    },
+    [callAppTool, maybeSendHandshake, paneId, showToast]
+  );
+
+  const handleStartUserOAuth = useCallback(async () => {
     try {
-      const res = await callAppTool('app_start_oauth', {}, { applyPayload: false });
+      const res = await callAppTool(
+        'app_start_user_oauth',
+        { paneId },
+        { applyPayload: false }
+      );
       if (res) mergePayload(res);
       const authUrl = res?.oauthStatus?.authorizeUrl;
       if (authUrl) {
@@ -846,22 +1101,127 @@ export function App() {
       startOAuthPolling();
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+      throw err;
     }
-  }, [callAppTool, mergePayload, openExternalUrl, showToast, startOAuthPolling]);
+  }, [callAppTool, mergePayload, openExternalUrl, paneId, showToast, startOAuthPolling]);
+
+  const handleReauthIdentity = useCallback(
+    async (identityId: string) => {
+      try {
+        const res = await callAppTool(
+          'app_reauth_identity_oauth',
+          { paneId, identityId },
+          { applyPayload: false }
+        );
+        if (res) mergePayload(res);
+        const authUrl = res?.oauthStatus?.authorizeUrl;
+        if (authUrl) {
+          await openExternalUrl(authUrl);
+        }
+        startOAuthPolling();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [callAppTool, mergePayload, openExternalUrl, paneId, showToast, startOAuthPolling]
+  );
+
+  const handleRefreshChannels = useCallback(async () => {
+    const identId = boundIdentityIdRef.current;
+    if (!identId) return;
+    setRefreshing(true);
+    try {
+      await callAppTool('app_refresh_channels', { paneId, identityId: identId });
+      showToast('已刷新已入群频道');
+    } catch (err) {
+      showToast(`检测失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [callAppTool, paneId, showToast]);
+
+  const handleListPublicChannels = useCallback(async (): Promise<{
+    channels: PublicChannelOption[];
+    error: string;
+  }> => {
+    const identId = boundIdentityIdRef.current;
+    if (!identId) return { channels: [], error: '' };
+    try {
+      const res = await callAppTool(
+        'app_list_public_channels',
+        { identityId: identId },
+        { applyPayload: false }
+      );
+      return {
+        channels: res?.publicChannels || [],
+        error: res?.publicChannelsError || '',
+      };
+    } catch (err) {
+      return {
+        channels: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }, [callAppTool]);
+
+  const handleJoinPublicChannel = useCallback(
+    async (
+      channelId: string,
+      channelName?: string
+    ): Promise<{ joined: boolean; missingScope?: boolean; inviteCommand?: string }> => {
+      const identId = boundIdentityIdRef.current;
+      if (!identId) return { joined: false };
+      try {
+        const res = await callAppTool(
+          'app_join_public_channel',
+          { paneId, identityId: identId, channelId },
+          { applyPayload: false }
+        );
+        if (res?.missingScope) {
+          const cmd = res.inviteCommand || '/invite @bot';
+          void copyTextSafe(
+            cmd,
+            `当前 Bot 缺少 channels:join 权限，已复制 ${cmd}，请发到 #${channelName || channelId}`
+          );
+          return {
+            joined: false,
+            missingScope: true,
+            inviteCommand: cmd,
+          };
+        }
+        if (res?.joined) {
+          mergePayload(res);
+          setBrowseDmsWhileWaiting(false);
+          setDrawerOpen(false);
+          showToast(`已加入 #${channelName || channelId}`);
+          return { joined: true };
+        }
+        showToast(res?.apiError || '加入频道失败');
+        return { joined: false };
+      } catch (err) {
+        showToast(`加入失败: ${err instanceof Error ? err.message : String(err)}`);
+        return { joined: false };
+      }
+    },
+    [callAppTool, copyTextSafe, mergePayload, paneId, showToast]
+  );
 
   const handleRefresh = useCallback(async () => {
+    const identId = boundIdentityIdRef.current;
+    if (!identId) return;
     setRefreshing(true);
     try {
       const ch = activeChannelRef.current;
       if (ch) {
         await callAppTool('app_select_view', {
+          paneId,
+          identityId: identId,
           channelId: ch.id,
           threadTs: activeThreadTsRef.current || null,
           refresh: true,
-          paneId,
         });
       } else {
-        await callAppTool('app_get_bootstrap', { refresh: true, paneId });
+        await callAppTool('app_refresh_channels', { paneId, identityId: identId });
       }
       showToast('已刷新');
     } catch (err) {
@@ -871,11 +1231,30 @@ export function App() {
     }
   }, [callAppTool, paneId, showToast]);
 
+  const handleToggleMute = useCallback(async () => {
+    const ch = activeChannelRef.current;
+    const identId = boundIdentityIdRef.current;
+    if (!ch || !identId) return;
+    try {
+      const nextMuted = !ch.muted;
+      await callAppTool('app_toggle_mute_channel', {
+        identityId: identId,
+        channelId: ch.id,
+        muted: nextMuted,
+      });
+      showToast(nextMuted ? '已静音该频道的自动唤醒' : '已恢复该频道监听');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }, [callAppTool, showToast]);
+
   const handleToggleWatch = useCallback(async () => {
     const ch = activeChannelRef.current;
-    if (!ch) return;
+    const identId = boundIdentityIdRef.current;
+    if (!ch || !identId) return;
     try {
       await callAppTool('app_toggle_watch_channel', {
+        identityId: identId,
         channelId: ch.id,
         watched: !ch.watched,
       });
@@ -883,6 +1262,22 @@ export function App() {
       showToast(err instanceof Error ? err.message : String(err));
     }
   }, [callAppTool, showToast]);
+
+  const handleToggleQuickWakeup = useCallback(async () => {
+    const ident = boundIdentity;
+    if (!ident) return;
+    const nextEnabled = !ident.wakeup?.enabled;
+    try {
+      await callAppTool('app_save_identity_settings', {
+        paneId,
+        identityId: ident.id,
+        wakeup: { enabled: nextEnabled },
+      });
+      showToast(nextEnabled ? '已开启当前身份事件唤醒' : '已暂停当前身份事件唤醒');
+    } catch (err) {
+      showToast(`切换失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [boundIdentity, callAppTool, paneId, showToast]);
 
   const handleJumpToSearchResult = useCallback(
     async (result: SearchResultMessage) => {
@@ -912,15 +1307,13 @@ export function App() {
     [messages, selectChannel, openThread, showToast]
   );
 
-  const handleToggleQuickWakeup = useCallback(async () => {
-    const nextEnabled = !config?.wakeup?.enabled;
-    try {
-      await callAppTool('app_save_settings', { wakeup: { enabled: nextEnabled } });
-      showToast(nextEnabled ? '已开启消息事件唤醒' : '已关闭消息事件唤醒');
-    } catch (err) {
-      showToast(`切换失败: ${err instanceof Error ? err.message : String(err)}`);
+  const openSettings = useCallback(() => {
+    setCapsOpen(false);
+    setSettingsOpen(true);
+    if (oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') {
+      startOAuthPolling();
     }
-  }, [callAppTool, config?.wakeup?.enabled, showToast]);
+  }, [oauthStatus?.status, startOAuthPolling]);
 
   if (error) {
     return (
@@ -932,291 +1325,368 @@ export function App() {
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div id="root-shell" className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-        <TopBar
-          activeChannel={activeChannel}
-          sidecar={sidecar}
-          config={config}
-          authNotice={authNotice}
-          capabilities={hostCapabilities}
-          refreshing={refreshing}
-          searchOpen={msgSearchOpen}
-          onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
-          onToggleWatch={() => void handleToggleWatch()}
-          onRefresh={() => void handleRefresh()}
-          onToggleSearch={() => {
-            if (msgSearchOpen) {
-              closeMsgSearch();
-            } else {
-              setMsgSearchOpen(true);
-              setMsgSearchFocusSignal((n) => n + 1);
-            }
-          }}
-          onAttachChannel={() => void attachMessagesToPrompt(messages)}
-          onAskAgent={() =>
-            void askAgentAbout(
-              `请读取我在侧边栏打开的 Slack 会话（${activeChannel?.name || ''}），总结重点并告诉我需要处理什么。`,
-              messages
-            )
-          }
-          onOpenSettings={openSettings}
-        />
-
-        <QuickStrip
-          config={config}
-          sidecar={sidecar}
-          authNotice={authNotice}
-          onToggleWakeup={() => void handleToggleQuickWakeup()}
-          onOpenSettings={openSettings}
-          onOpenCapabilities={() => {
-            setSettingsOpen(false);
-            setCapsOpen(true);
-          }}
-        />
-
-        <Banners
-          serverPluginVersion={serverPluginVersion}
-          clientUiVersion={CLIENT_UI_VERSION}
-          demoMode={Boolean(config?.demoMode)}
-          onOneClickLogin={() => void startOneClickOAuth()}
-          onSimulateMessage={async () => {
-            try {
-              await callAppTool('app_simulate_demo_message', {
-                channelId: activeChannel?.id,
-                triggerWakeup: false,
-              });
-              showToast('已模拟一条实时来信');
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
-            }
-          }}
-          onSimulateWakeup={async () => {
-            try {
-              await callAppTool('app_simulate_demo_message', {
-                channelId: activeChannel?.id,
-                triggerWakeup: true,
-              });
-              showToast('已注入 @我 唤醒测试消息');
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
-            }
-          }}
-        />
-
-        <main className="relative flex min-h-0 flex-1 overflow-hidden">
-          <ChannelSidebar
-            channels={channels}
-            activeChannelId={activeChannel?.id ?? null}
-            searchQuery={searchQuery}
-            drawerOpen={drawerOpen}
-            onSearchChange={setSearchQuery}
-            onSelectChannel={(cid) => void selectChannel(cid)}
-            onCloseDrawer={() => setDrawerOpen(false)}
-          />
-
-          <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <MessageSearchBar
-              open={msgSearchOpen}
-              query={msgSearchQuery}
-              scope={msgSearchScope}
-              filterOnly={msgSearchFilterOnly}
-              useSlackApi={msgSearchUseApi}
-              canUseSlackApi={Boolean(!config?.demoMode && config?.hasUserToken)}
-              searching={remoteSearchLoading}
-              matchCount={
-                msgSearchScope === 'channel' && !showExtraChannelHits
-                  ? loadedMatchTsList.length
-                  : msgSearchScope === 'channel'
-                    ? extraChannelHits.length
-                    : remoteSearchResults.length
-              }
-              activeMatchIdx={resolvedMatchIdx}
-              extraChannelHitsCount={extraChannelHits.length}
-              showExtraChannelHits={showExtraChannelHits}
-              focusSignal={msgSearchFocusSignal}
-              onQueryChange={(nextQ) => {
-                setPendingJumpTs(null);
-                setMsgSearchQuery(nextQ);
-                const trimmed = nextQ.trim().toLowerCase();
-                if (!trimmed) {
-                  setActiveMatchIdx(0);
-                  setShowExtraChannelHits(false);
+      <div
+        id="root-shell"
+        className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
+      >
+        {stage === 'active' ? (
+          <>
+            <TopBar
+              boundIdentity={boundIdentity}
+              activeChannel={activeChannel}
+              sidecar={sidecar}
+              authNotice={authNotice}
+              capabilities={hostCapabilities}
+              refreshing={refreshing}
+              searchOpen={msgSearchOpen}
+              onSwitchIdentity={() => void handleUnbindIdentity()}
+              onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+              onToggleMute={() => void handleToggleMute()}
+              onToggleWatch={() => void handleToggleWatch()}
+              onRefresh={() => void handleRefresh()}
+              onToggleSearch={() => {
+                if (msgSearchOpen) {
+                  closeMsgSearch();
                 } else {
-                  const cnt = messages.filter(
-                    (m) =>
-                      String(m.text || '').toLowerCase().includes(trimmed) ||
-                      String(m.user_name || '').toLowerCase().includes(trimmed)
-                  ).length;
-                  setActiveMatchIdx(Math.max(0, cnt - 1));
+                  setMsgSearchOpen(true);
+                  setMsgSearchFocusSignal((n) => n + 1);
                 }
               }}
-              onScopeChange={(nextScope) => {
-                setMsgSearchScope(nextScope);
-                setShowExtraChannelHits(false);
-                setPendingJumpTs(null);
-              }}
-              onToggleFilterOnly={() => setMsgSearchFilterOnly((v) => !v)}
-              onToggleUseSlackApi={() => setMsgSearchUseApi((v) => !v)}
-              onToggleExtraHits={() => setShowExtraChannelHits((v) => !v)}
-              onPrevMatch={() => {
-                if (!loadedMatchTsList.length) return;
-                setPendingJumpTs(null);
-                setActiveMatchIdx(
-                  (resolvedMatchIdx - 1 + loadedMatchTsList.length) % loadedMatchTsList.length
-                );
-              }}
-              onNextMatch={() => {
-                if (!loadedMatchTsList.length) return;
-                setPendingJumpTs(null);
-                setActiveMatchIdx((resolvedMatchIdx + 1) % loadedMatchTsList.length);
-              }}
-              onClose={closeMsgSearch}
+              onAttachChannel={() => void attachMessagesToPrompt(messages)}
+              onAskAgent={() =>
+                void askAgentAbout(
+                  `请读取我在侧边栏打开的 Slack 会话（${activeChannel?.name || ''}，当前身份 @${boundIdentity?.name || ''}），总结重点并告诉我需要处理什么。`,
+                  messages
+                )
+              }
+              onOpenSettings={openSettings}
             />
 
-            {msgSearchOpen && (msgSearchScope === 'workspace' || showExtraChannelHits) ? (
-              <SearchResultsPane
-                query={msgSearchQuery}
-                scope={msgSearchScope}
-                showingExtraChannelHits={showExtraChannelHits}
-                results={msgSearchScope === 'workspace' ? remoteSearchResults : extraChannelHits}
-                searching={remoteSearchLoading}
-                usedSlackApi={msgSearchScope === 'workspace' ? remoteSearchUsedApi : false}
-                apiError={msgSearchScope === 'workspace' ? remoteSearchError : undefined}
-                selfIdentity={selfIdentity}
-                onJumpToResult={(r) => void handleJumpToSearchResult(r)}
-                onBackToStream={() => setShowExtraChannelHits(false)}
-                onOpenLink={(href) => void openExternalUrl(href)}
-              />
-            ) : (
-              <MessageList
-                messages={messages}
+            <QuickStrip
+              boundIdentity={boundIdentity}
+              config={config}
+              sidecar={sidecar}
+              agentApi={agentApi}
+              authNotice={authNotice}
+              onToggleWakeup={() => void handleToggleQuickWakeup()}
+              onOpenSettings={openSettings}
+              onOpenCapabilities={() => {
+                setSettingsOpen(false);
+                setCapsOpen(true);
+              }}
+            />
+
+            <Banners
+              serverPluginVersion={serverPluginVersion}
+              clientUiVersion={CLIENT_UI_VERSION}
+              authNotice={authNotice}
+              blockedThreads={blockedThreads}
+              onOpenSettings={openSettings}
+              onDismissBlocked={async (ids) => {
+                if (!boundIdentity?.id || ids.length === 0) return;
+                await callAppTool('app_dismiss_inbox', {
+                  identityId: boundIdentity.id,
+                  ids,
+                });
+              }}
+            />
+          </>
+        ) : null}
+
+        <main className="relative flex min-h-0 flex-1 overflow-hidden">
+          {stage === 'unbound' ? (
+            <IdentityOnboarding
+              identities={identities}
+              appFactory={appFactory}
+              oauthStatus={oauthStatus}
+              sidecar={sidecar}
+              capabilities={hostCapabilities}
+              autoHandshake={autoHandshake}
+              onToggleAutoHandshake={setAutoHandshake}
+              onBindIdentity={handleBindIdentity}
+              onRemoveIdentity={handleRemoveIdentity}
+              onSaveAppFactory={handleSaveAppFactory}
+              onCreateBotViaFactory={handleCreateBotViaFactory}
+              onGetBotManifest={handleGetBotManifest}
+              onAddBotToken={(name, token) => handleAddBotToken(name, token)}
+              onStartUserOAuth={handleStartUserOAuth}
+              onReopenOAuthUrl={(url) => void openExternalUrl(url)}
+              onCopyText={(txt, msg) => void copyTextSafe(txt, msg)}
+              onCancelOAuth={async () => {
+                stopOAuthPolling();
+                const res = await callAppTool('app_cancel_oauth', {}, { applyPayload: false });
+                if (res) mergePayload(res);
+                showToast('已取消授权');
+              }}
+              onOpenExternalUrl={(url) => void openExternalUrl(url)}
+              onOpenSettings={openSettings}
+            />
+          ) : stage === 'wait_channel' && boundIdentity && !browseDmsWhileWaiting ? (
+            <WaitChannelView
+              identity={boundIdentity}
+              authNotice={authNotice}
+              sidecar={sidecar}
+              agentApi={agentApi}
+              refreshing={refreshing}
+              dmCount={channels.filter((c) => c.kind === 'im').length}
+              onViewDms={() => setBrowseDmsWhileWaiting(true)}
+              onListPublicChannels={handleListPublicChannels}
+              onJoinPublicChannel={handleJoinPublicChannel}
+              onRefreshChannels={handleRefreshChannels}
+              onCopyInvite={(txt) => void copyTextSafe(txt, '已复制 /invite 命令，请在 Slack 群聊发送')}
+              onSwitchIdentity={handleUnbindIdentity}
+              onOpenSettings={openSettings}
+            />
+          ) : (
+            <>
+              <ChannelSidebar
+                channels={channels}
                 activeChannelId={activeChannel?.id ?? null}
-                loadingInitial={!isConnected || !bootstrapped}
+                searchQuery={searchQuery}
+                drawerOpen={drawerOpen}
+                showReturnToWait={stage === 'wait_channel' && boundIdentity?.kind === 'bot'}
+                onReturnToWait={() => setBrowseDmsWhileWaiting(false)}
+                canBrowsePublicChannels={Boolean(
+                  boundIdentity && boundIdentity.hasAccessToken
+                )}
+                onListPublicChannels={handleListPublicChannels}
+                onJoinPublicChannel={handleJoinPublicChannel}
+                onSearchChange={setSearchQuery}
+                onSelectChannel={(cid) => void selectChannel(cid)}
+                onCloseDrawer={() => setDrawerOpen(false)}
+              />
+
+              <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                <MessageSearchBar
+                  open={msgSearchOpen}
+                  query={msgSearchQuery}
+                  scope={msgSearchScope}
+                  filterOnly={msgSearchFilterOnly}
+                  useSlackApi={msgSearchUseApi}
+                  canUseSlackApi={Boolean(
+                    boundIdentity?.canRemoteSearch && boundIdentity.hasAccessToken
+                  )}
+                  searching={remoteSearchLoading}
+                  matchCount={
+                    msgSearchScope === 'channel' && !showExtraChannelHits
+                      ? loadedMatchTsList.length
+                      : msgSearchScope === 'channel'
+                        ? extraChannelHits.length
+                        : remoteSearchResults.length
+                  }
+                  activeMatchIdx={resolvedMatchIdx}
+                  extraChannelHitsCount={extraChannelHits.length}
+                  showExtraChannelHits={showExtraChannelHits}
+                  focusSignal={msgSearchFocusSignal}
+                  onQueryChange={(nextQ) => {
+                    setPendingJumpTs(null);
+                    setMsgSearchQuery(nextQ);
+                    const trimmed = nextQ.trim().toLowerCase();
+                    if (!trimmed) {
+                      setActiveMatchIdx(0);
+                      setShowExtraChannelHits(false);
+                    } else {
+                      const cnt = messages.filter(
+                        (m) =>
+                          String(m.text || '').toLowerCase().includes(trimmed) ||
+                          String(m.user_name || '').toLowerCase().includes(trimmed)
+                      ).length;
+                      setActiveMatchIdx(Math.max(0, cnt - 1));
+                    }
+                  }}
+                  onScopeChange={(nextScope) => {
+                    setMsgSearchScope(nextScope);
+                    setShowExtraChannelHits(false);
+                    setPendingJumpTs(null);
+                  }}
+                  onToggleFilterOnly={() => setMsgSearchFilterOnly((v) => !v)}
+                  onToggleUseSlackApi={() => setMsgSearchUseApi((v) => !v)}
+                  onToggleExtraHits={() => setShowExtraChannelHits((v) => !v)}
+                  onPrevMatch={() => {
+                    if (!loadedMatchTsList.length) return;
+                    setPendingJumpTs(null);
+                    setActiveMatchIdx(
+                      (resolvedMatchIdx - 1 + loadedMatchTsList.length) % loadedMatchTsList.length
+                    );
+                  }}
+                  onNextMatch={() => {
+                    if (!loadedMatchTsList.length) return;
+                    setPendingJumpTs(null);
+                    setActiveMatchIdx((resolvedMatchIdx + 1) % loadedMatchTsList.length);
+                  }}
+                  onClose={closeMsgSearch}
+                />
+
+                {msgSearchOpen && (msgSearchScope === 'workspace' || showExtraChannelHits) ? (
+                  <SearchResultsPane
+                    query={msgSearchQuery}
+                    scope={msgSearchScope}
+                    showingExtraChannelHits={showExtraChannelHits}
+                    results={
+                      msgSearchScope === 'workspace' ? remoteSearchResults : extraChannelHits
+                    }
+                    searching={remoteSearchLoading}
+                    usedSlackApi={msgSearchScope === 'workspace' ? remoteSearchUsedApi : false}
+                    apiError={msgSearchScope === 'workspace' ? remoteSearchError : undefined}
+                    selfIdentity={selfIdentity}
+                    onJumpToResult={(r) => void handleJumpToSearchResult(r)}
+                    onBackToStream={() => setShowExtraChannelHits(false)}
+                    onOpenLink={(href) => void openExternalUrl(href)}
+                  />
+                ) : (
+                  <MessageList
+                    messages={messages}
+                    activeChannelId={activeChannel?.id ?? null}
+                    loadingInitial={!isConnected || !bootstrapped}
+                    selfIdentity={selfIdentity}
+                    capabilities={hostCapabilities}
+                    highlightQuery={msgSearchOpen ? msgSearchQuery : ''}
+                    activeMatchTs={activeChannelMatchTs}
+                    filterOnly={msgSearchOpen && msgSearchFilterOnly}
+                    onOpenThread={(ts) => void openThread(ts)}
+                    onQuote={(m) => {
+                      setComposerQuote({
+                        ts: m.ts,
+                        user_id: m.user_id,
+                        user_name: m.user_name || m.user_id || 'Unknown',
+                        text: m.text || '',
+                      });
+                      setComposerFocusSignal((n) => n + 1);
+                    }}
+                    onAttachMessage={(m) => void attachMessagesToPrompt([m], '已附带该条消息')}
+                    onAskAboutMessage={(m) => {
+                      const author = m.user_name || m.user_id || 'Unknown';
+                      void askAgentAbout(
+                        `请帮我分析并处理这条 Slack 消息（${activeChannel?.name || ''}，当前身份 @${boundIdentity?.name || ''}）：\n${author}: ${m.text}`,
+                        messages
+                      );
+                    }}
+                    onDeleteMessage={deleteMessageItem}
+                    onOpenLink={(href) => void openExternalUrl(href)}
+                  />
+                )}
+
+                <MessageComposer
+                  mode="main"
+                  users={users}
+                  selfIdentity={selfIdentity}
+                  senderLabel={boundIdentity?.name}
+                  quote={composerQuote}
+                  focusSignal={composerFocusSignal}
+                  disabled={!activeChannel}
+                  onClearQuote={() => setComposerQuote(null)}
+                  onSend={(t) => sendMessage(t, null)}
+                />
+              </section>
+
+              <ThreadSheet
+                threadTs={activeView.threadTs}
+                channelMessages={messages}
+                threadMessages={threadMessages}
+                threadLoading={threadLoading}
+                threadSyncNote={threadSyncNote}
+                users={users}
                 selfIdentity={selfIdentity}
                 capabilities={hostCapabilities}
                 highlightQuery={msgSearchOpen ? msgSearchQuery : ''}
-                activeMatchTs={activeChannelMatchTs}
-                filterOnly={msgSearchOpen && msgSearchFilterOnly}
-                onOpenThread={(ts) => void openThread(ts)}
+                activeMatchTs={threadJumpTs}
+                threadQuote={threadQuote}
+                focusSignal={threadFocusSignal}
+                onRefresh={() => {
+                  if (activeView.threadTs) void openThread(activeView.threadTs, { forceSync: true });
+                }}
+                onAttachThread={() =>
+                  void attachMessagesToPrompt(threadMessages, '已附带 Thread 讨论')
+                }
+                onClose={closeThread}
                 onQuote={(m) => {
-                  setComposerQuote({
+                  setThreadQuote({
                     ts: m.ts,
                     user_id: m.user_id,
                     user_name: m.user_name || m.user_id || 'Unknown',
                     text: m.text || '',
                   });
-                  setComposerFocusSignal((n) => n + 1);
+                  setThreadFocusSignal((n) => n + 1);
                 }}
+                onClearQuote={() => setThreadQuote(null)}
                 onAttachMessage={(m) => void attachMessagesToPrompt([m], '已附带该条消息')}
                 onAskAboutMessage={(m) => {
                   const author = m.user_name || m.user_id || 'Unknown';
                   void askAgentAbout(
-                    `请帮我分析并处理这条 Slack 消息（${activeChannel?.name || ''}）：\n${author}: ${m.text}`,
-                    messages
+                    `请帮我分析并处理这条 Slack Thread 回复（${activeChannel?.name || ''}，当前身份 @${boundIdentity?.name || ''}）：\n${author}: ${m.text}`,
+                    threadMessages
                   );
                 }}
                 onDeleteMessage={deleteMessageItem}
+                onSendReply={(t) => sendMessage(t, activeView.threadTs)}
                 onOpenLink={(href) => void openExternalUrl(href)}
               />
-            )}
-
-            <MessageComposer
-              mode="main"
-              users={users}
-              selfIdentity={selfIdentity}
-              quote={composerQuote}
-              focusSignal={composerFocusSignal}
-              disabled={!activeChannel}
-              onClearQuote={() => setComposerQuote(null)}
-              onSend={(t) => sendMessage(t, null)}
-            />
-          </section>
-
-          <ThreadSheet
-            threadTs={activeView.threadTs}
-            channelMessages={messages}
-            threadMessages={threadMessages}
-            threadLoading={threadLoading}
-            threadSyncNote={threadSyncNote}
-            users={users}
-            selfIdentity={selfIdentity}
-            capabilities={hostCapabilities}
-            highlightQuery={msgSearchOpen ? msgSearchQuery : ''}
-            activeMatchTs={threadJumpTs}
-            threadQuote={threadQuote}
-            focusSignal={threadFocusSignal}
-            onRefresh={() => {
-              if (activeView.threadTs) void openThread(activeView.threadTs, { forceSync: true });
-            }}
-            onAttachThread={() => void attachMessagesToPrompt(threadMessages, '已附带 Thread 讨论')}
-            onClose={closeThread}
-            onQuote={(m) => {
-              setThreadQuote({
-                ts: m.ts,
-                user_id: m.user_id,
-                user_name: m.user_name || m.user_id || 'Unknown',
-                text: m.text || '',
-              });
-              setThreadFocusSignal((n) => n + 1);
-            }}
-            onClearQuote={() => setThreadQuote(null)}
-            onAttachMessage={(m) => void attachMessagesToPrompt([m], '已附带该条消息')}
-            onAskAboutMessage={(m) => {
-              const author = m.user_name || m.user_id || 'Unknown';
-              void askAgentAbout(
-                `请帮我分析并处理这条 Slack 消息（${activeChannel?.name || ''}）：\n${author}: ${m.text}`,
-                messages
-              );
-            }}
-            onDeleteMessage={deleteMessageItem}
-            onSendReply={(t) => sendMessage(t, activeView.threadTs)}
-            onOpenLink={(href) => void openExternalUrl(href)}
-          />
+            </>
+          )}
 
           <SettingsSheet
             open={settingsOpen}
             clientUiVersion={CLIENT_UI_VERSION}
+            boundIdentity={boundIdentity}
             config={config}
-            selfIdentity={selfIdentity}
+            appFactory={appFactory}
+            agentApi={agentApi}
             oauthStatus={oauthStatus}
             authNotice={authNotice}
-            wakeupLogs={wakeupLogs}
+            inboxItems={inboxItems}
+            capabilities={hostCapabilities}
             onClose={() => setSettingsOpen(false)}
-            onStartOAuth={() => void startOneClickOAuth()}
-            onReopenOAuthUrl={(url) => void openExternalUrl(url)}
-            onCopyOAuthUrl={(url) => void copyTextSafe(url, '已复制授权链接')}
-            onCancelOAuth={async () => {
-              stopOAuthPolling();
-              try {
-                const res = await callAppTool('app_cancel_oauth', {}, { applyPayload: false });
-                if (res) mergePayload(res);
-                showToast('已取消登录');
-              } catch (err) {
-                showToast(err instanceof Error ? err.message : String(err));
+            onSwitchIdentity={handleUnbindIdentity}
+            onSendHandshake={async (identityId) => {
+              const res = await callAppTool(
+                'app_get_handshake_prompt',
+                { identityId },
+                { applyPayload: false }
+              );
+              if (res?.prompt) {
+                await maybeSendHandshake(identityId, res.prompt, true);
               }
             }}
-            onSignOut={async () => {
-              stopOAuthPolling();
-              try {
-                await callAppTool('app_sign_out', {});
-                showToast('已退出登录');
-              } catch (err) {
-                showToast(`退出失败: ${err instanceof Error ? err.message : String(err)}`);
-                throw err;
-              }
-            }}
-            onSaveSettings={async (patch) => {
-              const res = await callAppTool('app_save_settings', patch);
+            onReauthIdentity={handleReauthIdentity}
+            onReplaceBotToken={(identityId, name, botToken) =>
+              handleAddBotToken(name, botToken, identityId)
+            }
+            onRemoveIdentity={handleRemoveIdentity}
+            onSaveAppFactory={handleSaveAppFactory}
+            onSaveSettings={async (patch: {
+              identityId?: string;
+              name?: string;
+              aliases?: string;
+              enabled?: boolean;
+              listenScope?: ListenScope;
+              pollIntervalSec: number;
+              clearBoundConversation?: boolean;
+              wakeup?: {
+                enabled: boolean;
+                triggerOnMention: boolean;
+                triggerOnDirectMessage: boolean;
+                triggerOnAllMessages: boolean;
+                triggerKeywords: string;
+                maxAutomatedHops: number;
+                cooldownSec: number;
+                autoHandshake: boolean;
+              };
+            }) => {
+              await callAppTool('app_save_identity_settings', {
+                paneId,
+                ...patch,
+              });
               showToast('设置已保存');
-              return res?.syncError
-                ? `配置已保存，但 Slack 同步报错：${res.syncError}`
-                : '配置已安全保存并完成同步！';
+              return '配置已安全保存并同步！';
             }}
-            onClearLogs={async () => {
+            onClearLogs={async (identityId) => {
               try {
-                await callAppTool('app_clear_wakeup_logs', {});
-                setWakeupLogs([]);
-                showToast('已清空唤醒记录');
+                await callAppTool('app_dismiss_inbox', {
+                  identityId,
+                  clearAll: true,
+                });
+                setInboxItems([]);
+                showToast('已清空投递记录');
               } catch (err) {
                 showToast(`清空失败: ${err instanceof Error ? err.message : String(err)}`);
               }

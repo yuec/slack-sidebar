@@ -62,26 +62,33 @@ export function CapabilitiesSheet({
           </TabsList>
 
           <TabsContent value="config" className="space-y-2">
-            {configSchema.map((field) => (
-              <Card key={field.key}>
-                <CardContent className="space-y-1 pt-2.5 pb-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <code className="font-mono text-[11px] font-semibold text-foreground">
-                      {field.key}
-                    </code>
-                    <Badge variant="secondary" className="max-w-[170px] truncate">
-                      {readConfigValueByKey(config, field.key) || '(空)'}
-                    </Badge>
-                  </div>
-                  {field.description ? (
-                    <p className="text-[11px] text-muted-foreground">{field.description}</p>
-                  ) : null}
-                  <p className="text-[10px] text-muted-foreground">
-                    {`Env: ${field.env || '-'} / ${field.secret ? '敏感凭证(仅UI/文件)' : '模型可读写'}`}
-                  </p>
-                </CardContent>
-              </Card>
-            ))}
+            {configSchema.map((field) => {
+              const permLabel = field.secret
+                ? '敏感凭证(仅UI/文件)'
+                : field.editableByModel === false
+                  ? '只读状态'
+                  : '模型可读写';
+              return (
+                <Card key={field.key}>
+                  <CardContent className="space-y-1 pt-2.5 pb-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="font-mono text-[11px] font-semibold text-foreground">
+                        {field.key}
+                      </code>
+                      <Badge variant="secondary" className="max-w-[170px] truncate">
+                        {readConfigValueByKey(config, field.key) || '(空)'}
+                      </Badge>
+                    </div>
+                    {field.description ? (
+                      <p className="text-[11px] text-muted-foreground">{field.description}</p>
+                    ) : null}
+                    <p className="text-[10px] text-muted-foreground">
+                      {`Env: ${field.env || '-'} / ${permLabel}`}
+                    </p>
+                  </CardContent>
+                </Card>
+              );
+            })}
           </TabsContent>
 
           <TabsContent value="tools" className="space-y-2">

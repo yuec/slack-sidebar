@@ -1,18 +1,39 @@
-import { Paperclip, PanelLeft, RefreshCw, Search, Settings, Sparkles, Star } from 'lucide-react';
+import {
+  Bell,
+  BellOff,
+  Bot,
+  Paperclip,
+  PanelLeft,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+  Star,
+  User,
+} from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn, displayChannelTitle } from '@/lib/utils';
-import type { AuthNotice, HostCapabilities, SafeConfig, SidecarHealth, SlackChannel } from '@/types';
+import type {
+  AuthNotice,
+  HostCapabilities,
+  SafeIdentity,
+  SidecarHealth,
+  SlackChannel,
+} from '@/types';
 
 interface TopBarProps {
+  boundIdentity: SafeIdentity | null;
   activeChannel: SlackChannel | null;
   sidecar: SidecarHealth | null;
-  config: SafeConfig | null;
   authNotice: AuthNotice | null;
   capabilities: HostCapabilities;
   refreshing: boolean;
   searchOpen: boolean;
+  onSwitchIdentity: () => void;
   onToggleDrawer: () => void;
+  onToggleMute: () => void;
   onToggleWatch: () => void;
   onRefresh: () => void;
   onToggleSearch: () => void;
@@ -22,14 +43,16 @@ interface TopBarProps {
 }
 
 export function TopBar({
+  boundIdentity,
   activeChannel,
   sidecar,
-  config,
   authNotice,
   capabilities,
   refreshing,
   searchOpen,
+  onSwitchIdentity,
   onToggleDrawer,
+  onToggleMute,
   onToggleWatch,
   onRefresh,
   onToggleSearch,
@@ -50,9 +73,10 @@ export function TopBar({
   const topicText = activeChannel?.topic ? String(activeChannel.topic).trim() : '';
 
   let dotColor = 'bg-red-500';
-  if (config?.demoMode) dotColor = 'bg-amber-500';
-  else if (authNotice) dotColor = 'bg-red-500';
+  if (authNotice) dotColor = 'bg-red-500';
   else if (sidecar?.running) dotColor = 'bg-emerald-500';
+
+  const isBot = boundIdentity?.kind !== 'user';
 
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-2.5">
@@ -79,6 +103,30 @@ export function TopBar({
           className={cn('h-2 w-2 shrink-0 rounded-full', dotColor)}
         />
 
+        {boundIdentity ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                id="btn-identity-pill"
+                type="button"
+                onClick={onSwitchIdentity}
+                className="inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full border border-border bg-secondary/70 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent cursor-pointer"
+              >
+                {isBot ? (
+                  <Bot className="h-3 w-3 shrink-0 text-primary" />
+                ) : (
+                  <User className="h-3 w-3 shrink-0 text-primary" />
+                )}
+                <span className="truncate">{`@${boundIdentity.name}`}</span>
+                <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                  {isBot ? 'Bot' : '人'}
+                </Badge>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>点击切换或管理当前绑定的 Slack 身份</TooltipContent>
+          </Tooltip>
+        ) : null}
+
         <button
           id="btn-channel-title"
           type="button"
@@ -98,13 +146,36 @@ export function TopBar({
           <span
             id="channel-topic"
             title={topicText}
-            className="hidden truncate text-[11px] text-muted-foreground sm:inline max-w-[200px]"
+            className="hidden truncate text-[11px] text-muted-foreground sm:inline max-w-[160px]"
           >
             {topicText}
           </span>
         ) : (
           <span id="channel-topic" className="hidden" />
         )}
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              id="btn-mute"
+              variant="ghost"
+              size="icon-sm"
+              onClick={onToggleMute}
+              disabled={!activeChannel}
+              aria-label={activeChannel?.muted ? '取消静音' : '静音频道'}
+              className={cn(activeChannel?.muted && 'text-muted-foreground opacity-70')}
+            >
+              {activeChannel?.muted ? (
+                <BellOff className="h-3.5 w-3.5 text-amber-500" />
+              ) : (
+                <Bell className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {activeChannel?.muted ? '该频道已静音唤醒，点击恢复监听' : '静音该频道的自动唤醒'}
+          </TooltipContent>
+        </Tooltip>
 
         <Tooltip>
           <TooltipTrigger asChild>
@@ -120,7 +191,7 @@ export function TopBar({
               <Star className={cn('h-3.5 w-3.5', activeChannel?.watched && 'fill-amber-400')} />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>关注频道（置顶并允许后台仅监听星标频道）</TooltipContent>
+          <TooltipContent>关注频道（置顶并在仅监听活跃频道模式下保持唤醒）</TooltipContent>
         </Tooltip>
       </div>
 
@@ -193,7 +264,7 @@ export function TopBar({
               <Settings className="h-3.5 w-3.5" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>账号、同步与唤醒规则设置</TooltipContent>
+          <TooltipContent>身份、同步与唤醒规则设置</TooltipContent>
         </Tooltip>
       </div>
     </header>

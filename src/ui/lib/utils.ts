@@ -118,8 +118,13 @@ export function shouldCompactGroup(prev: SlackMessage | null, curr: SlackMessage
 
 export function isOwnMessage(m: SlackMessage | null | undefined, selfIdentity: SelfIdentity | null | undefined): boolean {
   if (!m) return false;
-  if (m.source === 'sent' || m.user_id === 'UDEMO_SELF') return true;
-  return Boolean(selfIdentity?.userId && m.user_id === selfIdentity.userId);
+  if (selfIdentity?.userId || selfIdentity?.botId) {
+    return Boolean(
+      (selfIdentity.userId && m.user_id === selfIdentity.userId) ||
+        (selfIdentity.botId && m.user_id === selfIdentity.botId)
+    );
+  }
+  return m.source === 'sent';
 }
 
 export function quotePreviewSnippet(text?: string): string {
@@ -149,6 +154,19 @@ export function buildQuotedPayload(quote: QuoteItem | null, replyText: string): 
 
 export function readConfigValueByKey(cfg: SafeConfig | null | undefined, key: string): string {
   if (!cfg) return '';
+  if (key === 'identities') {
+    const count = Array.isArray(cfg.identities) ? cfg.identities.length : 0;
+    return `${count} 个身份`;
+  }
+  if (key === 'appFactory') {
+    return cfg.appFactory?.configured ? '已配置' : '未配置';
+  }
+  if (key === 'listenScope') {
+    return '按身份配置';
+  }
+  if (key === 'wakeup.maxAutomatedHops') {
+    return '按身份配置 (默认 10)';
+  }
   if (key === 'userToken') return cfg.hasUserToken ? cfg.userTokenMasked || '已配置' : '未配置';
   if (key === 'refreshToken') return cfg.hasRefreshToken ? cfg.refreshTokenMasked || '已配置' : '未配置';
   if (key === 'tokenExpiresAt') {

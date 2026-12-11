@@ -2,11 +2,19 @@ import { Info, Zap } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import type { AuthNotice, SafeConfig, SidecarHealth } from '@/types';
+import type {
+  AgentApiInfo,
+  AuthNotice,
+  SafeConfig,
+  SafeIdentity,
+  SidecarHealth,
+} from '@/types';
 
 interface QuickStripProps {
+  boundIdentity: SafeIdentity | null;
   config: SafeConfig | null;
   sidecar: SidecarHealth | null;
+  agentApi: AgentApiInfo | null;
   authNotice: AuthNotice | null;
   onToggleWakeup: () => void;
   onOpenSettings: () => void;
@@ -14,46 +22,37 @@ interface QuickStripProps {
 }
 
 export function QuickStrip({
+  boundIdentity,
   config,
   sidecar,
+  agentApi,
   authNotice,
   onToggleWakeup,
   onOpenSettings,
   onOpenCapabilities,
 }: QuickStripProps) {
-  const wakeOn = Boolean(config?.wakeup?.enabled);
-  const modeLabelMap: Record<string, string> = {
-    'active-pane': '本对话',
-    'send-message': '指定对话',
-    'new-conversation': '新对话',
-  };
-  const modeShort = modeLabelMap[config?.wakeup?.mode || 'active-pane'] || '本对话';
-  const scopeTag = [modeShort];
-  if (config?.wakeup?.triggerOnSelfMention !== false) scopeTag.push('@我');
-  if (config?.wakeup?.triggerOnDirectMessage !== false) scopeTag.push('私信');
-  if (config?.wakeup?.triggerOnAllMessages) scopeTag.push('全消息');
+  const wake = boundIdentity?.wakeup;
+  const wakeOn = Boolean(boundIdentity && boundIdentity.enabled && wake?.enabled);
+  const scopeLabel = boundIdentity?.listenScope === 'active_only' ? '当前与星标' : '全已入群';
+  const scopeTag = [scopeLabel];
+  if (wake?.triggerOnMention !== false) scopeTag.push(`@${boundIdentity?.name || '我'}`);
+  if (wake?.triggerOnDirectMessage !== false) scopeTag.push('私信');
+  if (wake?.triggerOnAllMessages) scopeTag.push('全消息');
 
-  const kwCount = Array.isArray(config?.wakeup?.triggerKeywords)
-    ? config.wakeup.triggerKeywords.length
-    : 0;
+  const kwCount = Array.isArray(wake?.triggerKeywords) ? wake.triggerKeywords.length : 0;
   const kwText = kwCount ? ` / 关键词 ${kwCount}` : '';
-  const watchedText =
-    config?.wakeup?.mode !== 'active-pane' && config?.wakeup?.watchedChannelsOnly
-      ? ' / 仅星标频道'
-      : '';
-
-  let transportText = `纯用户同步 ${config?.pollIntervalSec || 3}s`;
-  if (config?.demoMode) transportText = 'Demo 演示';
-  else if (authNotice) transportText = '登录已过期';
+  const deliveryText =
+    boundIdentity
+      ? boundIdentity.boundConversationId && agentApi?.found
+        ? '前台 + 后台'
+        : '仅前台'
+      : '未绑定';
 
   let badgeVariant: 'warning' | 'destructive' | 'success' | 'secondary' = 'secondary';
   let badgeText = 'Sidecar: 检测中';
-  if (config?.demoMode) {
-    badgeVariant = 'warning';
-    badgeText = sidecar?.running ? 'Demo / Sidecar 在线' : 'Demo 模式';
-  } else if (authNotice) {
+  if (authNotice) {
     badgeVariant = 'destructive';
-    badgeText = '登录已过期';
+    badgeText = '凭证已过期';
   } else if (sidecar?.running) {
     badgeVariant = 'success';
     badgeText = sidecar.userPollerActive
@@ -61,7 +60,8 @@ export function QuickStrip({
       : '在线 (待机)';
   } else if (sidecar) {
     badgeVariant = 'destructive';
-    badgeText = sidecar.status === 'not_started' ? 'Sidecar 未开启' : `Sidecar: ${sidecar.status || '离线'}`;
+    badgeText =
+      sidecar.status === 'not_started' ? 'Sidecar 未开启' : `Sidecar: ${sidecar.status || '离线'}`;
   }
 
   return (
@@ -73,10 +73,11 @@ export function QuickStrip({
         <button
           id="btn-quick-wakeup"
           type="button"
+          disabled={!boundIdentity}
           onClick={onToggleWakeup}
-          title="点击快速切换消息事件唤醒开关"
+          title="点击快速切换当前身份的消息事件唤醒开关"
           className={cn(
-            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
             wakeOn
               ? 'border-primary/30 bg-primary/12 text-primary hover:bg-primary/18'
               : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
@@ -90,10 +91,10 @@ export function QuickStrip({
           id="btn-quick-policy"
           type="button"
           onClick={onOpenSettings}
-          title="点击修改唤醒、触发条件与同步设置"
+          title="点击修改唤醒、触发条件与投递通道设置"
           className="inline-flex items-center rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
         >
-          {`${transportText}${kwText}${watchedText}`}
+          {`${deliveryText}${kwText}`}
         </button>
       </div>
 
