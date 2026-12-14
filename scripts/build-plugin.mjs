@@ -41,7 +41,8 @@ const nativeOnly = ['plugin.json', 'mcp_config.json', 'sidecars/realtime/sidecar
   'src/hosts/antigravity-lifecycle.mjs', 'rules/AGENTS.md'];
 const layouts = new Map([
   [codex, ['plugin.json', 'mcp.json']],
-  [claude, ['.claude-plugin/plugin.json', '.mcp.json']],
+  // The mod draws the Code tab's Slack pane: see hooks/pane.tsx.
+  [claude, ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts']],
   [agy, nativeOnly],
 ]);
 
