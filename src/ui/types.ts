@@ -1,6 +1,56 @@
 export type IdentityKind = 'bot' | 'user';
 export type IdentityStage = 'unbound' | 'wait_channel' | 'active';
 export type ListenScope = 'all_joined' | 'active_only';
+export type HostPermissionMode =
+  | 'dontAsk'
+  | 'acceptEdits'
+  | 'plan'
+  | 'default'
+  | 'bypassPermissions';
+export type HostSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+export interface IdentityTarget {
+  adapter: string;
+  sessionId: string;
+  cwd: string;
+  bin: string;
+  model: string;
+  timeoutSec: number;
+  autoCreateSession: boolean;
+  permissionMode: HostPermissionMode;
+  allowedTools: string[];
+  sandbox: HostSandboxMode;
+  approveForMe: boolean;
+  trust: boolean;
+  skipGitRepoCheck: boolean;
+  extraArgs: string[];
+}
+
+export interface HostAdapterCapabilities {
+  livePane?: boolean;
+  autoCreateSession?: boolean;
+  customCwd?: boolean;
+  permissionMode?: boolean;
+  sandbox?: boolean;
+  approveForMe?: boolean;
+  trust?: boolean;
+  skipGitRepoCheck?: boolean;
+  model?: boolean;
+  allowedTools?: boolean;
+}
+
+export interface HostAdapterInfo {
+  id: string;
+  label: string;
+  description?: string;
+  deliveryMode?: string;
+  defaultTimeoutSec?: number;
+  sessionEnvVars?: string[];
+  capabilities?: HostAdapterCapabilities;
+  bin: string;
+  found: boolean;
+  source: string;
+}
 
 export interface SlackChannel {
   id: string;
@@ -116,8 +166,8 @@ export interface SafeIdentity {
   tokenExpiresAt: number;
   enabled: boolean;
   listenScope: ListenScope;
-  boundConversationId: string;
   boundConversationAt: number;
+  target: IdentityTarget;
   canRemoteSearch: boolean;
   wakeup: IdentityWakeupConfig;
   createdAt: number;
@@ -157,6 +207,7 @@ export interface SidecarHealth {
   activeIdentityCount?: number;
   activeChannelCount?: number;
   agentApi?: AgentApiInfo;
+  hostAdapters?: HostAdapterInfo[];
   lastEventAt?: number;
   lastError?: string;
   updatedAt?: number;
@@ -189,31 +240,11 @@ export interface OAuthStatus {
   updatedAt?: number;
 }
 
-export interface WakeupConfig {
-  enabled?: boolean;
-  mode?: 'active-pane' | 'send-message' | 'new-conversation' | string;
-  targetConversationId?: string;
-  triggerOnSelfMention?: boolean;
-  triggerOnDirectMessage?: boolean;
-  triggerOnAllMessages?: boolean;
-  triggerKeywords?: string[];
-  watchedChannelsOnly?: boolean;
-  activeChannelOnly?: boolean;
-  cooldownSec?: number;
-}
-
 export interface SafeConfig {
-  schemaVersion?: number;
+  schemaVersion: number;
   pollIntervalSec: number;
-  teamName?: string;
-  hasUserToken: boolean;
-  userTokenMasked?: string;
-  hasRefreshToken: boolean;
-  refreshTokenMasked?: string;
-  tokenExpiresAt?: number;
-  identities?: SafeIdentity[];
-  appFactory?: SafeAppFactory;
-  wakeup: WakeupConfig;
+  identities: SafeIdentity[];
+  appFactory: SafeAppFactory;
 }
 
 export interface ConfigSchemaField {
@@ -276,6 +307,9 @@ export type HostCapabilities = {
 } | null;
 
 export interface UiPayload {
+  currentThreadId?: string;
+  slackViewId?: string;
+  awaitingView?: boolean;
   changed?: boolean;
   stage?: IdentityStage;
   pluginVersion?: string;
@@ -296,6 +330,9 @@ export interface UiPayload {
   appFactory?: SafeAppFactory;
   sidecar?: SidecarHealth;
   agentApi?: AgentApiInfo;
+  activeHostId?: string;
+  pollMode?: string;
+  hostAdapters?: HostAdapterInfo[];
   oauthStatus?: OAuthStatus;
   config?: SafeConfig;
   configSchema?: ConfigSchemaField[];

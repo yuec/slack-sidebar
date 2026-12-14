@@ -33,7 +33,10 @@ import { avatarColor, avatarInitials, cn } from '@/lib/utils';
 import type {
   AgentApiInfo,
   AuthNotice,
+  HostAdapterInfo,
   HostCapabilities,
+  HostPermissionMode,
+  HostSandboxMode,
   InboxItem,
   ListenScope,
   OAuthStatus,
@@ -42,6 +45,33 @@ import type {
   SafeIdentity,
 } from '@/types';
 
+const FALLBACK_HOST_ADAPTERS: HostAdapterInfo[] = [
+  {
+    id: 'antigravity',
+    label: 'Antigravity',
+    capabilities: { livePane: true, autoCreateSession: false, customCwd: false },
+    bin: 'agentapi',
+    found: false,
+    source: 'fallback',
+  },
+  {
+    id: 'claude-code',
+    label: 'Claude Code',
+    capabilities: { livePane: true, autoCreateSession: true, customCwd: true, permissionMode: true, model: true },
+    bin: 'claude',
+    found: false,
+    source: 'fallback',
+  },
+  {
+    id: 'codex',
+    label: 'Codex CLI',
+    capabilities: { livePane: true, autoCreateSession: true, customCwd: true, sandbox: true, model: true },
+    bin: 'codex',
+    found: false,
+    source: 'fallback',
+  },
+];
+
 interface SettingsSheetProps {
   open: boolean;
   clientUiVersion: string;
@@ -49,6 +79,9 @@ interface SettingsSheetProps {
   config: SafeConfig | null;
   appFactory: SafeAppFactory | null;
   agentApi: AgentApiInfo | null;
+  activeHostId?: string;
+  threadManaged?: boolean;
+  hostAdapters?: HostAdapterInfo[];
   oauthStatus: OAuthStatus | null;
   authNotice: AuthNotice | null;
   inboxItems: InboxItem[];
@@ -72,6 +105,15 @@ interface SettingsSheetProps {
     listenScope?: ListenScope;
     pollIntervalSec: number;
     clearBoundConversation?: boolean;
+    target?: {
+      adapter?: string;
+      sessionId?: string;
+      cwd?: string;
+      model?: string;
+      autoCreateSession?: boolean;
+      permissionMode?: HostPermissionMode;
+      sandbox?: HostSandboxMode;
+    };
     wakeup?: {
       enabled: boolean;
       triggerOnMention: boolean;
@@ -87,7 +129,7 @@ interface SettingsSheetProps {
 }
 
 const LISTEN_SCOPE_DESC: Record<ListenScope, string> = {
-  all_joined: '监听该身份已加入的所有未静音频道及私信（Bot 多群协作推荐）。',
+  all_joined: '监听所有未静音的已加入频道。',
   active_only: '仅监听当前侧边栏正在查看的频道及加星标（★）的频道（真人账号推荐）。',
 };
 
@@ -98,6 +140,9 @@ export function SettingsSheet({
   config,
   appFactory,
   agentApi,
+  activeHostId,
+  threadManaged,
+  hostAdapters,
   oauthStatus,
   authNotice,
   inboxItems,
@@ -115,6 +160,13 @@ export function SettingsSheet({
   const [identName, setIdentName] = useState('');
   const [aliases, setAliases] = useState('');
   const [listenScope, setListenScope] = useState<ListenScope>('all_joined');
+  const [targetAdapter, setTargetAdapter] = useState('antigravity');
+  const [targetSessionId, setTargetSessionId] = useState('');
+  const [targetCwd, setTargetCwd] = useState('');
+  const [targetModel, setTargetModel] = useState('');
+  const [targetAutoCreateSession, setTargetAutoCreateSession] = useState(false);
+  const [targetPermissionMode, setTargetPermissionMode] = useState<HostPermissionMode>('dontAsk');
+  const [targetSandbox, setTargetSandbox] = useState<HostSandboxMode>('workspace-write');
   const [wakeEnabled, setWakeEnabled] = useState(true);
   const [wakeMention, setWakeMention] = useState(true);
   const [wakeDm, setWakeDm] = useState(true);
@@ -135,6 +187,16 @@ export function SettingsSheet({
   const [syncMsg, setSyncMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const availableAdapters = (() => {
+    if (hostAdapters && hostAdapters.length > 0) return hostAdapters;
+    if (activeHostId && activeHostId !== 'all') {
+      const matched = FALLBACK_HOST_ADAPTERS.filter((a) => a.id === activeHostId);
+      if (matched.length > 0) return matched;
+    }
+    return FALLBACK_HOST_ADAPTERS;
+  })();
+  const singleHostMode = availableAdapters.length === 1;
+
   useEffect(() => {
     if (!open) return;
     setPollSec(String(config?.pollIntervalSec || 3));
@@ -142,9 +204,23 @@ export function SettingsSheet({
       setIdentName(boundIdentity.name || '');
       setAliases((boundIdentity.aliases || []).join(', '));
       setListenScope(boundIdentity.listenScope || 'all_joined');
+      const curTarget = boundIdentity.target;
+      const defaultAdapterId = availableAdapters[0]?.id || 'antigravity';
+      const curAdapter = curTarget?.adapter || defaultAdapterId;
+      setTargetAdapter(curAdapter);
+      setTargetSessionId(curTarget?.sessionId ?? '');
+      setTargetCwd(curTarget?.cwd || '');
+      setTargetModel(curTarget?.model || '');
+      setTargetAutoCreateSession(
+        typeof curTarget?.autoCreateSession === 'boolean'
+          ? curTarget.autoCreateSession
+          : curAdapter !== 'antigravity'
+      );
+      setTargetPermissionMode(curTarget?.permissionMode || 'dontAsk');
+      setTargetSandbox(curTarget?.sandbox || 'workspace-write');
       setWakeEnabled(Boolean(boundIdentity.wakeup?.enabled));
       setWakeMention(boundIdentity.wakeup?.triggerOnMention !== false);
-      setWakeDm(boundIdentity.wakeup?.triggerOnDirectMessage !== false);
+      setWakeDm(boundIdentity.kind === 'user' && boundIdentity.wakeup?.triggerOnDirectMessage !== false);
       setWakeAll(Boolean(boundIdentity.wakeup?.triggerOnAllMessages));
       setWakeKeywords((boundIdentity.wakeup?.triggerKeywords || []).join(', '));
       setMaxHops(String(Number(boundIdentity.wakeup?.maxAutomatedHops ?? 10)));
@@ -162,6 +238,18 @@ export function SettingsSheet({
   const isRealIdentity = Boolean(boundIdentity);
   const isBot = boundIdentity?.kind === 'bot';
   const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
+  const selectedAdapterInfo =
+    availableAdapters.find((a) => a.id === targetAdapter) || availableAdapters[0];
+  const inClaudeChat = activeHostId === 'claude-desktop';
+  const hideCliSettings = inClaudeChat ||
+    singleHostMode &&
+    selectedAdapterInfo?.id === 'antigravity' &&
+    !selectedAdapterInfo?.capabilities?.customCwd &&
+    !selectedAdapterInfo?.capabilities?.autoCreateSession;
+  const selectedAdapterFound =
+    selectedAdapterInfo?.id === 'antigravity'
+      ? Boolean(selectedAdapterInfo?.found ?? agentApi?.found)
+      : Boolean(selectedAdapterInfo?.found);
 
   const parsedKwList = wakeKeywords
     .split(/[,，\n]/)
@@ -190,10 +278,23 @@ export function SettingsSheet({
         aliases,
         listenScope,
         pollIntervalSec: Math.max(3, Math.min(60, Number(pollSec) || 3)),
+        ...(isRealIdentity && !hideCliSettings
+          ? {
+              target: {
+                adapter: selectedAdapterInfo?.id || targetAdapter,
+                sessionId: targetSessionId.trim(),
+                cwd: targetCwd.trim(),
+                model: targetModel.trim(),
+                autoCreateSession: targetAutoCreateSession,
+                permissionMode: targetPermissionMode,
+                sandbox: targetSandbox,
+              },
+            }
+          : {}),
         wakeup: {
           enabled: wakeEnabled,
           triggerOnMention: wakeMention,
-          triggerOnDirectMessage: wakeDm,
+          triggerOnDirectMessage: boundIdentity?.kind === 'user' && wakeDm,
           triggerOnAllMessages: wakeAll,
           triggerKeywords: wakeKeywords,
           maxAutomatedHops:
@@ -279,13 +380,23 @@ export function SettingsSheet({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">后台对话绑定</span>
                     <span className="font-mono text-foreground">
-                      {boundIdentity.boundConversationId || '未登记'}
+                      {(inClaudeChat && boundIdentity.target.sessionId
+                        ? boundIdentity.target.sessionId.startsWith('view-') ? '独立面板' : '本对话'
+                        : boundIdentity.target.sessionId) ||
+                        (boundIdentity.target?.autoCreateSession
+                          ? '未登记 (首次唤醒自动创建)'
+                          : '未登记')}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-muted-foreground">agentapi 离线唤醒</span>
-                    <span className="text-foreground">
-                      {agentApi?.found ? '可用' : '未检测到可执行文件'}
+                    <span className="text-muted-foreground">
+                      {inClaudeChat ? 'Claude Desktop 后台监听' : `${selectedAdapterInfo?.label || 'Antigravity'} 离线唤醒`}
+                    </span>
+                    <span
+                      className="text-foreground"
+                      title={selectedAdapterInfo?.bin || ''}
+                    >
+                      {inClaudeChat ? '回到面板查看消息' : selectedAdapterFound ? '可用' : '未检测到可执行文件'}
                     </span>
                   </div>
                 </div>
@@ -303,7 +414,7 @@ export function SettingsSheet({
                   <span>切换身份</span>
                 </Button>
 
-                {isRealIdentity && boundIdentity.boundConversationId ? (
+                {isRealIdentity && boundIdentity.target.sessionId ? (
                   <Button
                     id="btn-unbind-clear-bg"
                     variant="outline"
@@ -314,7 +425,7 @@ export function SettingsSheet({
                   </Button>
                 ) : null}
 
-                {isRealIdentity && capabilities?.message ? (
+                {isRealIdentity && !threadManaged && capabilities?.message ? (
                   <Button
                     id="btn-sync-handshake"
                     variant="outline"
@@ -326,7 +437,7 @@ export function SettingsSheet({
                   </Button>
                 ) : null}
 
-                {isRealIdentity && boundIdentity.boundConversationId ? (
+                {isRealIdentity && !threadManaged && boundIdentity.target.sessionId ? (
                   <Button
                     variant="ghost"
                     size="xs"
@@ -449,8 +560,151 @@ export function SettingsSheet({
                     </Select>
                   </div>
                   <div className="rounded-md border border-border bg-secondary/45 px-2.5 py-2 text-[11px] text-muted-foreground">
-                    {LISTEN_SCOPE_DESC[listenScope]}
+                    {listenScope === 'all_joined' && boundIdentity.kind === 'user'
+                      ? '监听所有未静音的已加入频道和私信。'
+                      : LISTEN_SCOPE_DESC[listenScope]}
                   </div>
+
+                  {!hideCliSettings ? (
+                    <div className="space-y-2.5 border-t border-border/70 pt-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label
+                          htmlFor={singleHostMode ? 'set-target-session' : 'set-target-adapter'}
+                          className="text-xs font-semibold"
+                        >
+                          {singleHostMode
+                            ? `离线唤醒配置 (${selectedAdapterInfo?.label || targetAdapter})`
+                            : '离线唤醒客户端'}
+                        </Label>
+                        <span className="text-[11px] text-muted-foreground">
+                          {selectedAdapterFound ? 'CLI 已就绪' : '未检测到 CLI'}
+                        </span>
+                      </div>
+
+                      {!singleHostMode && !threadManaged ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-adapter">目标客户端适配器</Label>
+                          <Select
+                            value={targetAdapter}
+                            onValueChange={(nextId) => {
+                              setTargetAdapter(nextId);
+                              const info = availableAdapters.find((a) => a.id === nextId);
+                              setTargetAutoCreateSession(
+                                typeof info?.capabilities?.autoCreateSession === 'boolean'
+                                  ? info.capabilities.autoCreateSession
+                                  : nextId !== 'antigravity'
+                              );
+                            }}
+                          >
+                            <SelectTrigger id="set-target-adapter">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {availableAdapters.map((a) => (
+                                <SelectItem key={a.id} value={a.id}>
+                                  {`${a.label}${a.found ? '' : ' (未检测到)'}`}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : null}
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor="set-target-session">
+                          {threadManaged ? '当前对话 ID（自动绑定）' : '会话 / Thread ID（留空时由自动创建或握手填写）'}
+                        </Label>
+                        <Input
+                          id="set-target-session"
+                          readOnly={threadManaged}
+                          value={targetSessionId}
+                          onChange={(e) => setTargetSessionId(e.target.value)}
+                          placeholder={
+                            targetAutoCreateSession
+                              ? '留空：首次唤醒自动创建并回写'
+                              : '填写目标会话 ID'
+                          }
+                        />
+                      </div>
+
+                      {!threadManaged && selectedAdapterInfo?.capabilities?.autoCreateSession ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor="set-target-autocreate" className="font-normal cursor-pointer">
+                            首次无 ID 时自动创建会话
+                          </Label>
+                          <Switch
+                            id="set-target-autocreate"
+                            checked={targetAutoCreateSession}
+                            onCheckedChange={setTargetAutoCreateSession}
+                          />
+                        </div>
+                      ) : null}
+
+                      {selectedAdapterInfo?.capabilities?.customCwd ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-cwd">工作目录 (cwd，可选)</Label>
+                          <Input
+                            id="set-target-cwd"
+                            value={targetCwd}
+                            onChange={(e) => setTargetCwd(e.target.value)}
+                            placeholder="/path/to/repo"
+                          />
+                        </div>
+                      ) : null}
+
+                      {selectedAdapterInfo?.capabilities?.model ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-model">指定模型 (可选)</Label>
+                          <Input
+                            id="set-target-model"
+                            value={targetModel}
+                            onChange={(e) => setTargetModel(e.target.value)}
+                            placeholder="留空使用客户端默认模型"
+                          />
+                        </div>
+                      ) : null}
+
+                      {selectedAdapterInfo?.capabilities?.permissionMode ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-perm">Claude 权限模式</Label>
+                          <Select
+                            value={targetPermissionMode}
+                            onValueChange={(v) => setTargetPermissionMode(v as HostPermissionMode)}
+                          >
+                            <SelectTrigger id="set-target-perm">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="dontAsk">dontAsk（无头安全拒绝需审批项，推荐）</SelectItem>
+                              <SelectItem value="acceptEdits">acceptEdits（自动放行文件编辑）</SelectItem>
+                              <SelectItem value="plan">plan（只读规划模式）</SelectItem>
+                              <SelectItem value="default">default</SelectItem>
+                              <SelectItem value="bypassPermissions">bypassPermissions（跳过权限校验）</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : null}
+
+                      {selectedAdapterInfo?.capabilities?.sandbox ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-sandbox">Codex 沙箱策略</Label>
+                          <Select
+                            value={targetSandbox}
+                            onValueChange={(v) => setTargetSandbox(v as HostSandboxMode)}
+                          >
+                            <SelectTrigger id="set-target-sandbox">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="workspace-write">workspace-write（工作区可写，推荐）</SelectItem>
+                              <SelectItem value="read-only">read-only（只读分析）</SelectItem>
+                              <SelectItem value="danger-full-access">danger-full-access（完全访问）</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </CardContent>
             </Card>
@@ -478,17 +732,19 @@ export function SettingsSheet({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
-                        收到私信 (1:1 DM) 时触发
-                      </Label>
-                      <p className="text-[11px] text-muted-foreground">
-                        私聊发送消息时无需 @ 直接唤醒
-                      </p>
+                  {boundIdentity.kind === 'user' ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
+                          收到私信 (1:1 DM) 时触发
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground">
+                          私聊发送消息时无需 @ 直接唤醒
+                        </p>
+                      </div>
+                      <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
                     </div>
-                    <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
-                  </div>
+                  ) : null}
 
                   <div className="flex items-center justify-between gap-2">
                     <div>
@@ -502,7 +758,7 @@ export function SettingsSheet({
                     <Switch id="set-wake-all" checked={wakeAll} onCheckedChange={setWakeAll} />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2">
+                  {!threadManaged && <div className="flex items-center justify-between gap-2">
                     <Label htmlFor="set-auto-handshake" className="font-normal cursor-pointer">
                       绑定侧边栏时自动同步 Conversation ID
                     </Label>
@@ -511,7 +767,7 @@ export function SettingsSheet({
                       checked={autoHandshake}
                       onCheckedChange={setAutoHandshake}
                     />
-                  </div>
+                  </div>}
                 </div>
 
                 <Collapsible

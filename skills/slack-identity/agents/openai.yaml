@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Identity"
+  short_description: "Choose, authorize or bind a Slack Bot or account"

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Diagnostics"
+  short_description: "Check the listener, binding and message delivery"

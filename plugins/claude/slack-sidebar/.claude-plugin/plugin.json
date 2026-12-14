@@ -1,0 +1,8 @@
+{
+  "name": "slack-sidebar",
+  "version": "4.2.1",
+  "description": "Work with Slack Bots and channels using a local MCP server, a shared interactive view and seven Slack skills.",
+  "author": { "name": "yuec" },
+  "license": "MIT",
+  "repository": "https://github.com/yuec/slack-sidebar"
+}

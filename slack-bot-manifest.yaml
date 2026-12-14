@@ -15,10 +15,6 @@ oauth_config:
       - "chat:write"
       - "groups:history"
       - "groups:read"
-      - "im:history"
-      - "im:read"
-      - "mpim:history"
-      - "mpim:read"
       - "users:read"
 settings:
   interactivity:

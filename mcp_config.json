@@ -2,7 +2,11 @@
   "mcpServers": {
     "slack": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/src/server/mcp-server.mjs"]
+      "args": ["--import", "${PLUGIN_ROOT}/src/hosts/antigravity-lifecycle.mjs", "${PLUGIN_ROOT}/src/server/mcp-server.mjs"],
+      "env": {
+        "SLACK_SIDEBAR_HOST": "antigravity",
+        "SLACK_SIDEBAR_POLL_MODE": "external"
+      }
     }
   }
 }

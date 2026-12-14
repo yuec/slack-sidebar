@@ -1,0 +1,12 @@
+{
+  "name": "slack-sidebar-local",
+  "description": "Local Slack Sidebar plugin for Claude Code.",
+  "owner": { "name": "yuec" },
+  "plugins": [
+    {
+      "name": "slack-sidebar",
+      "source": "./slack-sidebar",
+      "description": "Open Slack, manage identities, catch up, search, reply, adjust wakeups and diagnose delivery."
+    }
+  ]
+}

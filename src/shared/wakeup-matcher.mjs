@@ -1,3 +1,6 @@
+import { getHostAdapter } from '../hosts/index.mjs';
+import { supportsConversation } from './conversations.mjs';
+
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -55,70 +58,6 @@ export function isAutomatedMessage(
   return false;
 }
 
-export function evaluateWakeupMatch(
-  cfg,
-  msg,
-  { channel = null, botUserId = '', selfIdentity = null } = {}
-) {
-  if (!cfg?.wakeup?.enabled) return { matched: false, reason: 'disabled' };
-  if (!msg || !msg.channel_id || !msg.ts) return { matched: false, reason: 'invalid_message' };
-
-  const senderId = String(msg.user_id || '');
-  if (botUserId && senderId === botUserId) {
-    return { matched: false, reason: 'bot_self_message' };
-  }
-  if (selfIdentity?.userId && senderId === selfIdentity.userId) {
-    return { matched: false, reason: 'user_self_message' };
-  }
-  if (msg.source === 'sent') {
-    return { matched: false, reason: 'outgoing_sent_message' };
-  }
-
-  if (cfg.wakeup.mode !== 'active-pane' && cfg.wakeup.watchedChannelsOnly && !channel?.watched) {
-    return { matched: false, reason: 'not_watched_channel' };
-  }
-
-  const text = String(msg.text || '');
-  const rawJson = String(msg.raw_json || '');
-  const lower = text.toLowerCase();
-
-  if (cfg.wakeup.triggerOnSelfMention !== false && selfIdentity) {
-    const uid = String(selfIdentity.userId || '').trim();
-    if (uid && (rawJson.includes(`<@${uid}>`) || text.includes(`<@${uid}>`))) {
-      return { matched: true, rule: `self_mention:<@${uid}>` };
-    }
-    const handles = Array.from(
-      new Set(
-        [selfIdentity.name, selfIdentity.displayName, selfIdentity.realName]
-          .map((s) => String(s || '').trim())
-          .filter(Boolean)
-      )
-    );
-    for (const h of handles) {
-      if (hasAtHandle(text, h)) {
-        return { matched: true, rule: `self_mention:@${h}` };
-      }
-    }
-  }
-
-  if (cfg.wakeup.triggerOnDirectMessage !== false && channel?.kind === 'im') {
-    return { matched: true, rule: 'direct_message' };
-  }
-
-  for (const kw of cfg.wakeup.triggerKeywords || []) {
-    const clean = String(kw || '').trim();
-    if (clean && lower.includes(clean.toLowerCase())) {
-      return { matched: true, rule: `keyword:${clean}` };
-    }
-  }
-
-  if (cfg.wakeup.triggerOnAllMessages) {
-    return { matched: true, rule: 'all_messages' };
-  }
-
-  return { matched: false, reason: 'no_rule_matched' };
-}
-
 export function evaluateIdentityWakeupMatch(
   identity,
   msg,
@@ -136,6 +75,9 @@ export function evaluateIdentityWakeupMatch(
   }
   if (!msg || !msg.channel_id || !msg.ts) {
     return { matched: false, reason: 'invalid_message' };
+  }
+  if (!supportsConversation(identity, channel?.kind ?? membership?.kind)) {
+    return { matched: false, reason: 'unsupported_conversation' };
   }
   if (membership?.muted) {
     return { matched: false, reason: 'channel_muted' };
@@ -274,32 +216,6 @@ function formatWakeupChannelLabel(channel, channelId) {
   return rawName.startsWith('#') ? rawName : `#${rawName}`;
 }
 
-export function buildWakeupPrompt(msg, channel, rule) {
-  const channelLabel = formatWakeupChannelLabel(channel, msg.channel_id);
-  const sender = msg.user_name || msg.user_id || 'Unknown';
-  const isThreadReply = Boolean(msg.thread_ts && String(msg.thread_ts) !== String(msg.ts));
-  const clock = formatWakeupClock(msg.ts);
-
-  const leftPart = isThreadReply
-    ? `[Slack] ${channelLabel} (线程回复)`
-    : `[Slack] ${channelLabel}`;
-  const rightPart = clock ? `${sender} (${clock})` : sender;
-
-  let keywordBadge = '';
-  if (String(rule || '').startsWith('keyword:')) {
-    const kw = String(rule).slice('keyword:'.length).trim();
-    if (kw) keywordBadge = ` [关键词: ${kw}]`;
-  }
-
-  const header = `${leftPart} | ${rightPart}${keywordBadge}`;
-  const body = cleanSlackWakeupText(msg.text);
-  const refParts = [`channel=${msg.channel_id}`];
-  if (isThreadReply) refParts.push(`thread=${msg.thread_ts}`);
-  refParts.push(`ts=${msg.ts}`);
-
-  return `${header}\n${body}\n\nref: ${refParts.join(' ')}`;
-}
-
 export function buildIdentityWakeupPrompt(
   identity,
   msg,
@@ -339,10 +255,24 @@ export function buildIdentityWakeupPrompt(
 export function buildIdentityHandshakePrompt(identity) {
   const name = identity?.name || identity?.handle || identity?.id || 'Slack Agent';
   const team = identity?.teamName || identity?.teamId || 'unknown';
+  const adapter = getHostAdapter(identity?.target?.adapter);
+  const adapterId = adapter?.id || 'antigravity';
+  if (adapterId === 'antigravity') {
+    return [
+      `[Slack Identity Bound] 本对话右侧 Slack 侧边栏已绑定身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team})。`,
+      `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
+      `请立即检查当前运行环境中的 ANTIGRAVITY_CONVERSATION_ID（若在 shell 环境变量中可用），并调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>") 登记本会话 ID，以便切走标签页后仍可通过后台唤醒收到消息。`,
+      '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
+    ].join('\n');
+  }
+  const envHint =
+    (Array.isArray(adapter?.sessionEnvVars) && adapter.sessionEnvVars.length > 0
+      ? adapter.sessionEnvVars.join(' / ')
+      : '当前会话 ID');
   return [
-    `[Slack Identity Bound] 本对话右侧 Slack 侧边栏已绑定身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team})。`,
+    `[Slack Identity Bound] 本对话已绑定 Slack 身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team}, adapter=${adapterId})。`,
     `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
-    `请立即检查当前运行环境中的 ANTIGRAVITY_CONVERSATION_ID（若在 shell 环境变量中可用），并调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>") 登记本会话 ID，以便切走标签页后仍可通过后台唤醒收到消息。`,
+    `若当前环境可读取会话 ID（${envHint}），可调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>", adapter="${adapterId}") 登记后台唤醒目标；在 ${adapter?.label || adapterId} 无头模式下 Sidecar 也会自动记录并复用返回的会话 ID。`,
     '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
   ].join('\n');
 }

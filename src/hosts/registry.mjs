@@ -1,0 +1,485 @@
+import { spawn } from 'node:child_process';
+import { getActiveHostId } from '../shared/paths.mjs';
+
+const ADAPTERS = new Map();
+
+const VALID_PERMISSION_MODES = new Set([
+  'dontAsk',
+  'acceptEdits',
+  'plan',
+  'default',
+  'bypassPermissions',
+]);
+const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+export function registerHostAdapter(adapter) {
+  if (!adapter || typeof adapter !== 'object') {
+    throw new Error('Host adapter must be an object');
+  }
+  const id = String(adapter.id || '')
+    .trim()
+    .toLowerCase();
+  if (!id) {
+    throw new Error('Host adapter requires a non-empty id');
+  }
+  const normalized = {
+    defaultTimeoutSec: 600,
+    sessionEnvVars: [],
+    capabilities: {},
+    ...adapter,
+    id,
+  };
+  ADAPTERS.set(id, normalized);
+  return normalized;
+}
+
+export function unregisterHostAdapter(id) {
+  const clean = String(id || '')
+    .trim()
+    .toLowerCase();
+  if (!clean) return false;
+  return ADAPTERS.delete(clean);
+}
+
+export function listHostAdapters() {
+  return Array.from(ADAPTERS.values());
+}
+
+export function listHostAdapterIds() {
+  return Array.from(ADAPTERS.keys());
+}
+
+export function getHostAdapter(id, { strict = false } = {}) {
+  const clean = String(id || '')
+    .trim()
+    .toLowerCase();
+  if (clean && ADAPTERS.has(clean)) {
+    return ADAPTERS.get(clean);
+  }
+  if (strict || clean) {
+    return null;
+  }
+  return ADAPTERS.get('antigravity') || listHostAdapters()[0] || null;
+}
+
+function normalizeStringList(raw, max = 30, { deduplicate = true } = {}) {
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw.map((x) => String(x || '').trim()).filter(Boolean);
+  } else if (typeof raw === 'string') {
+    items = raw
+      .split(/[,，\n]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  const final = deduplicate ? Array.from(new Set(items)) : items;
+  return final.slice(0, max);
+}
+
+function clampTimeoutSec(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(0, Math.min(3600, Math.round(n)));
+}
+
+export function normalizeIdentityTarget(rawTarget = {}, { defaultAdapter = '' } = {}) {
+  const src = rawTarget && typeof rawTarget === 'object' ? rawTarget : {};
+  const activeHost = getActiveHostId();
+  const fallbackId =
+    defaultAdapter || (activeHost && activeHost !== 'all' ? activeHost : 'antigravity');
+  const adapterObj =
+    getHostAdapter(activeHost === 'claude-desktop' ? activeHost : src.adapter, { strict: true }) ||
+    getHostAdapter(fallbackId, { strict: true }) ||
+    getHostAdapter('');
+  const adapterId = adapterObj?.id || 'antigravity';
+  const defaultAutoCreate = Boolean(adapterObj?.capabilities?.autoCreateSession);
+
+  const sessionId = typeof src.sessionId === 'string' ? src.sessionId.trim() : '';
+
+  const permRaw = typeof src.permissionMode === 'string' ? src.permissionMode.trim() : '';
+  const permissionMode = VALID_PERMISSION_MODES.has(permRaw) ? permRaw : 'dontAsk';
+
+  const sandboxRaw = typeof src.sandbox === 'string' ? src.sandbox.trim() : '';
+  const sandbox = VALID_SANDBOX_MODES.has(sandboxRaw) ? sandboxRaw : 'workspace-write';
+
+  const extraArgs = Array.isArray(src.extraArgs)
+    ? src.extraArgs.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 30)
+    : [];
+
+  const canonical = {
+    adapter: adapterId,
+    sessionId,
+    cwd: typeof src.cwd === 'string' ? src.cwd.trim() : '',
+    bin: typeof src.bin === 'string' ? src.bin.trim() : '',
+    model: typeof src.model === 'string' ? src.model.trim() : '',
+    timeoutSec: clampTimeoutSec(src.timeoutSec),
+    autoCreateSession:
+      typeof src.autoCreateSession === 'boolean' ? src.autoCreateSession : defaultAutoCreate,
+    permissionMode,
+    allowedTools: normalizeStringList(src.allowedTools, 30, { deduplicate: true }),
+    sandbox,
+    approveForMe: Boolean(src.approveForMe),
+    trust: Boolean(src.trust),
+    skipGitRepoCheck: Boolean(src.skipGitRepoCheck),
+    extraArgs,
+  };
+
+  if (typeof adapterObj?.normalizeOptions === 'function') {
+    const custom = adapterObj.normalizeOptions(src, canonical);
+    if (custom && typeof custom === 'object') {
+      return {
+        ...canonical,
+        ...custom,
+        adapter: adapterId,
+        sessionId: canonical.sessionId,
+        allowedTools: Array.isArray(custom.allowedTools)
+          ? [...custom.allowedTools]
+          : canonical.allowedTools,
+        extraArgs: Array.isArray(custom.extraArgs)
+          ? [...custom.extraArgs]
+          : canonical.extraArgs,
+      };
+    }
+  }
+
+  return canonical;
+}
+
+export function getSafeTargetSummary(target) {
+  const norm = normalizeIdentityTarget(target);
+  return {
+    ...norm,
+    allowedTools: [...norm.allowedTools],
+    extraArgs: [...norm.extraArgs],
+  };
+}
+
+function toSafeAdapterSummary(adapter, overrideBin = '') {
+  const resolved =
+    typeof adapter.resolveBinary === 'function'
+      ? adapter.resolveBinary(overrideBin)
+      : { bin: overrideBin || adapter.id, found: false, source: 'fallback' };
+  return {
+    id: adapter.id,
+    label: adapter.label || adapter.id,
+    description: adapter.description || '',
+    deliveryMode: adapter.deliveryMode || adapter.id,
+    defaultTimeoutSec: Number(adapter.defaultTimeoutSec || 600),
+    sessionEnvVars: Array.isArray(adapter.sessionEnvVars) ? [...adapter.sessionEnvVars] : [],
+    capabilities: { ...(adapter.capabilities || {}) },
+    bin: String(resolved?.bin || ''),
+    found: Boolean(resolved?.found),
+    source: String(resolved?.source || 'fallback'),
+  };
+}
+
+export function resolveHostBinaryForId(hostId, overrideBin = '') {
+  const adapter = getHostAdapter(hostId, { strict: true }) || getHostAdapter('');
+  if (!adapter) return null;
+  return toSafeAdapterSummary(adapter, overrideBin);
+}
+
+export function resolveAllHostBinaries(overrides = {}) {
+  return listHostAdapters().map((adapter) => {
+    const overrideBin =
+      overrides && typeof overrides[adapter.id] === 'string' ? overrides[adapter.id] : '';
+    return toSafeAdapterSummary(adapter, overrideBin);
+  });
+}
+
+export function buildMergedUiToolMeta(resourceUri, title = 'Slack') {
+  const meta = {
+    ui: { resourceUri },
+  };
+  for (const adapter of listHostAdapters()) {
+    if (typeof adapter.buildUiToolMeta !== 'function') continue;
+    const fragment = adapter.buildUiToolMeta(resourceUri, title);
+    if (!fragment || typeof fragment !== 'object') continue;
+    for (const [k, v] of Object.entries(fragment)) {
+      if (k === 'ui') continue;
+      meta[k] = v;
+    }
+  }
+  return meta;
+}
+
+export function buildHostUiToolMeta(hostId, resourceUri, title = 'Slack') {
+  const cleanHost = String(hostId || '')
+    .trim()
+    .toLowerCase();
+  if (!cleanHost || cleanHost === 'all') {
+    return buildMergedUiToolMeta(resourceUri, title);
+  }
+  const meta = {
+    ui: { resourceUri },
+  };
+  const adapter = getHostAdapter(cleanHost, { strict: true });
+  if (adapter && typeof adapter.buildUiToolMeta === 'function') {
+    const fragment = adapter.buildUiToolMeta(resourceUri, title);
+    if (fragment && typeof fragment === 'object') {
+      for (const [k, v] of Object.entries(fragment)) {
+        if (k === 'ui') continue;
+        meta[k] = v;
+      }
+    }
+  }
+  return meta;
+}
+
+function appendTailBuffer(state, chunk, maxBytes) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+  if (buf.length === 0) return;
+  state.chunks.push(buf);
+  state.total += buf.length;
+  while (state.total > maxBytes && state.chunks.length > 0) {
+    const excess = state.total - maxBytes;
+    const head = state.chunks[0];
+    if (head.length <= excess) {
+      state.chunks.shift();
+      state.total -= head.length;
+    } else {
+      state.chunks[0] = head.subarray(excess);
+      state.total -= excess;
+    }
+    state.truncated = true;
+  }
+}
+
+function finalizeTailBuffer(state) {
+  const text = Buffer.concat(state.chunks).toString('utf8');
+  return state.truncated ? `[truncated]\n${text}` : text;
+}
+
+export function execAdapterCommand(
+  command,
+  args = [],
+  {
+    cwd = undefined,
+    stdin = null,
+    env = process.env,
+    timeoutMs = 30000,
+    signal = null,
+    onSpawn = null,
+    maxBufferBytes = 2 * 1024 * 1024,
+  } = {}
+) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Dispatch aborted before start');
+      err.aborted = true;
+      err.timedOut = false;
+      err.exitCode = null;
+      err.stdout = '';
+      err.stderr = '';
+      reject(err);
+      return;
+    }
+
+    let child;
+    try {
+      child = spawn(command, args, {
+        cwd: cwd || undefined,
+        env,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (spawnErr) {
+      reject(spawnErr);
+      return;
+    }
+
+    if (typeof onSpawn === 'function') {
+      try {
+        onSpawn(child);
+      } catch {
+        // ignore hook failure
+      }
+    }
+
+    const outState = { chunks: [], total: 0, truncated: false };
+    const errState = { chunks: [], total: 0, truncated: false };
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timeoutTimer = null;
+    let killTimer = null;
+
+    const terminateChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 5000);
+        killTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateChild();
+    };
+
+    const cleanup = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (Number(timeoutMs) > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, Number(timeoutMs));
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on('data', (chunk) => appendTailBuffer(outState, chunk, maxBufferBytes));
+    child.stderr?.on('data', (chunk) => appendTailBuffer(errState, chunk, maxBufferBytes));
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // ignore EPIPE when child exits before consuming stdin
+      });
+      if (stdin !== null && stdin !== undefined) {
+        child.stdin.end(String(stdin));
+      } else {
+        child.stdin.end();
+      }
+    }
+
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      err.stdout = finalizeTailBuffer(outState);
+      err.stderr = finalizeTailBuffer(errState);
+      err.exitCode = err.exitCode ?? null;
+      err.timedOut = timedOut;
+      err.aborted = aborted;
+      reject(err);
+    });
+
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = finalizeTailBuffer(outState);
+      const stderr = finalizeTailBuffer(errState);
+      if (code === 0 && !timedOut && !aborted) {
+        resolve({ stdout, stderr, exitCode: 0 });
+        return;
+      }
+      const msg = aborted
+        ? 'Command aborted'
+        : timedOut
+          ? `Command timed out after ${timeoutMs}ms`
+          : stderr.trim() || stdout.trim() || `Command exited with code ${code}`;
+      const err = new Error(msg);
+      err.stdout = stdout;
+      err.stderr = stderr;
+      err.exitCode = code ?? null;
+      err.timedOut = timedOut;
+      err.aborted = aborted;
+      reject(err);
+    });
+  });
+}
+
+export async function dispatchToHostTarget(
+  identity,
+  item,
+  { execFn = null, onSpawn = null, signal = null } = {}
+) {
+  const target = normalizeIdentityTarget(identity?.target);
+  const adapter = getHostAdapter(target.adapter);
+  if (!adapter) {
+    throw new Error(`No host adapter registered for "${target.adapter}"`);
+  }
+
+  if (!target.sessionId && (!target.autoCreateSession || !adapter.capabilities?.autoCreateSession)) {
+    const err = new Error(`Missing sessionId for ${adapter.id}`);
+    err.code = 'MISSING_SESSION';
+    throw err;
+  }
+
+  const binInfo = execFn
+    ? {
+        bin: target.bin || (typeof adapter.resolveBinary === 'function' ? adapter.resolveBinary('').bin : adapter.id),
+        found: true,
+        source: 'exec_override',
+      }
+    : typeof adapter.resolveBinary === 'function'
+      ? adapter.resolveBinary(target.bin)
+      : { bin: target.bin || adapter.id, found: false, source: 'fallback' };
+
+  if (!binInfo.found) {
+    const err = new Error(`Host CLI not found for adapter "${adapter.id}" (${binInfo.bin})`);
+    err.code = 'BINARY_NOT_FOUND';
+    throw err;
+  }
+
+  const dispatchEnv = {
+    ...process.env,
+    SLACK_SIDEBAR_HOST: adapter.id,
+    SLACK_SIDEBAR_POLL_MODE: 'disabled',
+    SLACK_SIDEBAR_DISPATCH: '1',
+  };
+  if (target.sessionId && !target.cwd && adapter.resolveSessionCwd) {
+    target.cwd = await adapter.resolveSessionCwd(binInfo.bin, target.sessionId, {
+      env: dispatchEnv, signal,
+    });
+  }
+
+  const inv = adapter.buildInvocation(
+    { ...identity, target },
+    item,
+    { bin: binInfo.bin }
+  );
+
+  const timeoutMs =
+    inv.timeoutMs ||
+    (target.timeoutSec > 0
+      ? target.timeoutSec * 1000
+      : Number(adapter.defaultTimeoutSec || 600) * 1000);
+
+  const childEnv = {
+    ...dispatchEnv,
+    ...(inv.env && typeof inv.env === 'object' ? inv.env : {}),
+  };
+
+  let result;
+  const options = { cwd: inv.cwd, stdin: inv.stdin, env: childEnv };
+  try {
+    result = execFn
+      ? await execFn(inv.command, inv.args, { ...options, timeout: timeoutMs })
+      : await execAdapterCommand(inv.command, inv.args, { ...options, timeoutMs, signal, onSpawn });
+  } catch (err) {
+    if (!adapter.recoverDispatch) throw err;
+    return adapter.recoverDispatch(err, { bin: inv.command, target, item, env: childEnv, signal });
+  }
+
+  const parsed =
+    typeof adapter.parseOutput === 'function'
+      ? adapter.parseOutput(result?.stdout || '', result?.stderr || '', target.sessionId)
+      : { sessionId: '', detail: String(result?.stdout || result?.stderr || 'dispatched').trim() };
+
+  return {
+    adapterId: adapter.id,
+    deliveryMode: adapter.deliveryMode || adapter.id,
+    sessionId: parsed.sessionId || target.sessionId || '',
+    detail: parsed.detail || `dispatched via ${adapter.id}`,
+  };
+}

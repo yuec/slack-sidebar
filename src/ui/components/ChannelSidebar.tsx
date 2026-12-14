@@ -9,7 +9,6 @@ import {
   RefreshCw,
   Search,
   Star,
-  Undo2,
   Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -27,8 +26,6 @@ interface ChannelSidebarProps {
   activeChannelId: string | null;
   searchQuery: string;
   drawerOpen: boolean;
-  showReturnToWait?: boolean;
-  onReturnToWait?: () => void;
   canBrowsePublicChannels?: boolean;
   onListPublicChannels?: () => Promise<{ channels: PublicChannelOption[]; error: string }>;
   onJoinPublicChannel?: (
@@ -52,8 +49,6 @@ export function ChannelSidebar({
   activeChannelId,
   searchQuery,
   drawerOpen,
-  showReturnToWait,
-  onReturnToWait,
   canBrowsePublicChannels,
   onListPublicChannels,
   onJoinPublicChannel,
@@ -133,7 +128,7 @@ export function ChannelSidebar({
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="筛选频道或私信..."
+              placeholder={channels.some((c) => c.kind === 'im' || c.kind === 'mpim') ? '筛选频道或私信...' : '筛选频道...'}
               className="h-7 px-1.5 text-xs"
             />
           </InputGroup>
@@ -141,18 +136,6 @@ export function ChannelSidebar({
 
         <ScrollArea className="flex-1">
           <div id="channel-list" className="space-y-3 p-2">
-            {showReturnToWait && onReturnToWait ? (
-              <Button
-                id="btn-return-wait-channel"
-                variant="outline"
-                size="xs"
-                className="w-full justify-start border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
-                onClick={onReturnToWait}
-              >
-                <Undo2 className="h-3 w-3 shrink-0" />
-                <span className="truncate">未加入频道，返回入群引导</span>
-              </Button>
-            ) : null}
             {groups.map((g) => {
               if (g.items.length === 0) return null;
               return (

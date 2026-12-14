@@ -21,6 +21,8 @@ import { ThreadSheet } from '@/components/ThreadSheet';
 import { ToastBanner } from '@/components/ToastBanner';
 import { TopBar } from '@/components/TopBar';
 import { WaitChannelView } from '@/components/WaitChannelView';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { buildQuotedPayload, buildTranscript } from '@/lib/utils';
 import type {
@@ -29,6 +31,7 @@ import type {
   AuthNotice,
   CapabilitiesCatalog,
   ConfigSchemaField,
+  HostAdapterInfo,
   HostCapabilities,
   IdentityStage,
   InboxItem,
@@ -49,8 +52,18 @@ import type {
   UiPayload,
 } from './types';
 
-const CLIENT_UI_VERSION =
-  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '3.0.0';
+const CLIENT_UI_VERSION = __SLACK_SIDEBAR_UI_VERSION__;
+
+// Claude isolates its default sandbox by connector and conversation. Never
+// derive a shared session from an opaque origin, localhost or a fixed domain.
+async function conversationScope() {
+  const origin = globalThis.origin;
+  if (!/^https:\/\/[a-z0-9-]+\.claudemcpcontent\.com$/i.test(origin) || !globalThis.crypto?.subtle) {
+    return undefined;
+  }
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(origin));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export function App() {
   const paneId = useMemo(
@@ -65,6 +78,16 @@ export function App() {
   const [identities, setIdentities] = useState<SafeIdentity[]>([]);
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
   const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
+  const [activeHostId, setActiveHostId] = useState('');
+  const [slackViewId, setSlackViewId] = useState('');
+  const [canExpand, setCanExpand] = useState(false);
+  const syncDisplayMode = (ctx: ReturnType<McpApp['getHostContext']>) => {
+    setCanExpand(ctx?.displayMode === 'inline' && Boolean(ctx.availableDisplayModes?.includes('fullscreen')));
+  };
+  const [currentThreadId, setCurrentThreadId] = useState('');
+  const useSystemBrowser = !activeHostId || ['codex', 'claude-code', 'claude-desktop', 'all'].includes(activeHostId);
+  const [manualUrl, setManualUrl] = useState('');
+  const [hostAdapters, setHostAdapters] = useState<HostAdapterInfo[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [blockedThreads, setBlockedThreads] = useState<InboxItem[]>([]);
   const [autoHandshake, setAutoHandshake] = useState(true);
@@ -109,7 +132,6 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [capsOpen, setCapsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [browseDmsWhileWaiting, setBrowseDmsWhileWaiting] = useState(false);
   const [bootstrapped, setBootstrapped] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hostCapabilities, setHostCapabilities] = useState<HostCapabilities>(null);
@@ -129,15 +151,11 @@ export function App() {
   const threadSyncedAtRef = useRef<Map<string, number>>(new Map());
   const oauthPollTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const initializedRef = useRef(false);
+  const threadIdRef = useRef('');
 
   useEffect(() => {
     autoHandshakeRef.current = autoHandshake;
   }, [autoHandshake]);
-
-  useEffect(() => {
-    setBrowseDmsWhileWaiting(false);
-  }, [boundIdentity?.id, stage]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -150,6 +168,10 @@ export function App() {
   const mergePayload = useCallback((data: UiPayload | undefined | null) => {
     if (!data || typeof data !== 'object') return;
     if (data.stage) setStage(data.stage);
+    if (data.currentThreadId) {
+      threadIdRef.current = data.currentThreadId;
+      setCurrentThreadId(data.currentThreadId);
+    }
     if ('boundIdentity' in data) {
       const nextBound = data.boundIdentity ?? null;
       setBoundIdentity(nextBound);
@@ -158,6 +180,10 @@ export function App() {
     if (Array.isArray(data.identities)) setIdentities(data.identities);
     if (data.appFactory) setAppFactory(data.appFactory);
     if (data.agentApi) setAgentApi(data.agentApi);
+    if (typeof data.activeHostId === 'string' && data.activeHostId) {
+      setActiveHostId(data.activeHostId);
+    }
+    if (Array.isArray(data.hostAdapters)) setHostAdapters(data.hostAdapters);
     if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
     if (Array.isArray(data.blockedThreads)) setBlockedThreads(data.blockedThreads);
     if (Array.isArray(data.channels)) setChannels(data.channels);
@@ -177,7 +203,13 @@ export function App() {
     if (Array.isArray(data.threadMessages)) setThreadMessages(data.threadMessages);
     if (data.sidecar) setSidecar(data.sidecar);
     if ('authNotice' in data) setAuthNotice(data.authNotice || null);
-    if (data.oauthStatus) setOauthStatus(data.oauthStatus);
+    if (data.oauthStatus) {
+      setOauthStatus(data.oauthStatus);
+      const { status, authorizeUrl } = data.oauthStatus;
+      if (authorizeUrl && status !== 'waiting') {
+        setManualUrl((current) => current === authorizeUrl ? '' : current);
+      }
+    }
     if (data.config) setConfig(data.config);
     if (Array.isArray(data.configSchema)) setConfigSchema(data.configSchema);
     if (data.capabilities) setCapabilitiesCatalog(data.capabilities);
@@ -188,16 +220,23 @@ export function App() {
 
   const { app, isConnected, error } = useApp({
     appInfo: { name: 'Slack Sidebar', version: CLIENT_UI_VERSION },
-    capabilities: {},
+    capabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
     autoResize: false,
     onAppCreated: (createdApp) => {
       createdApp.ontoolinput = () => {};
       createdApp.ontoolresult = (result) => {
-        if (result?.structuredContent) {
-          mergePayload(result.structuredContent as UiPayload);
+        const data = result?.structuredContent as UiPayload | undefined;
+        const first = result?.content?.[0];
+        const view = data?.slackViewId || (first?.type === 'text' &&
+          /^Slack Sidebar slackViewId=([0-9a-f-]{36})$/.exec(first.text)?.[1]);
+        if (view) {
+          setActiveHostId('claude-desktop');
+          setSlackViewId(view);
         }
+        mergePayload(data);
       };
       createdApp.onhostcontextchanged = (ctx) => {
+        syncDisplayMode({ ...createdApp.getHostContext(), ...ctx });
         if (ctx?.theme) {
           applyDocumentTheme(ctx.theme);
           document.documentElement.classList.toggle('dark', ctx.theme === 'dark');
@@ -223,6 +262,7 @@ export function App() {
       hostCapsRef.current = caps;
       setHostCapabilities(caps);
       const ctx = app.getHostContext();
+      syncDisplayMode(ctx);
       if (ctx?.theme) {
         applyDocumentTheme(ctx.theme);
         document.documentElement.classList.toggle('dark', ctx.theme === 'dark');
@@ -248,7 +288,14 @@ export function App() {
     ): Promise<UiPayload | undefined> => {
       const currentApp = appRef.current;
       if (!currentApp) throw new Error('尚未连接到 Slack Sidebar MCP Server');
-      const res = await currentApp.callServerTool({ name, arguments: args });
+      const payload = { ...args };
+      if (slackViewId) payload.slackViewId = slackViewId;
+      if (name === 'app_get_bootstrap') {
+        if (slackViewId) payload.conversationScope = await conversationScope();
+        const mode = currentApp.getHostContext()?.displayMode;
+        if (mode) payload.displayMode = mode;
+      }
+      const res = await currentApp.callServerTool({ name, arguments: payload });
       if (res?.isError) {
         const firstText = res.content?.[0] && 'text' in res.content[0] ? res.content[0].text : '';
         throw new Error(String(firstText || '操作失败'));
@@ -259,7 +306,7 @@ export function App() {
       }
       return sc;
     },
-    [mergePayload]
+    [mergePayload, slackViewId]
   );
 
   const copyTextSafe = useCallback(
@@ -267,7 +314,8 @@ export function App() {
       const content = String(text || '');
       if (!content) return false;
       try {
-        await navigator.clipboard?.writeText?.(content);
+        if (!navigator.clipboard?.writeText) return false;
+        await navigator.clipboard.writeText(content);
         if (okMsg) showToast(okMsg);
         return true;
       } catch {
@@ -281,6 +329,17 @@ export function App() {
     async (url: string) => {
       const target = String(url || '').trim();
       if (!target) return false;
+      if (useSystemBrowser) {
+        // ChatGPT can route both ui/open-link and window.open to its built-in browser.
+        setManualUrl('');
+        try {
+          await callAppTool('app_open_external_url', { url: target }, { applyPayload: false });
+          return true;
+        } catch {
+          setManualUrl(target);
+          return false;
+        }
+      }
       try {
         if (hostCapsRef.current?.openLinks && appRef.current?.openLink) {
           const res = await appRef.current.openLink({ url: target });
@@ -299,7 +358,7 @@ export function App() {
       if (!copied) showToast('无法自动打开链接，请手动复制访问');
       return false;
     },
-    [copyTextSafe, showToast]
+    [callAppTool, copyTextSafe, showToast, useSystemBrowser]
   );
 
   const maybeSendHandshake = useCallback(
@@ -385,14 +444,13 @@ export function App() {
     let pollTimer: number | null = null;
 
     async function bootstrap() {
-      if (initializedRef.current) return;
-      initializedRef.current = true;
       try {
-        await callAppTool('app_get_bootstrap', { paneId, refresh: false });
+        const state = await callAppTool('app_get_bootstrap', { paneId, refresh: false });
+        if (state?.awaitingView) return false;
+        return true;
       } catch (err) {
         showToast(`初始化失败: ${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        if (!cancelled) setBootstrapped(true);
+        return false;
       }
     }
 
@@ -416,6 +474,7 @@ export function App() {
         );
         if (cancelled || !res) return;
 
+        if (boundIdentityIdRef.current !== (reqIdentityId ?? null)) return;
         if (res.leaseLost) {
           boundIdentityIdRef.current = null;
           activeChannelIdRef.current = null;
@@ -455,17 +514,30 @@ export function App() {
       if (cancelled) return;
       const delay = document.visibilityState === 'visible' ? 2000 : 3000;
       pollTimer = window.setTimeout(async () => {
-        await pollLoop();
+        if (!threadIdRef.current || document.visibilityState !== 'hidden') await pollLoop();
         scheduleNext();
       }, delay);
     }
 
-    void bootstrap().then(() => {
-      if (!cancelled) scheduleNext();
+    // Hidden tabs release their live lease by expiry. Reload the server's
+    // binding and cached channel when the desktop host shows this tab again.
+    function resume() {
+      if (!threadIdRef.current || document.visibilityState !== 'visible' || !boundIdentityIdRef.current) return;
+      void callAppTool('app_get_bootstrap', { paneId, refresh: false }).catch(() => {
+        showToast('未能恢复 Slack 会话，请重新打开侧栏');
+      });
+    }
+    document.addEventListener('visibilitychange', resume);
+    void bootstrap().then((ready) => {
+      if (!cancelled && ready) {
+        setBootstrapped(true);
+        scheduleNext();
+      }
     });
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', resume);
       if (pollTimer) window.clearTimeout(pollTimer);
     };
   }, [isConnected, app, paneId, callAppTool, mergePayload, dispatchPendingWakeups, showToast]);
@@ -494,8 +566,8 @@ export function App() {
           if (res.boundIdentity?.id && res.handshakePrompt) {
             void maybeSendHandshake(res.boundIdentity.id, res.handshakePrompt);
           }
-          showToast('Slack 授权并绑定成功');
-        } else if (status === 'failed' || status === 'expired' || status === 'cancelled') {
+          showToast(res.boundIdentity ? 'Slack 授权并绑定成功' : '身份绑定已变更，请重新选择');
+        } else if (status === 'failed' || status === 'expired' || status === 'cancelled' || status === 'idle') {
           stopOAuthPolling();
           mergePayload(res);
           if (res.oauthStatus?.error) showToast(res.oauthStatus.error);
@@ -507,6 +579,11 @@ export function App() {
       }
     }, 1500);
   }, [callAppTool, maybeSendHandshake, mergePayload, paneId, showToast, stopOAuthPolling]);
+
+  useEffect(() => {
+    if ((oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') &&
+        oauthPollTimerRef.current === null) startOAuthPolling();
+  }, [oauthStatus?.status, startOAuthPolling]);
 
   const cleanMsgSearchQuery = msgSearchQuery.trim();
   const qLower = cleanMsgSearchQuery.toLowerCase();
@@ -1191,7 +1268,6 @@ export function App() {
         }
         if (res?.joined) {
           mergePayload(res);
-          setBrowseDmsWhileWaiting(false);
           setDrawerOpen(false);
           showToast(`已加入 #${channelName || channelId}`);
           return { joined: true };
@@ -1329,6 +1405,13 @@ export function App() {
         id="root-shell"
         className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
       >
+        {activeHostId === 'claude-desktop' && canExpand && (
+          <Button size="sm" variant="outline" className="m-2 shrink-0" onClick={() => {
+            void app?.requestDisplayMode({ mode: 'fullscreen' }).then(({ mode }) => {
+              if (mode !== 'fullscreen') showToast('当前窗口暂时只能在对话内显示');
+            }).catch(() => showToast('Claude 未能展开侧栏，可继续在对话中使用'));
+          }}>在侧栏中打开 Slack</Button>
+        )}
         {stage === 'active' ? (
           <>
             <TopBar
@@ -1397,6 +1480,9 @@ export function App() {
           {stage === 'unbound' ? (
             <IdentityOnboarding
               identities={identities}
+              currentThreadId={currentThreadId}
+              threadAdapter={activeHostId === 'claude-code' || activeHostId === 'claude-desktop' ? activeHostId : 'codex'}
+              useSystemBrowser={useSystemBrowser}
               appFactory={appFactory}
               oauthStatus={oauthStatus}
               sidecar={sidecar}
@@ -1414,26 +1500,25 @@ export function App() {
               onCopyText={(txt, msg) => void copyTextSafe(txt, msg)}
               onCancelOAuth={async () => {
                 stopOAuthPolling();
-                const res = await callAppTool('app_cancel_oauth', {}, { applyPayload: false });
+                setManualUrl('');
+                const res = await callAppTool('app_cancel_oauth', { paneId }, { applyPayload: false });
                 if (res) mergePayload(res);
                 showToast('已取消授权');
               }}
               onOpenExternalUrl={(url) => void openExternalUrl(url)}
               onOpenSettings={openSettings}
             />
-          ) : stage === 'wait_channel' && boundIdentity && !browseDmsWhileWaiting ? (
+          ) : stage === 'wait_channel' && boundIdentity ? (
             <WaitChannelView
               identity={boundIdentity}
               authNotice={authNotice}
               sidecar={sidecar}
               agentApi={agentApi}
               refreshing={refreshing}
-              dmCount={channels.filter((c) => c.kind === 'im').length}
-              onViewDms={() => setBrowseDmsWhileWaiting(true)}
               onListPublicChannels={handleListPublicChannels}
               onJoinPublicChannel={handleJoinPublicChannel}
               onRefreshChannels={handleRefreshChannels}
-              onCopyInvite={(txt) => void copyTextSafe(txt, '已复制 /invite 命令，请在 Slack 群聊发送')}
+              onCopyInvite={(txt) => void copyTextSafe(txt, '已复制 /invite 命令，请在目标 Slack 频道发送')}
               onSwitchIdentity={handleUnbindIdentity}
               onOpenSettings={openSettings}
             />
@@ -1444,8 +1529,6 @@ export function App() {
                 activeChannelId={activeChannel?.id ?? null}
                 searchQuery={searchQuery}
                 drawerOpen={drawerOpen}
-                showReturnToWait={stage === 'wait_channel' && boundIdentity?.kind === 'bot'}
-                onReturnToWait={() => setBrowseDmsWhileWaiting(false)}
                 canBrowsePublicChannels={Boolean(
                   boundIdentity && boundIdentity.hasAccessToken
                 )}
@@ -1631,6 +1714,9 @@ export function App() {
             config={config}
             appFactory={appFactory}
             agentApi={agentApi}
+            activeHostId={activeHostId}
+            threadManaged={Boolean(currentThreadId)}
+            hostAdapters={hostAdapters}
             oauthStatus={oauthStatus}
             authNotice={authNotice}
             inboxItems={inboxItems}
@@ -1661,6 +1747,15 @@ export function App() {
               listenScope?: ListenScope;
               pollIntervalSec: number;
               clearBoundConversation?: boolean;
+              target?: {
+                adapter?: string;
+                sessionId?: string;
+                cwd?: string;
+                model?: string;
+                autoCreateSession?: boolean;
+                permissionMode?: 'dontAsk' | 'acceptEdits' | 'plan' | 'default' | 'bypassPermissions';
+                sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
+              };
               wakeup?: {
                 enabled: boolean;
                 triggerOnMention: boolean;
@@ -1703,6 +1798,35 @@ export function App() {
           />
         </main>
 
+        {manualUrl && (
+          <div
+            role="alert"
+            className="fixed inset-x-2 bottom-2 z-[80] space-y-2 rounded-md border bg-background p-3 text-xs shadow-lg"
+          >
+            <p>未能打开系统浏览器。请复制链接，粘贴到浏览器中打开。</p>
+            <div className="flex items-center gap-1.5">
+              <Input
+                aria-label="待复制的链接"
+                readOnly
+                value={manualUrl}
+                onFocus={(event) => event.currentTarget.select()}
+                className="min-w-0"
+              />
+              <Button
+                size="xs"
+                onClick={async () => {
+                  if (await copyTextSafe(manualUrl, '已复制链接')) setManualUrl('');
+                  else showToast('请选中链接并手动复制');
+                }}
+              >
+                复制
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setManualUrl('')}>
+                关闭
+              </Button>
+            </div>
+          </div>
+        )}
         <ToastBanner message={toast} />
       </div>
     </TooltipProvider>

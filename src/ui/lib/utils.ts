@@ -167,16 +167,7 @@ export function readConfigValueByKey(cfg: SafeConfig | null | undefined, key: st
   if (key === 'wakeup.maxAutomatedHops') {
     return '按身份配置 (默认 10)';
   }
-  if (key === 'userToken') return cfg.hasUserToken ? cfg.userTokenMasked || '已配置' : '未配置';
-  if (key === 'refreshToken') return cfg.hasRefreshToken ? cfg.refreshTokenMasked || '已配置' : '未配置';
-  if (key === 'tokenExpiresAt') {
-    return cfg.tokenExpiresAt ? new Date(cfg.tokenExpiresAt).toLocaleString() : '无';
-  }
-  if (key.startsWith('wakeup.')) {
-    const sub = key.slice('wakeup.'.length) as keyof SafeConfig['wakeup'];
-    const val = cfg.wakeup?.[sub];
-    return Array.isArray(val) ? val.join(', ') : String(val ?? '');
-  }
+  if (key === 'identities[].target' || key.startsWith('wakeup.')) return '按身份配置';
   const topVal = (cfg as unknown as Record<string, unknown>)[key];
   return String(topVal ?? '');
 }

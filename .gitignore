@@ -9,3 +9,11 @@ dist/
 .env.*
 config.json
 .agy-install.json
+/plugins/slack-sidebar/assets/
+/plugins/slack-sidebar/src/
+/plugins/slack-sidebar/LICENSE
+/plugins/claude/slack-sidebar/assets/
+/plugins/claude/slack-sidebar/src/
+/plugins/claude/slack-sidebar/LICENSE
+/plugins/antigravity/
+/plugins/**/slack-sidebar/skills/

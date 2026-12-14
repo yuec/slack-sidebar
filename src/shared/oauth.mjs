@@ -4,7 +4,6 @@ import {
   getIdentityById,
   loadConfig,
   saveAppFactoryConfig,
-  saveConfig,
   upsertIdentityConfig,
 } from './config.mjs';
 
@@ -32,10 +31,6 @@ export const BOT_OAUTH_SCOPES = [
   'chat:write',
   'groups:history',
   'groups:read',
-  'im:history',
-  'im:read',
-  'mpim:history',
-  'mpim:read',
   'users:read',
 ];
 
@@ -335,7 +330,6 @@ export async function exchangeSlackOAuthCode({
   return {
     kind: 'user',
     accessToken: userToken,
-    userToken,
     refreshToken,
     expiresIn,
     tokenExpiresAt,
@@ -404,15 +398,10 @@ export async function refreshSlackOAuthToken({
 
   return {
     accessToken,
-    userToken: accessToken,
     refreshToken: nextRefresh,
     expiresIn,
     tokenExpiresAt,
   };
-}
-
-export async function refreshSlackUserToken(opts = {}) {
-  return refreshSlackOAuthToken(opts);
 }
 
 export async function rotateSlackConfigToken({ refreshToken, fetchFn = fetch } = {}) {
@@ -705,9 +694,6 @@ export async function ensureFreshIdentityToken(
     });
     if (db && typeof db.setKv === 'function') {
       db.setKv(`identity_auth_notice:${latest.id}`, null);
-      if (latest.id === 'user-default') {
-        db.setKv('auth_notice', null);
-      }
     }
     return savedIdentity;
   } catch (err) {
@@ -719,112 +705,12 @@ export async function ensureFreshIdentityToken(
         updatedAt: Date.now(),
       };
       db.setKv(`identity_auth_notice:${identity.id}`, notice);
-      if (identity.id === 'user-default') {
-        db.setKv('auth_notice', {
-          code,
-          message: 'Slack 登录凭证已过期，请点击「重新登录」完成授权。',
-          updatedAt: Date.now(),
-        });
-      }
     }
     throw err;
   } finally {
     if (hasLockApi && acquired) {
       try {
         db.releaseLock(lockKey, ownerId);
-      } catch {
-        // ignore lock cleanup error
-      }
-    }
-  }
-}
-
-export async function ensureFreshUserToken(
-  db,
-  { force = false, bufferMs = 15 * 60 * 1000, fetchFn = fetch, clientId } = {}
-) {
-  const cfg = loadConfig();
-  const defaultUser = getIdentityById(cfg, 'user-default');
-  if (defaultUser && defaultUser.accessToken && defaultUser.refreshToken && !clientId) {
-    await ensureFreshIdentityToken(db, 'user-default', { force, bufferMs, fetchFn });
-    return loadConfig();
-  }
-
-  if (!cfg.userToken || !cfg.refreshToken) {
-    return cfg;
-  }
-  if (!force && (!cfg.tokenExpiresAt || Date.now() + bufferMs < cfg.tokenExpiresAt)) {
-    return cfg;
-  }
-
-  const hasLockApi = Boolean(db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function');
-  const ownerId = `${process.pid}-${crypto.randomUUID()}`;
-  let acquired = !hasLockApi;
-
-  if (hasLockApi) {
-    acquired = db.tryAcquireLock(OAUTH_REFRESH_LOCK_KEY, ownerId, 15000);
-    if (!acquired) {
-      const deadline = Date.now() + 6000;
-      while (Date.now() < deadline) {
-        await sleep(250);
-        const reloaded = loadConfig();
-        if (reloaded.refreshToken !== cfg.refreshToken || reloaded.userToken !== cfg.userToken) {
-          return reloaded;
-        }
-        if (db.tryAcquireLock(OAUTH_REFRESH_LOCK_KEY, ownerId, 15000)) {
-          acquired = true;
-          break;
-        }
-      }
-      if (!acquired) {
-        return loadConfig();
-      }
-    }
-  }
-
-  try {
-    const latest = loadConfig();
-    if (!latest.userToken || !latest.refreshToken) {
-      return latest;
-    }
-    if (latest.refreshToken !== cfg.refreshToken || latest.userToken !== cfg.userToken) {
-      if (force || !latest.tokenExpiresAt || Date.now() + bufferMs < latest.tokenExpiresAt) {
-        return latest;
-      }
-    }
-    if (!force && (!latest.tokenExpiresAt || Date.now() + bufferMs < latest.tokenExpiresAt)) {
-      return latest;
-    }
-
-    const rotated = await refreshSlackUserToken({
-      clientId: clientId || getOAuthClientConfig().clientId,
-      refreshToken: latest.refreshToken,
-      fetchFn,
-    });
-
-    const nextCfg = saveConfig({
-      userToken: rotated.userToken,
-      refreshToken: rotated.refreshToken,
-      tokenExpiresAt: rotated.tokenExpiresAt,
-    });
-    if (db && typeof db.setKv === 'function') {
-      db.setKv('auth_notice', null);
-    }
-    return nextCfg;
-  } catch (err) {
-    const code = err?.slackError || '';
-    if (TERMINAL_REFRESH_ERRORS.has(code) && db && typeof db.setKv === 'function') {
-      db.setKv('auth_notice', {
-        code,
-        message: 'Slack 登录凭证已过期，请点击「重新登录」完成授权。',
-        updatedAt: Date.now(),
-      });
-    }
-    throw err;
-  } finally {
-    if (hasLockApi && acquired) {
-      try {
-        db.releaseLock(OAUTH_REFRESH_LOCK_KEY, ownerId);
       } catch {
         // ignore lock cleanup error
       }
@@ -849,7 +735,7 @@ function renderCallbackHtml({ ok, title, detail }) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(title)} - Antigravity Slack Sidebar</title>
+  <title>${escapeHtml(title)} - Slack Sidebar</title>
   <style>
     body {
       margin: 0;
@@ -1048,6 +934,19 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
           return;
         }
 
+        const incomingState = reqUrl.searchParams.get('state') || '';
+        if (gen !== sessionGen || !timingSafeEqualStr(incomingState, expectedState)) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(
+            renderCallbackHtml({
+              ok: false,
+              title: '安全校验失败',
+              detail: 'OAuth state 不匹配或会话已失效，请返回 Slack 侧边栏 重新发起登录。',
+            })
+          );
+          return;
+        }
+
         const oauthErr = reqUrl.searchParams.get('error');
         if (oauthErr) {
           if (!completed && gen === sessionGen) {
@@ -1064,23 +963,10 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: false,
               title: 'Slack 授权未完成',
-              detail: `Slack 返回错误：${oauthErr}。请返回 Antigravity 重试。`,
+              detail: `Slack 返回错误：${oauthErr}。请返回 Slack 侧边栏 重试。`,
             })
           );
           res.once('finish', () => closeServers());
-          return;
-        }
-
-        const incomingState = reqUrl.searchParams.get('state') || '';
-        if (gen !== sessionGen || !timingSafeEqualStr(incomingState, expectedState)) {
-          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(
-            renderCallbackHtml({
-              ok: false,
-              title: '安全校验失败',
-              detail: 'OAuth state 不匹配或会话已失效，请返回 Antigravity 重新发起登录。',
-            })
-          );
           return;
         }
 
@@ -1091,7 +977,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: false,
               title: '缺少授权码',
-              detail: '回调请求未携带有效的授权码，请返回 Antigravity 重试。',
+              detail: '回调请求未携带有效的授权码，请返回 Slack 侧边栏 重试。',
             })
           );
           return;
@@ -1103,7 +989,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: true,
               title: '授权已处理',
-              detail: '你可以关闭此标签页并返回 Antigravity Slack 侧边栏。',
+              detail: '你可以关闭此标签页并返回 Slack 侧边栏。',
             })
           );
           return;
@@ -1133,7 +1019,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
               renderCallbackHtml({
                 ok: false,
                 title: '登录已取消',
-                detail: '当前登录流程已被取消或替换，请返回 Antigravity 确认。',
+                detail: '当前登录流程已被取消或替换，请返回 Slack 侧边栏 确认。',
               })
             );
             return;
@@ -1157,6 +1043,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
                 teamName: tokenData.teamName,
               };
 
+          if (gen !== sessionGen) return;
           session = {
             ...session,
             status: 'succeeded',
@@ -1169,7 +1056,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: true,
               title: normalizedKind === 'bot' ? 'Slack Bot 授权成功' : 'Slack 授权成功',
-              detail: '已保存身份凭证并绑定当前侧边栏，请返回 Antigravity（可关闭此页面）。',
+              detail: '已保存身份凭证并绑定当前侧边栏，请返回 Slack 侧边栏（可关闭此页面）。',
             })
           );
         } catch (err) {
@@ -1186,7 +1073,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: false,
               title: '换取 Slack 凭证失败',
-              detail: err?.message || '请返回 Antigravity 重新发起授权。',
+              detail: err?.message || '请返回 Slack 侧边栏 重新发起授权。',
             })
           );
         } finally {
@@ -1230,6 +1117,10 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       }
     }
 
+    if (gen !== sessionGen) {
+      primaryServer.close();
+      throw new Error('本次授权已取消。');
+    }
     activeServers.push(primaryServer);
     const actualPort = primaryServer.address()?.port || desiredPort;
     const localCallbackUrl = `http://127.0.0.1:${actualPort}/oauth/callback`;
@@ -1239,7 +1130,8 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       const ipv6Server = http.createServer(requestHandler);
       try {
         await listenServer(ipv6Server, actualPort, '::1');
-        activeServers.push(ipv6Server);
+        if (gen !== sessionGen) ipv6Server.close();
+        else activeServers.push(ipv6Server);
       } catch {
         try {
           ipv6Server.close();
@@ -1249,6 +1141,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       }
     }
 
+    if (gen !== sessionGen) throw new Error('本次授权已取消。');
     boundRedirectUri =
       typeof redirectUri === 'string' && redirectUri.trim()
         ? redirectUri.trim()

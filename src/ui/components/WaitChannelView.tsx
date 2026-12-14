@@ -5,7 +5,6 @@ import {
   Bot,
   Copy,
   Hash,
-  MessageSquare,
   Plus,
   RefreshCw,
   Settings,
@@ -31,8 +30,6 @@ interface WaitChannelViewProps {
   sidecar: SidecarHealth | null;
   agentApi: AgentApiInfo | null;
   refreshing: boolean;
-  dmCount: number;
-  onViewDms: () => void;
   onListPublicChannels: () => Promise<{ channels: PublicChannelOption[]; error: string }>;
   onJoinPublicChannel: (
     channelId: string,
@@ -50,8 +47,6 @@ export function WaitChannelView({
   sidecar,
   agentApi,
   refreshing,
-  dmCount,
-  onViewDms,
   onListPublicChannels,
   onJoinPublicChannel,
   onRefreshChannels,
@@ -62,7 +57,8 @@ export function WaitChannelView({
   const handleOrName = identity.handle || identity.name || identity.id;
   const inviteCmd = `/invite @${handleOrName}`;
   const isBot = identity.kind === 'bot';
-  const bgReady = Boolean(identity.boundConversationId && agentApi?.found);
+  const inClaudeChat = identity.target.adapter === 'claude-desktop';
+  const bgReady = Boolean(identity.target.sessionId && agentApi?.found);
 
   const [publicChannels, setPublicChannels] = useState<PublicChannelOption[]>([]);
   const [publicLoading, setPublicLoading] = useState(false);
@@ -167,7 +163,7 @@ export function WaitChannelView({
                   <span className="truncate">{`@${identity.name}`}</span>
                 </CardTitle>
                 <p className="truncate text-[11px] text-muted-foreground">
-                  {`${identity.teamName || identity.teamId || 'Slack Workspace'} / ${bgReady ? '前台 + 后台就绪' : '仅前台投递'}`}
+                  {`${identity.teamName || identity.teamId || 'Slack Workspace'} / ${inClaudeChat ? '后台同步 / 面板接收' : bgReady ? '前台 + 后台就绪' : '仅前台投递'}`}
                 </p>
               </div>
             </div>
@@ -189,7 +185,7 @@ export function WaitChannelView({
             {isBot ? (
               <>
                 <div className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-foreground">
-                  {`步骤 3 / 3：Token 已绑定就绪，请选择要把 @${identity.name} 加入的频道。`}
+                  {`@${identity.name} 已绑定。请选择公开频道，或在 Slack 中将 Bot 邀请到私有频道。`}
                 </div>
                 <div id="wait-public-channels" className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
@@ -284,8 +280,9 @@ export function WaitChannelView({
 
                 <div className="space-y-1.5 border-t border-border pt-2.5">
                   <div className="text-[11px] text-muted-foreground">
-                    私有频道或手动邀请，请在该群发送（入群后将监听{' '}
-                    <code className="msg-inline-code">{`@${handleOrName}`}</code> 唤醒本会话）：
+                    在目标频道输入下方命令即可邀请 Bot。加入后，提及{' '}
+                    <code className="msg-inline-code">{`@${handleOrName}`}</code>
+                    {inClaudeChat ? ' 时会通知此面板。' : ' 时会通知本对话。'}
                   </div>
                   <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2">
                     <code className="truncate font-mono text-xs font-semibold text-foreground">
@@ -330,18 +327,6 @@ export function WaitChannelView({
               <span>{refreshing ? '正在检测...' : isBot ? '我已拉入，立即检测' : '立即同步频道'}</span>
             </Button>
 
-            {dmCount > 0 ? (
-              <Button
-                id="btn-wait-view-dms"
-                variant="ghost"
-                size="xs"
-                className="w-full text-muted-foreground"
-                onClick={onViewDms}
-              >
-                <MessageSquare className="h-3 w-3" />
-                <span>{`先查看已有私信 (${dmCount})`}</span>
-              </Button>
-            ) : null}
           </CardContent>
         </Card>
       </div>

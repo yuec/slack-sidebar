@@ -36,14 +36,16 @@ export function QuickStrip({
   const scopeLabel = boundIdentity?.listenScope === 'active_only' ? '当前与星标' : '全已入群';
   const scopeTag = [scopeLabel];
   if (wake?.triggerOnMention !== false) scopeTag.push(`@${boundIdentity?.name || '我'}`);
-  if (wake?.triggerOnDirectMessage !== false) scopeTag.push('私信');
+  if (boundIdentity?.kind === 'user' && wake?.triggerOnDirectMessage !== false) scopeTag.push('私信');
   if (wake?.triggerOnAllMessages) scopeTag.push('全消息');
 
   const kwCount = Array.isArray(wake?.triggerKeywords) ? wake.triggerKeywords.length : 0;
   const kwText = kwCount ? ` / 关键词 ${kwCount}` : '';
   const deliveryText =
     boundIdentity
-      ? boundIdentity.boundConversationId && agentApi?.found
+      ? boundIdentity.target.adapter === 'claude-desktop'
+        ? '后台同步 / 面板接收'
+        : boundIdentity.target.sessionId && agentApi?.found
         ? '前台 + 后台'
         : '仅前台'
       : '未绑定';

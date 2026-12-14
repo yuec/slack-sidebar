@@ -35,6 +35,9 @@ import type {
 
 interface IdentityOnboardingProps {
   identities: SafeIdentity[];
+  currentThreadId: string;
+  threadAdapter: 'codex' | 'claude-code' | 'claude-desktop';
+  useSystemBrowser: boolean;
   appFactory: SafeAppFactory | null;
   oauthStatus: OAuthStatus | null;
   sidecar: SidecarHealth | null;
@@ -96,6 +99,9 @@ function validateNewBotEnglishName(raw: string): { ok: boolean; name: string; er
 
 export function IdentityOnboarding({
   identities,
+  currentThreadId,
+  threadAdapter,
+  useSystemBrowser,
   appFactory,
   oauthStatus,
   sidecar,
@@ -168,8 +174,15 @@ export function IdentityOnboarding({
     setConfirmFactoryTakeover(false);
   }
 
+  function needsTakeover(ident: SafeIdentity) {
+    if (currentThreadId && ident.target.sessionId) {
+      return ident.target?.adapter !== threadAdapter || ident.target.sessionId !== currentThreadId;
+    }
+    return Boolean(ident.lease?.active);
+  }
+
   async function handleBindClick(ident: SafeIdentity, force = false) {
-    if (ident.lease?.active && !force) {
+    if (needsTakeover(ident) && !force) {
       setConfirmTakeoverId(ident.id);
       return;
     }
@@ -242,11 +255,11 @@ export function IdentityOnboarding({
   async function handleOpenPrefilledCreate() {
     setActionBusy(true);
     try {
-      const name = (nameCheck.ok ? nameCheck.name : botName.trim()) || 'Antigravity Agent';
+      const name = (nameCheck.ok ? nameCheck.name : botName.trim()) || 'Slack Agent';
       const res = await onGetBotManifest(name);
       if (res?.yaml && res?.createAppUrl) {
         setManifestYaml(res.yaml);
-        onCopyText(res.yaml, '已打开 Slack 预填创建页（YAML 已复制备用）');
+        onCopyText(res.yaml, '已复制 Slack 应用的 YAML 配置');
         onOpenExternalUrl(res.createAppUrl);
       }
     } finally {
@@ -290,7 +303,7 @@ export function IdentityOnboarding({
             onClick={() => oauthStatus?.authorizeUrl && onReopenOAuthUrl(oauthStatus.authorizeUrl)}
           >
             <ExternalLink className="h-3 w-3" />
-            <span>打开授权页</span>
+            <span>{useSystemBrowser ? '用系统浏览器打开' : '打开授权页'}</span>
           </Button>
           <Button
             variant="outline"
@@ -322,7 +335,7 @@ export function IdentityOnboarding({
           />
           <span className="truncate text-[13px] font-semibold">Slack 会话绑定</span>
           <Badge variant="outline" className="text-[10px]">
-            对等单活模式
+            {currentThreadId ? '按对话独立绑定' : '对等单活模式'}
           </Badge>
         </div>
         <Button
@@ -341,11 +354,17 @@ export function IdentityOnboarding({
         {identities.length === 0 ? (
           <div className="rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
             新建或选择 Slack Bot，自动授权拿到 Token 后选群加入，在群里{' '}
-            <code className="msg-inline-code">@它</code> 即可唤醒本会话。
+            <code className="msg-inline-code">@它</code> {threadAdapter === 'claude-desktop' ? '即可在此查看提醒。' : '即可唤醒本会话。'}
           </div>
         ) : null}
 
-        {capabilities?.message ? (
+        {currentThreadId ? (
+          <p className="text-[11px] text-muted-foreground">
+            {currentThreadId.startsWith('view-')
+              ? 'Claude 未提供独立的对话环境。请从本条消息重新打开侧栏，恢复绑定。'
+              : '授权后自动绑定到此对话。切走后继续监听，返回时恢复原来的频道。'}
+          </p>
+        ) : capabilities?.message ? (
           <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
             <div className="min-w-0">
               <Label htmlFor="chk-auto-handshake" className="text-xs font-medium cursor-pointer">
@@ -377,7 +396,8 @@ export function IdentityOnboarding({
             ) : (
               identities.map((ident) => {
                 const isBusy = busyId === ident.id;
-                const isLeased = Boolean(ident.lease?.active);
+                const isLeased = needsTakeover(ident);
+                const here = currentThreadId && !isLeased && ident.target.sessionId === currentThreadId;
                 const confirmingTakeover = confirmTakeoverId === ident.id;
                 const confirmingDelete = confirmDeleteId === ident.id;
 
@@ -406,9 +426,9 @@ export function IdentityOnboarding({
                             {ident.kind === 'bot' ? 'Bot' : '真人'}
                           </Badge>
                           <Badge variant={isLeased ? 'warning' : 'success'} className="text-[10px]">
-                            {isLeased ? '占用中' : '空闲'}
+                            {here ? '当前对话' : isLeased ? '其他对话使用中' : '空闲'}
                           </Badge>
-                          {ident.boundConversationId ? (
+                          {ident.target.sessionId ? (
                             <Badge variant="outline" className="text-[10px]">
                               后台就绪
                             </Badge>
@@ -449,7 +469,7 @@ export function IdentityOnboarding({
                     {confirmingTakeover ? (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px]">
                         <span className="text-foreground">
-                          该身份当前正在另一个侧边栏使用中，确认强行接管到当前会话？
+                          接管后，原对话将失去该身份的绑定。确认转到当前对话？
                         </span>
                         <div className="flex items-center gap-1">
                           <Button
@@ -718,7 +738,7 @@ export function IdentityOnboarding({
                           variant="default"
                           disabled={busyId === matchedFactoryBot.id || actionBusy}
                           onClick={() => {
-                            if (!matchedFactoryBot.lease?.active) {
+                            if (!needsTakeover(matchedFactoryBot)) {
                               void handleBindClick(matchedFactoryBot, false);
                             } else if (!confirmFactoryTakeover) {
                               setConfirmFactoryTakeover(true);
@@ -728,7 +748,7 @@ export function IdentityOnboarding({
                             }
                           }}
                         >
-                          {!matchedFactoryBot.lease?.active
+                          {!needsTakeover(matchedFactoryBot)
                             ? '直接复用并绑定'
                             : confirmFactoryTakeover
                               ? '确认接管已有 Bot'
@@ -762,14 +782,14 @@ export function IdentityOnboarding({
                     <span>{actionBusy ? '正在创建 Slack App...' : '立即创建并授权 Bot'}</span>
                   </Button>
                   <p className="text-[11px] text-muted-foreground">
-                    点击后浏览器打开 Slack 授权页，点 Allow 即可自动拿到 Token 并进入选群。
+                    点击后会在{useSystemBrowser ? '系统默认浏览器' : '浏览器'}中打开 Slack 授权页，点 Allow 后即可选群。
                   </p>
 
                   {renderOAuthWaitingBox()}
                 </div>
               )}
 
-              {/* Collapsed Secondary Drawer: Existing Bot xoxb- & Human PKCE Login */}
+              {/* Existing Bot xoxb- & Human PKCE Login */}
               <div className="space-y-2 border-t border-border pt-2">
                 <button
                   id="btn-toggle-more-methods"
@@ -871,6 +891,9 @@ export function IdentityOnboarding({
                         <LogIn className="h-3.5 w-3.5" />
                         <span>{userBusy ? '正在拉起授权...' : '使用 Slack 真人账号一键登录'}</span>
                       </Button>
+                      {useSystemBrowser && !oauthWaiting && (
+                        <p className="text-[11px] text-muted-foreground">授权页将在系统默认浏览器中打开。</p>
+                      )}
                       {!factoryReady ? renderOAuthWaitingBox() : null}
                     </div>
                   </div>

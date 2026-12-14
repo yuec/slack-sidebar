@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Inbox"
+  short_description: "Summarize unread Slack discussions and action items"

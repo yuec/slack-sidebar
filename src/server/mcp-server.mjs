@@ -1,9 +1,20 @@
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { createClaudeDesktopPollingGuard } from '../hosts/claude-desktop.mjs';
+import { createCodexPollingGuard } from '../hosts/codex-lifecycle.mjs';
+import {
+  buildHostUiToolMeta,
+  getHostAdapter,
+  listHostAdapterIds,
+  resolveAllHostBinaries,
+  resolveHostBinaryForId,
+} from '../hosts/index.mjs';
 import {
   CONFIG_SCHEMA_DOCS,
   getConfigWithSchema,
@@ -17,16 +28,25 @@ import {
   saveConfig,
   upsertIdentityConfig,
 } from '../shared/config.mjs';
+import { belongsToThread, createScopedOAuth, currentThread, threadAdapter, threadIdentity, withToolContext } from './thread-context.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
+import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
+import { openInSystemBrowser } from '../shared/system-browser.mjs';
+import { readSkills } from '../shared/skills.mjs';
 import {
   buildCreateBotAppUrl,
-  createOAuthSessionManager,
   createSlackBotAppFromManifest,
   formatBotManifestYaml,
   rotateSlackConfigToken,
   validateNewBotEnglishName,
 } from '../shared/oauth.mjs';
-import { getAgentApiResolution } from '../shared/paths.mjs';
+import {
+  getActiveHostId,
+  getActivePollMode,
+  getAgentApiResolution,
+  getDaemonLockPath,
+  getDataDir,
+} from '../shared/paths.mjs';
 import {
   buildKnownMentionUsers,
   deleteMessageAsIdentity,
@@ -42,6 +62,7 @@ import {
   verifyIdentityToken,
 } from '../shared/slack-api.mjs';
 import { buildIdentityHandshakePrompt } from '../shared/wakeup-matcher.mjs';
+import { inspectSidecarLock, startRealtimePoller } from '../sidecar/realtime-sidecar.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,137 +71,204 @@ const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://slack-sidebar/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const LEASE_TTL_MS = 15000;
+const ACTIVE_HOST = getActiveHostId();
+const CLAUDE_DESKTOP = ACTIVE_HOST === 'claude-desktop';
+const ACTIVE_POLL_MODE = getActivePollMode({ hostId: ACTIVE_HOST });
 const lastWorkspaceUserSyncByIdentity = new Map();
+// A marketplace upgrade can remove this version's files before the desktop
+// reconnects its stdio transport. Serve a consistent snapshot for its lifetime.
+const pluginVersion = readPluginVersion();
+const appHtml = readBuiltAppHtml();
 
-function getPluginVersion() {
+function getScopedHostAdapters(cfg = null) {
+  if (ACTIVE_HOST === 'all') {
+    return resolveAllHostBinaries();
+  }
+  const list = [];
+  const seen = new Set();
+  const primary = resolveHostBinaryForId(ACTIVE_HOST);
+  if (primary) {
+    list.push(primary);
+    seen.add(primary.id);
+  }
+  for (const ident of cfg?.identities || []) {
+    const aid = String(ident?.target?.adapter || '').trim().toLowerCase();
+    if (aid && !seen.has(aid)) {
+      const extra = resolveHostBinaryForId(aid);
+      if (extra) {
+        list.push(extra);
+        seen.add(extra.id);
+      }
+    }
+  }
+  return list;
+}
+
+function readPluginVersion() {
+  const manifest = (CLAUDE_DESKTOP || ACTIVE_HOST === 'claude-code') && fs.existsSync(path.join(PLUGIN_ROOT, '.claude-plugin/plugin.json'))
+    ? '.claude-plugin/plugin.json' : 'plugin.json';
+  return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, manifest), 'utf8')).version;
+}
+
+// OAuth callbacks may run outside the original request's async context.
+function threadTarget(sessionId = currentThread()) {
+  return sessionId ? { adapter: threadAdapter(ACTIVE_HOST), sessionId, autoCreateSession: false } : null;
+}
+
+function saveBoundIdentity(input, threadId, force = false) {
+  if (!threadId) return upsertIdentityConfig(input);
+  return upsertIdentityConfig(
+    { ...input, target: threadTarget(threadId) },
+    { exclusiveConversationBinding: true, requireAvailableFor: force ? null : threadTarget(threadId) }
+  );
+}
+
+// The Slack app already exists before the user grants OAuth. Keep only its
+// client credentials in the private profile so a remount can resume setup.
+function pendingBotPath(threadId, name) {
+  const key = createHash('sha256').update(JSON.stringify([threadId, name.toLowerCase()])).digest('hex');
+  return path.join(getDataDir(), `pending-bot-${key}.json`);
+}
+
+async function prepareBot(db, name, displayName, allowDuplicate) {
+  const thread = currentThread();
+  if (!thread) return createSlackBotAppFromManifest(db, { name, displayName });
+  const file = pendingBotPath(thread, displayName);
+  const key = path.basename(file);
+  const owner = randomUUID();
+  if (!db.tryAcquireLock(key, owner, 60_000)) throw new Error('此 Bot 正在创建中，请稍后重试。');
   try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
-    return String(manifest?.version || '3.0.0');
-  } catch {
-    return '3.0.0';
+    if (!allowDuplicate && fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    }
+    const { appId, clientId, clientSecret } = await createSlackBotAppFromManifest(db, {
+      name, displayName, description: 'Slack Sidebar',
+    });
+    const credentials = { appId, clientId, clientSecret };
+    fs.writeFileSync(file, JSON.stringify(credentials), { mode: 0o600 });
+    return credentials;
+  } finally {
+    db.releaseLock(key, owner);
   }
 }
 
-const oauthManager = createOAuthSessionManager({
-  onAuthorized: async ({
+const oauthManager = createScopedOAuth(async ({
+  kind,
+  accessToken,
+  refreshToken,
+  tokenExpiresAt,
+  userId,
+  botUserId,
+  appId,
+  clientId,
+  clientSecret,
+  teamId,
+  teamName,
+  requestedName,
+  paneId,
+  existingIdentityId,
+}, threadId, stillCurrent) => {
+  const db = getDb();
+  const verified = await verifyIdentityToken(accessToken).catch(() => ({
+    userId: botUserId || userId || '',
+    botId: '',
+    userName: '',
+    teamId: teamId || '',
+    teamName: teamName || '',
+  }));
+
+  const resolvedUserId = verified.userId || botUserId || userId || '';
+  const resolvedTeamId = verified.teamId || teamId || '';
+  const resolvedTeamName = verified.teamName || teamName || '';
+  const resolvedHandle = verified.userName || '';
+  const resolvedName =
+    requestedName ||
+    resolvedHandle ||
+    (kind === 'user' ? 'Slack User' : 'Slack Bot');
+
+  if (!stillCurrent()) throw new Error('本次授权已取消。');
+  const { config: nextCfg, identity } = saveBoundIdentity({
+    id: existingIdentityId || undefined,
     kind,
+    name: resolvedName,
+    handle: resolvedHandle,
+    teamId: resolvedTeamId,
+    teamName: resolvedTeamName,
+    userId: resolvedUserId,
+    botId: verified.botId || '',
+    appId: appId || '',
+    clientId: clientId || '',
+    clientSecret: clientSecret || '',
     accessToken,
-    refreshToken,
-    tokenExpiresAt,
-    userId,
-    botUserId,
-    appId,
-    clientId,
-    clientSecret,
-    teamId,
-    teamName,
-    requestedName,
-    paneId,
-    existingIdentityId,
-  }) => {
-    const db = getDb();
-    const verified = await verifyIdentityToken(accessToken).catch(() => ({
-      userId: botUserId || userId || '',
-      botId: '',
-      userName: '',
-      teamId: teamId || '',
-      teamName: teamName || '',
-    }));
+    refreshToken: refreshToken || '',
+    tokenExpiresAt: tokenExpiresAt || 0,
+    enabled: true,
+  }, threadId);
+  if (threadId && kind === 'bot' && !existingIdentityId && requestedName) {
+    const file = pendingBotPath(threadId, requestedName);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  }
+  if (paneId) db.claimIdentityLease(identity.id, paneId, { force: true, ttlMs: LEASE_TTL_MS });
 
-    const resolvedUserId = verified.userId || botUserId || userId || '';
-    const resolvedTeamId = verified.teamId || teamId || '';
-    const resolvedTeamName = verified.teamName || teamName || '';
-    const resolvedHandle = verified.userName || '';
-    const resolvedName =
-      requestedName ||
-      resolvedHandle ||
-      (kind === 'user' ? 'Slack User' : 'Slack Bot');
-
-    const { config: nextCfg, identity } = upsertIdentityConfig({
-      id: existingIdentityId || undefined,
-      kind,
-      name: resolvedName,
-      handle: resolvedHandle,
-      teamId: resolvedTeamId,
-      teamName: resolvedTeamName,
-      userId: resolvedUserId,
-      botId: verified.botId || '',
-      appId: appId || '',
-      clientId: clientId || '',
-      clientSecret: clientSecret || '',
-      accessToken,
-      refreshToken: refreshToken || '',
-      tokenExpiresAt: tokenExpiresAt || 0,
-      enabled: true,
-    });
-
-    db.setKv(`identity_auth_notice:${identity.id}`, null);
-    if (identity.id === 'user-default') {
-      db.setKv('auth_notice', null);
-    }
-
-    await syncIdentityWorkspaceUsers(db, identity).catch(() => {});
-    db.reconcileAllCachedUserNames();
-    if (resolvedUserId) {
-      const userRec = db.getUser(resolvedUserId);
-      if (userRec && !requestedName && kind === 'user') {
-        upsertIdentityConfig({
-          id: identity.id,
-          name: userRec.display_name || userRec.name || identity.name,
-          handle: userRec.name || identity.handle,
-        });
-      }
-    }
-    db.reconcileAllCachedUserNames();
-
-    const latestCfg = loadConfig();
-    const activeIdentity = getIdentityById(latestCfg, identity.id) || identity;
-    const syncRes = await syncIdentityChannels(db, activeIdentity).catch(() => ({ channels: [] }));
-    const channels = syncRes.channels || [];
-    const selectableChannels =
-      kind === 'bot' ? channels.filter((c) => c.kind !== 'im') : channels;
-    let firstChannelId = null;
-    if (selectableChannels.length > 0) {
-      const lastView = db.getLastIdentityView(activeIdentity.id);
-      const stillExists = selectableChannels.some((c) => c.id === lastView?.channelId);
-      firstChannelId = stillExists ? lastView.channelId : selectableChannels[0].id;
-      db.setLastIdentityView(activeIdentity.id, firstChannelId, null);
-      await syncIdentityChannelHistory(db, latestCfg, activeIdentity, firstChannelId, {
-        limit: 40,
-        syncUpdatedThreads: false,
-        retries: 0,
-        timeoutMs: 8000,
-      }).catch(() => {});
-    }
-
-    if (paneId) {
-      db.claimIdentityLease(activeIdentity.id, paneId, {
-        force: true,
-        activeChannelId: firstChannelId,
-        activeThreadTs: null,
-        ttlMs: LEASE_TTL_MS,
+  db.setKv(`identity_auth_notice:${identity.id}`, null);
+  await syncIdentityWorkspaceUsers(db, identity).catch(() => {});
+  db.reconcileAllCachedUserNames();
+  if (resolvedUserId) {
+    const userRec = db.getUser(resolvedUserId);
+    if (userRec && !requestedName && kind === 'user') {
+      upsertIdentityConfig({
+        id: identity.id,
+        name: userRec.display_name || userRec.name || identity.name,
+        handle: userRec.name || identity.handle,
       });
     }
+  }
+  db.reconcileAllCachedUserNames();
 
-    db.bumpSyncSeq();
-    return {
-      identityId: activeIdentity.id,
-      kind: activeIdentity.kind,
-      name: activeIdentity.name,
-      userId: activeIdentity.userId,
-      botId: activeIdentity.botId,
-      teamName: activeIdentity.teamName,
-      teamId: nextCfg.identities.find((i) => i.id === activeIdentity.id)?.teamId || '',
-    };
-  },
+  const latestCfg = loadConfig();
+  const activeIdentity = getIdentityById(latestCfg, identity.id) || identity;
+  const syncRes = await syncIdentityChannels(db, activeIdentity).catch(() => ({ channels: [] }));
+  const channels = syncRes.channels || [];
+  let firstChannelId = null;
+  if (channels.length > 0) {
+    const lastView = db.getLastIdentityView(activeIdentity.id);
+    const stillExists = channels.some((c) => c.id === lastView?.channelId);
+    firstChannelId = stillExists ? lastView.channelId : channels[0].id;
+    db.setLastIdentityView(activeIdentity.id, firstChannelId, null);
+    await syncIdentityChannelHistory(db, latestCfg, activeIdentity, firstChannelId, {
+      limit: 40,
+      syncUpdatedThreads: false,
+      retries: 0,
+      timeoutMs: 8000,
+    }).catch(() => {});
+  }
+
+  if (paneId) {
+    db.touchIdentityLease(activeIdentity.id, paneId, {
+      activeChannelId: firstChannelId,
+      activeThreadTs: null,
+      ttlMs: LEASE_TTL_MS,
+    });
+  }
+
+  db.bumpSyncSeq();
+  return {
+    identityId: activeIdentity.id,
+    kind: activeIdentity.kind,
+    name: activeIdentity.name,
+    userId: activeIdentity.userId,
+    botId: activeIdentity.botId,
+    teamName: activeIdentity.teamName,
+    teamId: nextCfg.identities.find((i) => i.id === activeIdentity.id)?.teamId || '',
+  };
 });
 
 const CAPABILITIES_CATALOG = {
   tools: [
-    { name: 'open_slack_sidebar', title: '打开/聚焦侧边栏', description: '在 Antigravity 右侧边栏或全屏页打开 Slack 面板，支持指定 identityId 或 conversationId。' },
+    { name: 'open_slack_sidebar', title: '打开/聚焦侧边栏', description: '在当前客户端打开 Slack 面板，优先恢复当前对话的身份和频道。' },
     { name: 'slack_list_identities', title: '列出已接入身份', description: '查看本地 Bot 与真人 Slack 账号池、绑定的对话及租约状态（不含密钥）。' },
-    { name: 'slack_bind_conversation', title: '登记会话绑定', description: '为指定 Slack 身份登记 Antigravity Conversation ID，使侧边栏切走后可走后台唤醒。' },
-    { name: 'slack_list_channels', title: '列出已入群频道', description: '仅列出指定身份已加入的公开/私密频道、群聊与私信（支持静音状态查看）。' },
+    { name: 'slack_bind_conversation', title: '登记会话绑定', description: '为指定 Slack 身份登记宿主会话 ID，用于后台唤醒。' },
+    { name: 'slack_list_channels', title: '列出已加入的频道', description: 'Bot 只列出已加入的公开和私有频道。真人账号还可查看一对一及多人私信。' },
     { name: 'slack_get_active_context', title: '读取当前激活会话', description: '读取指定身份当前在侧边栏选中的频道或 Thread 消息。' },
     { name: 'slack_read_messages', title: '读取频道消息', description: '读取指定身份已加入频道的消息历史（支持实时刷新）。' },
     { name: 'slack_read_thread', title: '读取 Thread 回复', description: '读取指定消息的完整 Thread 讨论串。' },
@@ -204,7 +292,7 @@ const CAPABILITIES_CATALOG = {
     'App Factory 自动化创建 Bot（tooling.tokens.rotate + apps.manifest.create）+ 手动 Manifest 粘贴 + PKCE 真人一键登录',
     '按身份自动发现已入群频道（users.conversations），首次入群自动设基线水位线，不重放历史消息',
     '同频道多 Bot 合并轮询去重 + 连续自动化消息防互 @ 熔断（maxAutomatedHops）',
-    '双通道投递：侧边栏在线走 app.sendMessage，切走标签页离线自动回退 agentapi send-message',
+    '侧栏在线时通过 app.sendMessage 通知，离线时按身份绑定调用宿主 CLI',
   ],
 };
 
@@ -261,15 +349,20 @@ function getSidecarHealth(db) {
   };
 }
 
+function visibleInbox(db, identity, options) {
+  if (!identity) return [];
+  return db.listIdentityInbox(identity.id, { ...options, channelKinds: inboxKinds(identity) });
+}
+
 function buildRuntimeIdentities(db, cfg) {
   const leases = new Map(
     db.listIdentityLeases({ ttlMs: LEASE_TTL_MS }).map((l) => [l.identity_id, l])
   );
   return (cfg.identities || []).map((ident) => {
-    const channels = db.listIdentityChannels(ident.id);
+    const channels = listJoinedChannels(db, ident);
     const lease = leases.get(ident.id) || null;
     const authNotice = db.getKv(`identity_auth_notice:${ident.id}`, null);
-    const pendingInboxCount = db.countPendingInbox(ident.id);
+    const pendingInboxCount = db.countPendingInbox(ident.id, inboxKinds(ident));
     return getSafeIdentitySummary(ident, {
       lease,
       authNotice,
@@ -280,8 +373,19 @@ function buildRuntimeIdentities(db, cfg) {
   });
 }
 
+function modelConfig() {
+  const cfg = loadConfig();
+  return CLAUDE_DESKTOP ? { ...cfg, identities: cfg.identities.filter((id) => belongsToThread(id)) } : cfg;
+}
+
 function resolveModelIdentity(cfg, identityId) {
+  const thread = currentThread();
+  const owner = threadIdentity(cfg);
   const reqId = String(identityId || '').trim().toLowerCase();
+  if (thread && (!owner || (reqId && reqId !== owner.id))) {
+    return { error: '当前对话未绑定此 Slack 身份，请先在侧栏选择或授权。' };
+  }
+  if (owner) return { identity: owner };
   const list = cfg?.identities || [];
   if (reqId) {
     const found = getIdentityById(cfg, reqId);
@@ -306,28 +410,32 @@ function resolveModelIdentity(cfg, identityId) {
   };
 }
 
-function resolveIdentityChannel(db, identityId, { channelId, channelName } = {}) {
+function resolveIdentityChannel(db, identity, { channelId, channelName } = {}) {
+  const identityId = identity.id;
   if (channelId) {
-    return db.getIdentityChannel(identityId, channelId);
+    return getJoinedChannel(db, identity, channelId);
   }
   if (channelName) {
-    return db.findIdentityChannelByName(identityId, channelName);
+    const channel = db.findIdentityChannelByName(identityId, channelName);
+    return channel && supportsConversation(identity, channel.kind) ? channel : null;
   }
   const lease = db.getIdentityLease(identityId, { ttlMs: LEASE_TTL_MS });
   const lastView = db.getLastIdentityView(identityId);
   const candidateId =
     (lease?.active && lease.active_channel_id) || lastView?.channelId || null;
   if (candidateId) {
-    const ch = db.getIdentityChannel(identityId, candidateId);
+    const ch = getJoinedChannel(db, identity, candidateId);
     if (ch) return ch;
   }
-  const all = db.listIdentityChannels(identityId);
+  const all = listJoinedChannels(db, identity);
   return all[0] || null;
 }
 
 function listDeliverablePaneWakeups(db, identity) {
   if (!identity || !identity.enabled || !identity.wakeup?.enabled) return [];
+  if (identity.target?.adapter === 'codex' && identity.target.sessionId) return [];
   const items = db.listPendingInboxItems(identity.id, {
+    channelKinds: inboxKinds(identity),
     statuses: ['pending', 'pending_pane'],
     limit: 10,
   });
@@ -370,9 +478,9 @@ function toSelfIdentity(ident) {
 }
 
 async function buildUiState(db, cfg, { paneId = null, identityId = null, limit = 60 } = {}) {
-  const pluginVersion = getPluginVersion();
   const sidecar = getSidecarHealth(db);
   const agentApi = getAgentApiResolution();
+  const hostAdapters = getScopedHostAdapters(cfg);
   const appFactory = getSafeAppFactorySummary(
     cfg.appFactory,
     db.getKv('factory_auth_notice', null)
@@ -383,7 +491,8 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
   const oauthStatus = oauthManager.getStatus();
 
   const reqId = String(identityId || '').trim().toLowerCase();
-  const rawBound = reqId ? getIdentityById(cfg, reqId) : null;
+  const requested = reqId ? getIdentityById(cfg, reqId) : null;
+  const rawBound = currentThread() && !belongsToThread(requested) ? null : requested;
 
   if (!rawBound) {
     return {
@@ -406,6 +515,9 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
       appFactory,
       sidecar,
       agentApi,
+      activeHostId: ACTIVE_HOST,
+      pollMode: ACTIVE_POLL_MODE,
+      hostAdapters,
       oauthStatus,
       config: safeConfig,
       configSchema: CONFIG_SCHEMA_DOCS,
@@ -414,21 +526,11 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
     };
   }
 
-  const channels = db.listIdentityChannels(rawBound.id);
-  const groupChannels = channels.filter((c) => c.kind !== 'im');
-  const stage =
-    rawBound.kind === 'bot'
-      ? groupChannels.length === 0
-        ? 'wait_channel'
-        : 'active'
-      : channels.length === 0
-        ? 'wait_channel'
-        : 'active';
+  const channels = listJoinedChannels(db, rawBound);
+  const stage = channels.length ? 'active' : 'wait_channel';
 
   const lease = db.getIdentityLease(rawBound.id, { ttlMs: LEASE_TTL_MS });
   const lastView = db.getLastIdentityView(rawBound.id);
-  const preferredDefault =
-    rawBound.kind === 'bot' ? groupChannels[0] || null : channels[0] || null;
   let activeChannelId =
     (lease?.active && lease.active_channel_id) || lastView?.channelId || null;
   let activeThreadTs =
@@ -437,38 +539,23 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
       : lastView?.threadTs || null;
 
   if (!activeChannelId || !channels.some((c) => c.id === activeChannelId)) {
-    activeChannelId = preferredDefault?.id || null;
-    activeThreadTs = null;
-  } else if (
-    stage === 'active' &&
-    rawBound.kind === 'bot' &&
-    groupChannels.length > 0 &&
-    !lease?.active_channel_id &&
-    lastView?.channelId === activeChannelId &&
-    channels.find((c) => c.id === activeChannelId)?.kind === 'im'
-  ) {
-    activeChannelId = groupChannels[0].id;
+    activeChannelId = channels[0]?.id || null;
     activeThreadTs = null;
   }
 
   const activeView = { channelId: activeChannelId, threadTs: activeThreadTs };
-  if (stage === 'active' && activeChannelId && activeChannelId !== lastView?.channelId) {
+  if (activeChannelId !== lastView?.channelId) {
     db.setLastIdentityView(rawBound.id, activeChannelId, activeThreadTs);
   }
   if (paneId && lease?.pane_id === paneId) {
     db.touchIdentityLease(rawBound.id, paneId, {
-      activeChannelId: stage === 'active' ? activeChannelId : lease?.active_channel_id || null,
-      activeThreadTs:
-        stage === 'active'
-          ? activeThreadTs
-          : lease?.active_channel_id
-            ? lease.active_thread_ts || null
-            : null,
+      activeChannelId,
+      activeThreadTs,
       ttlMs: LEASE_TTL_MS,
     });
   }
 
-  const activeChannel = activeChannelId ? db.getIdentityChannel(rawBound.id, activeChannelId) : null;
+  const activeChannel = channels.find((c) => c.id === activeChannelId) || null;
   const messages = activeChannel ? db.listMessages(activeChannel.id, { limit }) : [];
   const threadMessages =
     activeChannel && activeThreadTs
@@ -476,9 +563,9 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
       : [];
 
   const authNotice = db.getKv(`identity_auth_notice:${rawBound.id}`, null);
-  const inboxItems = db.listIdentityInbox(rawBound.id, { limit: 20 });
+  const inboxItems = visibleInbox(db, rawBound, { limit: 20 });
   const pendingWakeups = listDeliverablePaneWakeups(db, rawBound);
-  const blockedThreads = db.listIdentityInbox(rawBound.id, {
+  const blockedThreads = visibleInbox(db, rawBound, {
     statuses: ['blocked_hop_limit'],
     limit: 10,
   });
@@ -490,7 +577,7 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
       authNotice,
       channelCount: channels.length,
       unmutedChannelCount: channels.filter((c) => !c.muted).length,
-      pendingInboxCount: db.countPendingInbox(rawBound.id),
+      pendingInboxCount: db.countPendingInbox(rawBound.id, inboxKinds(rawBound)),
     });
 
   return {
@@ -513,6 +600,9 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
     appFactory,
     sidecar,
     agentApi,
+    activeHostId: ACTIVE_HOST,
+    pollMode: ACTIVE_POLL_MODE,
+    hostAdapters,
     oauthStatus,
     config: safeConfig,
     configSchema: CONFIG_SCHEMA_DOCS,
@@ -529,9 +619,14 @@ function readBuiltAppHtml() {
 }
 
 const SERVER_INSTRUCTIONS = [
-  'Slack Sidebar v3 supports peer-to-peer multi-identity sessions (Bots and human Slack accounts):',
-  '1. When you receive `[Slack Identity Bound]`, remember the `identityId` for future Slack tool calls, read `ANTIGRAVITY_CONVERSATION_ID` if available in the environment, and call `slack_bind_conversation(identityId, conversationId)` once without posting to Slack.',
-  '2. Messages starting with `[Slack -> @Name]` or `[Slack]` and ending with `ref: [identity=<id>] channel=<channelId> [thread=<threadTs>] ts=<ts>` are Slack notifications:',
+  'Slack Sidebar supports Slack Bots and human accounts bound to individual conversations.',
+  'Bots use joined public and private channels, including threads. Only human accounts can access direct and group messages.',
+  CLAUDE_DESKTOP
+    ? '1. Call open_slack_sidebar without arguments. Use the returned slackViewId from this conversation for subsequent Slack tools. The user chooses and authorizes the Bot in the panel. Never reuse another conversation’s view.'
+    : ['codex', 'claude-code'].includes(ACTIVE_HOST)
+    ? '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.'
+    : '1. When you receive `[Slack Identity Bound]`, remember the `identityId` for future Slack tool calls, read `ANTIGRAVITY_CONVERSATION_ID` if available in the environment, and call `slack_bind_conversation(identityId, conversationId)` once without posting to Slack.',
+  '2. Messages starting with `[Slack -> @Name]` and ending with `ref: identity=<id> channel=<channelId> [thread=<threadTs>] ts=<ts>` are Slack notifications:',
   '   - When full context is needed, call `slack_read_messages(identityId, channelId, refresh=true)` and, if `thread=` is present, `slack_read_thread(identityId, channelId, threadTs, refresh=true)`.',
   '   - The plugin never sends automatic replies to Slack. Decide whether, when, and what to reply based on context and user instructions, and confirm before posting to shared channels when unsure.',
   '   - When replying, pass `identityId` from `ref:`, `channelId`, and `threadTs` set to `thread=` if present (otherwise `ts=`) to `slack_send_message`.',
@@ -540,7 +635,7 @@ const SERVER_INSTRUCTIONS = [
 const server = new McpServer(
   {
     name: 'slack-sidebar',
-    version: getPluginVersion(),
+    version: pluginVersion,
   },
   {
     capabilities: {
@@ -551,13 +646,99 @@ const server = new McpServer(
   }
 );
 
+// Claude Chat has no public conversation ID. A tool result is replayed when
+// its panel remounts. Only its first UI bootstrap can associate the result
+// with the conversation-specific sandbox. Never use the last active chat.
+function viewKey(id) {
+  return 'claude-view:' + createHash('sha256').update(id).digest('hex');
+}
+
+function desktopSession(name, args) {
+  if (!args.slackViewId) return '';
+  const key = viewKey(args.slackViewId);
+  const db = getDb();
+  const view = db.getKv(key);
+  if (!view) return '';
+  if (name === 'app_get_bootstrap') {
+    const sessionId = args.conversationScope
+      ? 'chat-' + args.conversationScope : 'view-' + key.slice('claude-view:'.length);
+    if (!view.sessionId) db.setKv(key, { sessionId });
+    else if (view.sessionId !== sessionId) return '';
+    return sessionId;
+  }
+  return view.sessionId;
+}
+
+// The standalone Claude chat connector receives MCP descriptions instead of
+// the plugin skill catalog. Attach only the guidance for the registered tool.
+const chatGuides = CLAUDE_DESKTOP ? new Map(readSkills(PLUGIN_ROOT).flatMap(({ name, tools }) =>
+  tools.map(({ tool, instruction }) => [tool, '[' + name + '] ' + instruction]))) : null;
+
+// Both UI and model requests on a shared transport must use their own thread.
+function registerTool(name, definition, handler) {
+  const scoped = CLAUDE_DESKTOP && name !== 'open_slack_sidebar';
+  if (scoped) {
+    // Claude Desktop Chat has no CLI session to bind by hand.
+    if (name === 'slack_bind_conversation') return;
+    const id = z.string().uuid().describe('slackViewId returned by open_slack_sidebar in this chat.');
+    definition.inputSchema = {
+      ...definition.inputSchema,
+      ...(name === 'app_get_bootstrap'
+        ? { slackViewId: id.optional(), conversationScope: z.string().regex(/^[0-9a-f]{64}$/).optional() }
+        : { slackViewId: id }),
+    };
+  }
+  if (chatGuides?.has(name)) {
+    definition.description += '\n' + chatGuides.get(name);
+  }
+  server.registerTool(name, definition, (args, extra) => {
+    if (scoped) {
+      if (name === 'app_get_bootstrap' && !args.slackViewId) {
+        return { content: [], structuredContent: { activeHostId: ACTIVE_HOST, awaitingView: true } };
+      }
+      const desktopSessionId = desktopSession(name, args);
+      if (!desktopSessionId) {
+        return { isError: true, content: [{ type: 'text', text: '请在本对话重新打开 Slack 侧栏，然后再操作。' }] };
+      }
+      extra = { ...extra, desktopSessionId };
+    }
+    return withToolContext(ACTIVE_HOST, args, extra, async () => {
+      const thread = currentThread();
+      const identityId = args?.identityId || args?.existingIdentityId;
+      if (thread && name.startsWith('app_') && identityId &&
+          !['app_get_bootstrap', 'app_bind_pane_identity', 'app_poll_updates'].includes(name)) {
+        const identity = getIdentityById(loadConfig(), identityId);
+        if (!belongsToThread(identity) && (name !== 'app_remove_identity' || identity?.target.sessionId)) {
+          return { isError: true, content: [{ type: 'text', text: '此身份未绑定当前对话，请先在侧栏绑定。' }] };
+        }
+      }
+      // Explicit channel IDs also reach UI tools that read the shared cache directly.
+      // Joining is the one operation that precedes membership. Polls recover a stale view below.
+      if (args?.channelId && name !== 'app_join_public_channel' && name !== 'app_poll_updates') {
+        const { identity, error } = resolveModelIdentity(loadConfig(), args.identityId);
+        if (error) return { isError: true, content: [{ type: 'text', text: error }] };
+        if (identity.kind === 'bot' && !getJoinedChannel(getDb(), identity, args.channelId)) {
+          return { isError: true, content: [{ type: 'text', text: 'Bot 仅支持已加入的公开频道和私有频道。' }] };
+        }
+      }
+      const result = await handler(args, extra);
+      if (thread && result.structuredContent && (name.startsWith('app_') || name === 'open_slack_sidebar')) {
+        result.structuredContent.currentThreadId = thread;
+        // The server has already persisted the binding. No synthetic chat message is needed.
+        if (name !== 'app_get_handshake_prompt') delete result.structuredContent.handshakePrompt;
+      }
+      return result;
+    });
+  });
+}
+
 // 1. MCP App UI Resource
 server.registerResource(
   'slack-sidebar-app',
   APP_URI,
   {
     title: 'Slack Sidebar App',
-    description: 'Interactive Slack channels, DMs, threads, and Bot onboarding sidebar for Antigravity.',
+    description: 'Interactive Slack channels, DMs, threads, and Bot onboarding sidebar.',
     mimeType: APP_MIME_TYPE,
     _meta: {
       ui: {
@@ -570,13 +751,15 @@ server.registerResource(
       {
         uri: APP_URI,
         mimeType: APP_MIME_TYPE,
-        text: readBuiltAppHtml(),
+        text: appHtml,
+        ...(CLAUDE_DESKTOP ? { _meta: { ui: { preferredDisplayMode: 'fullscreen' } } } : {}),
       },
     ],
   })
 );
 
-// 2. Slack Transcript & Config Resources
+// 2. Raw resource reads have no panel handle. Claude Chat must use scoped tools.
+if (!CLAUDE_DESKTOP) {
 server.registerResource(
   'slack-active-transcript',
   'slack://active',
@@ -595,7 +778,7 @@ server.registerResource(
       };
     }
     const ident = resolved.identity;
-    const channel = resolveIdentityChannel(db, ident.id);
+    const channel = resolveIdentityChannel(db, ident);
     const lastView = db.getLastIdentityView(ident.id);
     const threadTs =
       channel && lastView?.channelId === channel.id ? lastView?.threadTs || null : null;
@@ -634,7 +817,7 @@ server.registerResource(
       };
     }
     const ident = resolved.identity;
-    const channel = resolveIdentityChannel(db, ident.id);
+    const channel = resolveIdentityChannel(db, ident);
     const lastView = db.getLastIdentityView(ident.id);
     const threadTs =
       channel && lastView?.channelId === channel.id ? lastView?.threadTs || null : null;
@@ -666,8 +849,9 @@ server.registerResource(
   async (uri, variables) => {
     const db = getDb();
     const channelId = String(variables?.channelId || '');
-    const channel = db.getChannel(channelId);
-    const messages = channelId ? db.listMessages(channelId, { limit: 50 }) : [];
+    const { identity } = resolveModelIdentity(loadConfig());
+    const channel = identity && getJoinedChannel(db, identity, channelId);
+    const messages = channel ? db.listMessages(channelId, { limit: 50 }) : [];
     return {
       contents: [
         {
@@ -714,45 +898,54 @@ server.registerResource(
   }
 );
 
+}
+
 // 3. Model-Visible Tools
 
-server.registerTool(
+registerTool(
   'open_slack_sidebar',
   {
     title: 'Slack',
     description:
-      'Open or focus the interactive Slack Sidebar UI in the Antigravity side panel. When called without identityId/conversationId, opens the identity picker/onboarding view.',
-    inputSchema: {
+      'Open Slack Sidebar. Omit arguments to restore the current chat’s Slack identity and channel or show the identity picker.',
+    ...(CLAUDE_DESKTOP ? { annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } } : {}),
+    inputSchema: CLAUDE_DESKTOP ? {} : {
       conversationId: z
         .string()
         .optional()
-        .describe('Optional Antigravity conversation ID to auto-select its bound Slack identity.'),
+        .describe('Optional conversation ID for hosts without automatic session context.'),
       identityId: z.string().optional().describe('Optional Slack identity ID to bind/focus.'),
       channelId: z.string().optional().describe('Optional Slack channel/DM ID to focus.'),
       threadTs: z.string().optional().describe('Optional thread parent timestamp to open.'),
     },
-    _meta: {
-      ui: { resourceUri: APP_URI },
-      'com.google.antigravity/ui': {
-        entrypoints: [
-          { type: 'aux_pane', title: 'Slack' },
-          { type: 'global', title: 'Slack' },
-        ],
-      },
-    },
+    _meta: buildHostUiToolMeta(ACTIVE_HOST, APP_URI, 'Slack'),
   },
   async (args = {}) => {
     const db = getDb();
+    if (CLAUDE_DESKTOP) {
+      const slackViewId = randomUUID();
+      db.setKv(viewKey(slackViewId), { sessionId: '' });
+      return {
+        content: [{ type: 'text', text: 'Slack Sidebar slackViewId=' + slackViewId }],
+        structuredContent: { activeHostId: ACTIVE_HOST, slackViewId },
+      };
+    }
     const cfg = loadConfig();
 
-    let targetIdentityId = args.identityId ? String(args.identityId).trim().toLowerCase() : null;
-    if (!targetIdentityId && args.conversationId) {
+    let targetIdentityId = currentThread()
+      ? threadIdentity(cfg)?.id || null
+      : args.identityId ? String(args.identityId).trim().toLowerCase() : null;
+    if (!currentThread() && !targetIdentityId && args.conversationId) {
       const matched = (cfg.identities || []).find(
-        (i) => i.boundConversationId === String(args.conversationId).trim()
+        (i) => i.target.sessionId === String(args.conversationId).trim()
       );
       if (matched) targetIdentityId = matched.id;
     }
 
+    if (ACTIVE_HOST === 'claude-code' && currentThread() && args.conversationId &&
+        args.conversationId.trim() !== currentThread()) {
+      return { isError: true, content: [{ type: 'text', text: 'Claude 会话已变更，请重新连接插件后再打开侧栏。' }] };
+    }
     if (targetIdentityId && args.channelId) {
       db.setLastIdentityView(targetIdentityId, args.channelId, args.threadTs || null);
       db.markIdentityChannelRead(targetIdentityId, args.channelId);
@@ -778,7 +971,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_list_identities',
   {
     title: 'List Slack Identities',
@@ -788,7 +981,7 @@ server.registerTool(
   },
   async () => {
     const db = getDb();
-    const cfg = loadConfig();
+    const cfg = modelConfig();
     const identities = buildRuntimeIdentities(db, cfg);
     const text =
       identities.length === 0
@@ -796,7 +989,7 @@ server.registerTool(
         : identities
             .map(
               (i) =>
-                `- ${i.id} [${i.kind}] @${i.name} (${i.teamName || i.teamId || 'no-team'}) channels=${i.channelCount} lease=${i.lease?.active ? i.lease.pane_id : 'idle'} boundConv=${i.boundConversationId || 'none'} pending=${i.pendingInboxCount}`
+                `- ${i.id} [${i.kind}] @${i.name} (${i.teamName || i.teamId || 'no-team'}) target=${i.target?.adapter || 'antigravity'}${i.target?.cwd ? `@${i.target.cwd}` : ''} channels=${i.channelCount} lease=${i.lease?.active ? i.lease.pane_id : 'idle'} boundConv=${i.target.sessionId || 'none'} pending=${i.pendingInboxCount}`
             )
             .join('\n');
     return {
@@ -806,15 +999,21 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_bind_conversation',
   {
-    title: 'Bind Slack Identity to Antigravity Conversation',
+    title: 'Bind Slack Identity to Client Conversation',
     description:
-      'Register this Antigravity conversation ID (e.g. from ANTIGRAVITY_CONVERSATION_ID) on a Slack identity so offline background wakeups can route via agentapi.',
+      'Register this client conversation/session ID (e.g. ANTIGRAVITY_CONVERSATION_ID, CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID) on a Slack identity so offline background wakeups route to this conversation.',
     inputSchema: {
       identityId: z.string().describe('Slack identity ID (e.g. bot-pm).'),
-      conversationId: z.string().min(1).describe('Antigravity conversation ID to bind.'),
+      conversationId: z.string().min(1).describe('Host conversation/session/thread ID to bind.'),
+      adapter: (() => {
+        const ids = listHostAdapterIds();
+        return ids.length > 0
+          ? z.enum(ids).optional().describe('Optional host adapter ID (antigravity, claude-code, codex).')
+          : z.string().optional().describe('Optional host adapter ID.');
+      })(),
     },
   },
   async (args) => {
@@ -833,33 +1032,70 @@ server.registerTool(
       };
     }
 
+    let requestedAdapter = '';
+    if (args.adapter !== undefined) {
+      const adapterObj = getHostAdapter(args.adapter, { strict: true });
+      if (!adapterObj) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Unknown host adapter "${args.adapter}". Valid adapters: ${listHostAdapterIds().join(', ')}.`,
+            },
+          ],
+        };
+      }
+      requestedAdapter = adapterObj.id;
+    }
+
     const cleanConvId = String(args.conversationId).trim();
-    const { identity } = upsertIdentityConfig(
-      { id: target.id, boundConversationId: cleanConvId },
-      { exclusiveConversationBinding: true }
-    );
+    if (currentThread()) {
+      if (currentThread() !== cleanConvId || (requestedAdapter && requestedAdapter !== threadAdapter(ACTIVE_HOST)) ||
+          (target.target.sessionId && !belongsToThread(target))) {
+        return { isError: true, content: [{ type: 'text', text: '会话不匹配，请在目标对话中确认绑定或接管。' }] };
+      }
+    }
+    const { identity } = currentThread()
+      ? saveBoundIdentity({ id: target.id }, cleanConvId)
+      : upsertIdentityConfig(
+          {
+            id: target.id,
+            target: {
+              ...(requestedAdapter ? { adapter: requestedAdapter } : {}),
+              sessionId: cleanConvId,
+            },
+          },
+          { exclusiveConversationBinding: true }
+        );
     const seq = db.bumpSyncSeq();
     const safe = getSafeIdentitySummary(identity);
+    const activeAdapter = safe.target?.adapter || 'antigravity';
     return {
       content: [
         {
           type: 'text',
-          text: `Bound identity ${safe.id} (@${safe.name}) to conversation ${cleanConvId}.`,
+          text: `Bound identity ${safe.id} (@${safe.name}) to ${activeAdapter} session ${cleanConvId}.`,
         },
       ],
-      structuredContent: { identity: safe, boundConversationId: cleanConvId, seq },
+      structuredContent: {
+        identity: safe,
+        adapter: activeAdapter,
+        sessionId: cleanConvId,
+        seq,
+      },
     };
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_list_channels',
   {
     title: 'List Joined Slack Channels & DMs',
     description:
-      'List Slack channels, private groups, group DMs, and 1:1 DMs that the given identity has joined. Set refresh=true to re-sync users.conversations from Slack.',
+      'List joined public and private channels. Only human accounts also support 1:1 and group DMs. Set refresh=true to re-sync users.conversations from Slack.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       kind: z
         .enum(['all', 'public_channel', 'private_channel', 'im', 'mpim'])
         .optional()
@@ -881,7 +1117,7 @@ server.registerTool(
       db.reconcileAllCachedUserNames();
       await syncIdentityChannels(db, ident);
     }
-    const channels = db.listIdentityChannels(ident.id, {
+    const channels = listJoinedChannels(db, ident, {
       kind: args.kind || 'all',
       query: args.query || '',
     });
@@ -901,14 +1137,14 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_get_active_context',
   {
     title: 'Get Active Sidebar Slack Conversation',
     description:
       'Read the Slack channel/DM and optional thread currently active for the given identity, including recent messages and Sidecar health.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       limit: z.number().int().min(1).max(100).optional().describe('Max messages to return (default 30).'),
       refresh: z.boolean().optional().describe('Also fetch latest messages from Slack API right now.'),
     },
@@ -923,7 +1159,7 @@ server.registerTool(
     const ident = resolved.identity;
 
     const limit = args.limit ?? 30;
-    const channel = resolveIdentityChannel(db, ident.id);
+    const channel = resolveIdentityChannel(db, ident);
     if (!channel) {
       return {
         content: [
@@ -979,13 +1215,13 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_read_messages',
   {
     title: 'Read Slack Channel Messages',
     description: 'Read messages from a Slack channel or DM joined by the specified identity.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().optional().describe('Slack channel or DM ID.'),
       channelName: z.string().optional().describe('Channel or DM display name (e.g. eng-incidents).'),
       limit: z.number().int().min(1).max(150).optional().describe('Max messages to return (default 40).'),
@@ -1001,7 +1237,7 @@ server.registerTool(
       return { isError: true, content: [{ type: 'text', text: resolved.error }] };
     }
     const ident = resolved.identity;
-    const channel = resolveIdentityChannel(db, ident.id, {
+    const channel = resolveIdentityChannel(db, ident, {
       channelId: args.channelId,
       channelName: args.channelName,
     });
@@ -1032,13 +1268,13 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_read_thread',
   {
     title: 'Read Slack Thread',
     description: 'Read all replies in a Slack thread within a channel joined by the specified identity.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().describe('Slack channel ID containing the thread.'),
       threadTs: z.string().describe('Parent message ts of the thread.'),
       refresh: z.boolean().optional().describe('Fetch fresh replies from Slack API before returning.'),
@@ -1052,7 +1288,7 @@ server.registerTool(
       return { isError: true, content: [{ type: 'text', text: resolved.error }] };
     }
     const ident = resolved.identity;
-    const channel = db.getIdentityChannel(ident.id, args.channelId);
+    const channel = getJoinedChannel(db, ident, args.channelId);
     if (!channel) {
       return {
         isError: true,
@@ -1085,14 +1321,14 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_search_messages',
   {
     title: 'Search Slack Messages',
     description:
       'Search Slack messages within channels joined by the specified identity (or via Slack search.messages API when kind=user and useSlackApi=true).',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       query: z.string().min(1).describe('Search query string.'),
       channelId: z.string().optional().describe('Optional joined channel ID filter.'),
       limit: z.number().int().min(1).max(50).optional().describe('Max results (default 20).'),
@@ -1144,14 +1380,14 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_send_message',
   {
     title: 'Send Slack Message',
     description:
       'Send a message or thread reply as the specified Slack identity (Bot or human user). Plain @name/@alias/@here/@channel mentions automatically resolve to real Slack mentions.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().describe('Target Slack channel or DM ID.'),
       text: z.string().min(1).describe('Message text to send.'),
       threadTs: z.string().optional().describe('Optional thread parent ts to reply inside a thread.'),
@@ -1197,14 +1433,14 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_delete_message',
   {
     title: 'Recall / Delete Slack Message',
     description:
       'Recall (delete) a Slack message or thread reply sent by the specified identity via chat.delete and synchronize the local SQLite cache.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().describe('Slack channel or DM ID.'),
       ts: z.string().describe('Timestamp (ts) of the message to recall/delete.'),
     },
@@ -1234,13 +1470,13 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_set_channel_mute',
   {
     title: 'Mute or Unmute a Joined Channel',
     description: 'Mute or unmute automatic wakeup notifications on a joined channel for the specified identity.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().optional().describe('Slack channel or DM ID.'),
       channelName: z.string().optional().describe('Slack channel or DM name.'),
       muted: z.boolean().describe('Set true to mute, false to unmute.'),
@@ -1255,7 +1491,7 @@ server.registerTool(
     }
     const ident = resolved.identity;
 
-    const channel = resolveIdentityChannel(db, ident.id, {
+    const channel = resolveIdentityChannel(db, ident, {
       channelId: args.channelId,
       channelName: args.channelName,
     });
@@ -1284,14 +1520,14 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_set_watch_channel',
   {
     title: 'Watch or Unwatch a Slack Channel',
     description:
       'Toggle the starred/watched flag on a joined Slack channel or DM for the specified identity.',
     inputSchema: {
-      identityId: z.string().optional().describe('Slack identity ID (required when multiple identities exist).'),
+      identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().optional().describe('Slack channel or DM ID.'),
       channelName: z.string().optional().describe('Slack channel or DM name.'),
       watched: z.boolean().describe('Set true to watch/star, false to unwatch.'),
@@ -1306,7 +1542,7 @@ server.registerTool(
     }
     const ident = resolved.identity;
 
-    const channel = resolveIdentityChannel(db, ident.id, {
+    const channel = resolveIdentityChannel(db, ident, {
       channelId: args.channelId,
       channelName: args.channelName,
     });
@@ -1323,8 +1559,7 @@ server.registerTool(
     }
 
     const updated = db.setIdentityChannelWatched(ident.id, channel.id, args.watched);
-    const watchedChannels = db
-      .listIdentityChannels(ident.id)
+    const watchedChannels = listJoinedChannels(db, ident)
       .filter((c) => c.watched)
       .map((c) => ({ id: c.id, name: c.name, kind: c.kind }));
     return {
@@ -1339,7 +1574,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_sidecar_status',
   {
     title: 'Get Slack Sidecar Status & Inbox Logs',
@@ -1351,26 +1586,29 @@ server.registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    const cfg = loadConfig();
+    const cfg = modelConfig();
 
     const sidecar = getSidecarHealth(db);
     const agentApi = getAgentApiResolution();
+    const hostAdapters = getScopedHostAdapters(cfg);
     const safeConfig = getSafeConfigSummary(cfg);
     const identities = buildRuntimeIdentities(db, cfg);
-    const inboxLogs = args.identityId
-      ? db.listIdentityInbox(String(args.identityId).trim().toLowerCase(), { limit: 15 })
-      : identities.length > 0
+    const scopedId = currentThread() ? threadIdentity(cfg)?.id : args.identityId;
+    const inboxLogs = scopedId
+      ? visibleInbox(db, getIdentityById(cfg, scopedId), { limit: 15 })
+      : !currentThread() && identities.length > 0
         ? identities
-            .flatMap((i) => db.listIdentityInbox(i.id, { limit: 6 }))
+            .flatMap((i) => visibleInbox(db, i, { limit: 6 }))
             .sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0))
             .slice(0, 15)
         : [];
 
     const text = [
-      `Sidecar status: ${sidecar.status} (running=${sidecar.running}, mode=live, poll=${safeConfig.pollIntervalSec}s)`,
+      `Sidecar status: ${sidecar.status} (running=${sidecar.running}, host=${ACTIVE_HOST}, pollMode=${ACTIVE_POLL_MODE}, poll=${safeConfig.pollIntervalSec}s)`,
       `agentapi: found=${agentApi.found} (${agentApi.bin}, source=${agentApi.source})`,
+      `Host adapters: ${hostAdapters.map((a) => `${a.id}=${a.found ? a.source : 'missing'}`).join(', ')}`,
       `App Factory configured: ${safeConfig.appFactory.configured}`,
-      `Identities (${identities.length}): ${identities.map((i) => `${i.id}[${i.kind}:@${i.name}, ch=${i.channelCount}, conv=${i.boundConversationId || 'none'}]`).join(', ') || 'none'}`,
+      `Identities (${identities.length}): ${identities.map((i) => `${i.id}[${i.kind}:@${i.name}, target=${i.target?.adapter || ACTIVE_HOST}, ch=${i.channelCount}, conv=${i.target.sessionId || 'none'}]`).join(', ') || 'none'}`,
       `Recent inbox (${inboxLogs.length}): ${inboxLogs.map((w) => `[${w.status}/${w.delivery_mode || '-'}] ${w.identity_id} ${w.channel_id} (${w.matched_rule})`).join('; ') || 'none'}`,
     ].join('\n');
 
@@ -1379,6 +1617,9 @@ server.registerTool(
       structuredContent: {
         sidecar,
         agentApi,
+        activeHostId: ACTIVE_HOST,
+        pollMode: ACTIVE_POLL_MODE,
+        hostAdapters,
         config: safeConfig,
         identities,
         inboxLogs,
@@ -1387,7 +1628,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_get_config',
   {
     title: 'Get Slack Sidebar Config & Capabilities',
@@ -1399,7 +1640,7 @@ server.registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    const cfg = loadConfig();
+    const cfg = modelConfig();
 
     const configWithSchema = getConfigWithSchema(cfg);
     const identities = buildRuntimeIdentities(db, cfg);
@@ -1411,7 +1652,7 @@ server.registerTool(
 
     const text = [
       `Config file: ${configWithSchema.configPath}`,
-      `Schema v3 | Mode: Live | Poll: ${cfg.pollIntervalSec}s | App Factory: ${configWithSchema.values.appFactory.configured}`,
+      `Schema v${cfg.schemaVersion} | Mode: Live | Poll: ${cfg.pollIntervalSec}s | App Factory: ${configWithSchema.values.appFactory.configured}`,
       `Identities (${identities.length}): ${identities.map((i) => `${i.id}(${i.kind}:@${i.name}, scope=${i.listenScope}, maxHops=${i.wakeup.maxAutomatedHops})`).join(', ') || 'none'}`,
       target ? `Selected identity ${target.id}: ${JSON.stringify(target)}` : '',
       `Exposed model tools: ${CAPABILITIES_CATALOG.tools.map((t) => t.name).join(', ')}`,
@@ -1433,7 +1674,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'slack_update_config',
   {
     title: 'Update Slack Sidebar Non-Secret Config',
@@ -1477,12 +1718,6 @@ server.registerTool(
     const db = getDb();
     let cfg = loadConfig();
 
-    const globalPatch = {};
-    if (args.pollIntervalSec !== undefined) globalPatch.pollIntervalSec = args.pollIntervalSec;
-    if (Object.keys(globalPatch).length > 0) {
-      cfg = saveConfig(globalPatch);
-    }
-
     const hasIdentityFields =
       args.listenScope !== undefined ||
       args.aliases !== undefined ||
@@ -1491,22 +1726,9 @@ server.registerTool(
 
     let updatedIdentity = null;
     if (hasIdentityFields) {
-      const targetId = args.identityId
-        ? String(args.identityId).trim().toLowerCase()
-        : cfg.identities.length === 1
-          ? cfg.identities[0].id
-          : '';
-      const target = targetId ? getIdentityById(cfg, targetId) : null;
-      if (!target) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: 'Specify a valid identityId to update per-identity settings. Call slack_list_identities first.',
-            },
-          ],
-        };
+      const { identity: target, error } = resolveModelIdentity(cfg, args.identityId);
+      if (error) {
+        return { isError: true, content: [{ type: 'text', text: error }] };
       }
 
       const idPatch = { id: target.id };
@@ -1540,10 +1762,11 @@ server.registerTool(
         idPatch.wakeup = w;
       }
 
-      const res = upsertIdentityConfig(idPatch);
+      const res = upsertIdentityConfig(idPatch, { requireAvailableFor: threadTarget() });
       cfg = res.config;
       updatedIdentity = getSafeIdentitySummary(res.identity);
     }
+    if (args.pollIntervalSec !== undefined) cfg = saveConfig({ pollIntervalSec: args.pollIntervalSec });
 
     const seq = db.bumpSyncSeq();
     const safe = getSafeConfigSummary(cfg);
@@ -1566,7 +1789,26 @@ server.registerTool(
 
 // 4. App-Only Tools (hidden from model, called by the MCP App UI)
 
-server.registerTool(
+if (['codex', 'claude-code', 'claude-desktop', 'all'].includes(ACTIVE_HOST)) {
+  registerTool(
+    'app_open_external_url',
+    {
+      title: 'Open in system browser',
+      description: 'Open a user-selected web link from the local Slack sidebar in the default browser.',
+      inputSchema: { url: z.string().min(1).max(32768) },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async ({ url }) => {
+      const opened = await openInSystemBrowser(url);
+      return {
+        isError: !opened,
+        content: [{ type: 'text', text: opened ? 'opened' : '无法使用系统浏览器打开链接' }],
+      };
+    }
+  );
+}
+
+registerTool(
   'app_get_bootstrap',
   {
     title: 'App Bootstrap',
@@ -1576,6 +1818,7 @@ server.registerTool(
       identityId: z.string().optional(),
       conversationId: z.string().optional(),
       refresh: z.boolean().optional(),
+      displayMode: z.enum(['inline', 'fullscreen', 'pip']).optional(),
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -1585,15 +1828,24 @@ server.registerTool(
     const db = getDb();
     const cfg = loadConfig();
     const paneId = args.paneId ? String(args.paneId).trim() : '';
+    if (paneId && (CLAUDE_DESKTOP || ACTIVE_HOST === 'codex')) {
+      db.setKv('panel_diagnostics', {
+        version: pluginVersion, pid: process.pid, displayMode: args.displayMode ?? 'unknown',
+        scope: CLAUDE_DESKTOP ? (args.conversationScope ? 'conversation' : 'view') :
+          (currentThread() ? 'thread' : 'pane'),
+      });
+    }
 
-    let targetIdentityId = args.identityId ? String(args.identityId).trim().toLowerCase() : null;
-    if (!targetIdentityId && args.conversationId) {
+    let targetIdentityId = currentThread()
+      ? threadIdentity(cfg)?.id || null
+      : args.identityId ? String(args.identityId).trim().toLowerCase() : null;
+    if (!currentThread() && !targetIdentityId && args.conversationId) {
       const matched = (cfg.identities || []).find(
-        (i) => i.boundConversationId === String(args.conversationId).trim()
+        (i) => i.target.sessionId === String(args.conversationId).trim()
       );
       if (matched) targetIdentityId = matched.id;
     }
-    if (!targetIdentityId && paneId) {
+    if (!currentThread() && !targetIdentityId && paneId) {
       const existingLease = db.findIdentityLeaseByPane(paneId, { ttlMs: LEASE_TTL_MS });
       if (existingLease) targetIdentityId = existingLease.identity_id;
     }
@@ -1603,8 +1855,9 @@ server.registerTool(
       if (!ident) {
         targetIdentityId = null;
       } else if (paneId) {
+        // Reopening the same thread can replace an iframe before its lease expires.
         const claim = db.claimIdentityLease(ident.id, paneId, {
-          force: false,
+          force: belongsToThread(ident),
           ttlMs: LEASE_TTL_MS,
         });
         if (!claim.ok) {
@@ -1630,7 +1883,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_bind_pane_identity',
   {
     title: 'App Bind Pane Identity',
@@ -1655,10 +1908,14 @@ server.registerTool(
       };
     }
 
-    const claim = db.claimIdentityLease(identity.id, args.paneId, {
-      force: Boolean(args.force),
-      ttlMs: LEASE_TTL_MS,
-    });
+    const thread = currentThread();
+    const elsewhere = thread && identity.target.sessionId && !belongsToThread(identity);
+    const claim = elsewhere && !args.force
+      ? { ok: false, holder: { sessionId: identity.target.sessionId } }
+      : db.claimIdentityLease(identity.id, args.paneId, {
+          force: Boolean(args.force) || belongsToThread(identity),
+          ttlMs: LEASE_TTL_MS,
+        });
     if (!claim.ok) {
       return {
         content: [{ type: 'text', text: 'conflict' }],
@@ -1671,8 +1928,13 @@ server.registerTool(
       };
     }
 
+    if (thread) {
+      saveBoundIdentity({ id: identity.id }, thread, args.force);
+      oauthManager.cancel();
+      db.bumpSyncSeq();
+    }
     if (identity.accessToken) {
-      if (db.listIdentityChannels(identity.id).length === 0) {
+      if (listJoinedChannels(db, identity).length === 0) {
         await syncIdentityChannels(db, identity).catch(() => {});
       }
     }
@@ -1697,7 +1959,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_unbind_pane_identity',
   {
     title: 'App Unbind Pane Identity',
@@ -1716,7 +1978,9 @@ server.registerTool(
     const db = getDb();
     const targetIdentityId = args.identityId
       ? String(args.identityId).trim()
-      : db.findIdentityLeaseByPane(args.paneId, { ttlMs: LEASE_TTL_MS })?.identity_id || '';
+      : currentThread()
+        ? threadIdentity(loadConfig())?.id
+        : db.findIdentityLeaseByPane(args.paneId, { ttlMs: LEASE_TTL_MS })?.identity_id || '';
     const currentLease = targetIdentityId
       ? db.getIdentityLease(targetIdentityId, { ttlMs: LEASE_TTL_MS })
       : null;
@@ -1732,7 +1996,7 @@ server.registerTool(
       targetIdentityId &&
       getIdentityById(loadConfig(), targetIdentityId)
     ) {
-      upsertIdentityConfig({ id: targetIdentityId, clearBoundConversation: true });
+      upsertIdentityConfig({ id: targetIdentityId, target: { sessionId: '' } }, { requireAvailableFor: threadTarget() });
       db.bumpSyncSeq();
     }
 
@@ -1747,7 +2011,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_get_bot_manifest',
   {
     title: 'App Get Bot Manifest YAML',
@@ -1761,7 +2025,7 @@ server.registerTool(
     },
   },
   async (args = {}) => {
-    const botName = String(args.name || 'Antigravity Agent').trim() || 'Antigravity Agent';
+    const botName = String(args.name || '').trim() || 'Slack Agent';
     const manifestOpts = {
       name: botName,
       displayName: botName,
@@ -1781,7 +2045,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_add_bot_token',
   {
     title: 'App Add or Update Bot Token',
@@ -1810,7 +2074,7 @@ server.registerTool(
     const cleanName = String(args.name || '').trim();
     const resolvedName = cleanName || verified.userName || 'Slack Bot';
 
-    const { config: nextCfg, identity } = upsertIdentityConfig({
+    const { config: nextCfg, identity } = saveBoundIdentity({
       id: args.existingIdentityId || undefined,
       kind: 'bot',
       name: resolvedName,
@@ -1823,7 +2087,8 @@ server.registerTool(
       refreshToken: '',
       tokenExpiresAt: 0,
       enabled: true,
-    });
+    }, currentThread());
+    oauthManager.cancel();
 
     db.setKv(`identity_auth_notice:${identity.id}`, null);
     db.claimIdentityLease(identity.id, args.paneId, {
@@ -1835,11 +2100,10 @@ server.registerTool(
     db.reconcileAllCachedUserNames();
     const syncRes = await syncIdentityChannels(db, identity).catch(() => ({ channels: [] }));
     const channels = syncRes.channels || [];
-    const initialChannel = channels.find((c) => c.kind !== 'im') || null;
+    const initialChannel = channels[0] || null;
     if (initialChannel) {
       db.setLastIdentityView(identity.id, initialChannel.id, null);
-      db.claimIdentityLease(identity.id, args.paneId, {
-        force: true,
+      db.touchIdentityLease(identity.id, args.paneId, {
         activeChannelId: initialChannel.id,
         activeThreadTs: null,
         ttlMs: LEASE_TTL_MS,
@@ -1890,7 +2154,7 @@ async function startUserOAuthHandler(args = {}) {
   };
 }
 
-server.registerTool(
+registerTool(
   'app_start_user_oauth',
   {
     title: 'App Start Human User PKCE Login',
@@ -1905,7 +2169,7 @@ server.registerTool(
   startUserOAuthHandler
 );
 
-server.registerTool(
+registerTool(
   'app_start_oauth',
   {
     title: 'App Start Slack PKCE Login (Compat)',
@@ -1920,7 +2184,7 @@ server.registerTool(
   startUserOAuthHandler
 );
 
-server.registerTool(
+registerTool(
   'app_save_app_factory',
   {
     title: 'App Save Slack App Factory Credentials',
@@ -1985,7 +2249,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_create_bot_via_factory',
   {
     title: 'App Create Bot via Slack App Factory',
@@ -2051,10 +2315,7 @@ server.registerTool(
       }
     }
 
-    const created = await createSlackBotAppFromManifest(db, {
-      name: botName,
-      displayName,
-    });
+    const created = await prepareBot(db, botName, displayName, args.allowDuplicate);
     const oauthStatus = await oauthManager.start({
       kind: 'bot',
       clientId: created.clientId,
@@ -2075,7 +2336,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_reauth_identity_oauth',
   {
     title: 'App Re-authorize Identity via OAuth',
@@ -2127,7 +2388,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_get_oauth_status',
   {
     title: 'App Poll OAuth Status',
@@ -2146,6 +2407,10 @@ server.registerTool(
       const cfg = loadConfig();
       const targetId = oauthStatus.account?.identityId || null;
       const ident = targetId ? getIdentityById(cfg, targetId) : null;
+      if (args.paneId && belongsToThread(ident) && args.paneId !== oauthStatus.paneId) {
+        // The initiating iframe was replaced while the browser was open.
+        db.claimIdentityLease(ident.id, args.paneId, { force: true, ttlMs: LEASE_TTL_MS });
+      }
       const state = await buildUiState(db, cfg, {
         paneId: args.paneId || oauthStatus.paneId || null,
         identityId: targetId,
@@ -2174,12 +2439,12 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_cancel_oauth',
   {
     title: 'App Cancel OAuth Login',
-    description: 'Internal UI action to cancel active local OAuth listener.',
-    inputSchema: {},
+    description: 'Cancel the OAuth listener belonging to this thread or pane.',
+    inputSchema: { paneId: z.string().optional() },
     _meta: {
       ui: { visibility: ['app'] },
     },
@@ -2193,7 +2458,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_remove_identity',
   {
     title: 'App Remove Slack Identity',
@@ -2222,7 +2487,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_select_view',
   {
     title: 'App Select Channel/Thread',
@@ -2310,8 +2575,8 @@ server.registerTool(
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
         activeView,
-        activeChannel: db.getIdentityChannel(ident.id, args.channelId),
-        channels: db.listIdentityChannels(ident.id),
+        activeChannel: getJoinedChannel(db, ident, args.channelId),
+        channels: listJoinedChannels(db, ident),
         messages,
         threadMessages,
         latestChannelTs: db.getLatestAnyChannelTs(args.channelId),
@@ -2323,7 +2588,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_refresh_channels',
   {
     title: 'App Refresh Identity Joined Channels',
@@ -2358,7 +2623,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_list_public_channels',
   {
     title: 'App List Workspace Public Channels',
@@ -2402,7 +2667,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_join_public_channel',
   {
     title: 'App Join Workspace Public Channel',
@@ -2495,7 +2760,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_sync_thread',
   {
     title: 'App Sync Thread Replies',
@@ -2551,7 +2816,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_poll_updates',
   {
     title: 'App Poll Updates',
@@ -2570,7 +2835,6 @@ server.registerTool(
   async (args) => {
     const db = getDb();
     const cfg = loadConfig();
-    const pluginVersion = getPluginVersion();
     const sidecar = getSidecarHealth(db);
     const agentApi = getAgentApiResolution();
     const oauthStatus = oauthManager.getStatus();
@@ -2601,7 +2865,7 @@ server.registerTool(
     }
 
     const boundIdentity = getIdentityById(cfg, reqId);
-    if (!boundIdentity) {
+    if (!boundIdentity || (currentThread() && !belongsToThread(boundIdentity))) {
       return {
         content: [{ type: 'text', text: 'lease_lost' }],
         structuredContent: {
@@ -2618,9 +2882,12 @@ server.registerTool(
       };
     }
 
+    const requestedChannelId = args.channelId || db.getLastIdentityView(boundIdentity.id)?.channelId;
+    const resetView = boundIdentity.kind === 'bot' && requestedChannelId &&
+      !getJoinedChannel(db, boundIdentity, requestedChannelId);
     const touch = db.touchIdentityLease(boundIdentity.id, args.paneId, {
-      activeChannelId: args.channelId,
-      activeThreadTs: args.threadTs,
+      activeChannelId: resetView ? null : args.channelId,
+      activeThreadTs: resetView ? null : args.threadTs,
       ttlMs: LEASE_TTL_MS,
     });
     if (!touch.ok) {
@@ -2644,10 +2911,9 @@ server.registerTool(
     const authNotice = db.getKv(`identity_auth_notice:${boundIdentity.id}`, null);
     const pendingWakeups = listDeliverablePaneWakeups(db, boundIdentity);
     const currentSeq = db.getSyncSeq();
-    const changed = args.lastSeq === undefined || Number(args.lastSeq) !== currentSeq;
+    const changed = resetView || args.lastSeq === undefined || Number(args.lastSeq) !== currentSeq;
 
     if (!changed) {
-      const targetChannelId = args.channelId || db.getLastIdentityView(boundIdentity.id)?.channelId;
       return {
         content: [{ type: 'text', text: 'unchanged' }],
         structuredContent: {
@@ -2659,15 +2925,14 @@ server.registerTool(
           authNotice,
           appFactory,
           oauthStatus,
-          latestChannelTs: targetChannelId ? db.getLatestAnyChannelTs(targetChannelId) : '0',
+          latestChannelTs: requestedChannelId ? db.getLatestAnyChannelTs(requestedChannelId) : '0',
           pendingWakeups,
         },
       };
     }
 
-    const targetChannelId = args.channelId || db.getLastIdentityView(boundIdentity.id)?.channelId;
-    if (targetChannelId) {
-      db.markIdentityChannelRead(boundIdentity.id, targetChannelId);
+    if (!resetView && requestedChannelId) {
+      db.markIdentityChannelRead(boundIdentity.id, requestedChannelId);
     }
 
     const state = await buildUiState(db, cfg, {
@@ -2685,7 +2950,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_claim_inbox_wakeup',
   {
     title: 'App Claim Inbox Wakeup',
@@ -2710,6 +2975,12 @@ server.registerTool(
       };
     }
 
+    if (identity.target?.adapter === 'codex' && identity.target.sessionId) {
+      return {
+        content: [{ type: 'text', text: 'managed_by_sidecar' }],
+        structuredContent: { claimed: false, reason: 'managed_by_sidecar' },
+      };
+    }
     const lease = db.getIdentityLease(identity.id, { ttlMs: LEASE_TTL_MS });
     if (!lease?.active || lease.pane_id !== args.paneId) {
       return {
@@ -2719,6 +2990,7 @@ server.registerTool(
     }
 
     const items = db.listPendingInboxItems(identity.id, {
+      channelKinds: inboxKinds(identity),
       statuses: ['pending', 'pending_pane'],
       limit: 30,
     });
@@ -2744,7 +3016,7 @@ server.registerTool(
     const claimed = db.tryClaimInboxItem(args.inboxId, {
       deliveryMode: 'pane',
       paneId: args.paneId,
-      targetConversationId: identity.boundConversationId || '',
+      targetConversationId: identity.target.sessionId || '',
       allowedStatuses: ['pending', 'pending_pane'],
     });
     return {
@@ -2754,7 +3026,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_finish_inbox_wakeup',
   {
     title: 'App Finish Inbox Wakeup',
@@ -2780,7 +3052,7 @@ server.registerTool(
       structuredContent: {
         ok: true,
         ...(args.identityId
-          ? { inboxItems: db.listIdentityInbox(args.identityId, { limit: 20 }) }
+          ? { inboxItems: visibleInbox(db, getIdentityById(loadConfig(), args.identityId), { limit: 20 }) }
           : {}),
         seq: db.getSyncSeq(),
       },
@@ -2788,7 +3060,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_dismiss_inbox',
   {
     title: 'App Dismiss or Clear Identity Inbox',
@@ -2805,6 +3077,7 @@ server.registerTool(
   async (args) => {
     const db = getDb();
     const cleanId = String(args.identityId || '').trim().toLowerCase();
+    const identity = getIdentityById(loadConfig(), cleanId);
     let changed = 0;
     if (args.clearAll) {
       changed = db.clearIdentityInboxHistory(cleanId);
@@ -2817,15 +3090,15 @@ server.registerTool(
       content: [{ type: 'text', text: `dismissed:${changed}` }],
       structuredContent: {
         changed,
-        inboxItems: db.listIdentityInbox(cleanId, { limit: 20 }),
-        blockedThreads: db.listIdentityInbox(cleanId, { statuses: ['blocked_hop_limit'], limit: 10 }),
+        inboxItems: visibleInbox(db, identity, { limit: 20 }),
+        blockedThreads: visibleInbox(db, identity, { statuses: ['blocked_hop_limit'], limit: 10 }),
         seq: db.getSyncSeq(),
       },
     };
   }
 );
 
-server.registerTool(
+registerTool(
   'app_send_message',
   {
     title: 'App Send Message',
@@ -2868,7 +3141,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_delete_message',
   {
     title: 'App Recall / Delete Message',
@@ -2909,7 +3182,7 @@ server.registerTool(
           args.threadTs && args.threadTs !== args.ts
             ? db.listThreadMessages(args.channelId, args.threadTs)
             : [],
-        channels: db.listIdentityChannels(ident.id),
+        channels: listJoinedChannels(db, ident),
         ...(closedThread ? { activeView: { channelId: args.channelId, threadTs: null } } : {}),
         seq: db.getSyncSeq(),
       },
@@ -2917,7 +3190,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_toggle_mute_channel',
   {
     title: 'App Toggle Mute Channel',
@@ -2939,14 +3212,14 @@ server.registerTool(
       structuredContent: {
         channel: updated,
         activeChannel: updated,
-        channels: db.listIdentityChannels(args.identityId),
+        channels: listJoinedChannels(db, getIdentityById(loadConfig(), args.identityId)),
         seq: db.getSyncSeq(),
       },
     };
   }
 );
 
-server.registerTool(
+registerTool(
   'app_toggle_watch_channel',
   {
     title: 'App Toggle Watch Channel',
@@ -2968,14 +3241,14 @@ server.registerTool(
       structuredContent: {
         channel: updated,
         activeChannel: updated,
-        channels: db.listIdentityChannels(args.identityId),
+        channels: listJoinedChannels(db, getIdentityById(loadConfig(), args.identityId)),
         seq: db.getSyncSeq(),
       },
     };
   }
 );
 
-server.registerTool(
+registerTool(
   'app_save_identity_settings',
   {
     title: 'App Save Identity & Sync Settings',
@@ -2989,6 +3262,26 @@ server.registerTool(
       listenScope: z.enum(['all_joined', 'active_only']).optional(),
       pollIntervalSec: z.number().optional(),
       clearBoundConversation: z.boolean().optional(),
+      target: z
+        .object({
+          adapter: z.string().optional(),
+          sessionId: z.string().optional(),
+          cwd: z.string().optional(),
+          bin: z.string().optional(),
+          model: z.string().optional(),
+          timeoutSec: z.number().optional(),
+          autoCreateSession: z.boolean().optional(),
+          permissionMode: z
+            .enum(['dontAsk', 'acceptEdits', 'plan', 'default', 'bypassPermissions'])
+            .optional(),
+          allowedTools: z.union([z.array(z.string()), z.string()]).optional(),
+          sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+          approveForMe: z.boolean().optional(),
+          trust: z.boolean().optional(),
+          skipGitRepoCheck: z.boolean().optional(),
+          extraArgs: z.array(z.string()).optional(),
+        })
+        .optional(),
       wakeup: z
         .object({
           enabled: z.boolean().optional(),
@@ -3021,10 +3314,14 @@ server.registerTool(
       if (args.aliases !== undefined) patch.aliases = args.aliases;
       if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
       if (args.listenScope !== undefined) patch.listenScope = args.listenScope;
-      if (args.clearBoundConversation === true) patch.clearBoundConversation = true;
+      if (args.target && typeof args.target === 'object') patch.target = args.target;
+      if (args.clearBoundConversation) patch.target = { ...patch.target, sessionId: '' };
       if (args.wakeup && typeof args.wakeup === 'object') patch.wakeup = args.wakeup;
 
-      const res = upsertIdentityConfig(patch);
+      if (currentThread() && patch.target) {
+        patch.target = { ...patch.target, ...threadTarget() };
+      }
+      const res = upsertIdentityConfig(patch, { requireAvailableFor: threadTarget() });
       cfg = res.config;
     }
 
@@ -3041,7 +3338,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_get_handshake_prompt',
   {
     title: 'App Get Identity Handshake Prompt',
@@ -3067,7 +3364,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerTool(
   'app_search_messages',
   {
     title: 'App Search Slack Messages',
@@ -3158,25 +3455,78 @@ server.registerTool(
   }
 );
 
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+let embeddedPoller = null;
+let serverShutdownDone = false;
+
+// A Codex app-server can replace a thread's stdio process at any time. Keep the
+// single poller tied to the app-server, independent of those short connections.
+let workerCheck = null;
+function superviseDesktopPoller() {
+  const ownerPid = process.ppid;
+  const lockPath = getDaemonLockPath({ hostId: ACTIVE_HOST });
+  const enabled = ACTIVE_HOST === 'codex' ? createCodexPollingGuard() :
+    CLAUDE_DESKTOP ? createClaudeDesktopPollingGuard() : () => true;
+  const ensureRunning = () => {
+    if (!enabled() || inspectSidecarLock(lockPath).alive) return;
+    const worker = spawn(process.execPath, [
+      path.join(PLUGIN_ROOT, 'src/sidecar/realtime-sidecar.mjs'),
+      '--host', ACTIVE_HOST, '--source', 'managed', '--owner-pid', String(ownerPid),
+    ], { detached: true, stdio: 'ignore' });
+    worker.on('error', (err) => process.stderr.write(`[slack-mcp] poller: ${err.code}\n`));
+    worker.unref();
+  };
+  ensureRunning();
+  workerCheck = setInterval(ensureRunning, 5000);
+  workerCheck.unref();
 }
 
-process.on('SIGINT', () => {
-  oauthManager.cancel();
-  closeDb();
-  process.exit(0);
-});
+function shutdownServer(signal = '') {
+  if (serverShutdownDone) return;
+  serverShutdownDone = true;
+  if (workerCheck) clearInterval(workerCheck);
+  try {
+    embeddedPoller?.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    oauthManager.close();
+  } catch {
+    // ignore
+  }
+  try {
+    closeDb();
+  } catch {
+    // ignore
+  }
+  if (signal) {
+    process.exit(0);
+  }
+}
 
-process.on('SIGTERM', () => {
-  oauthManager.cancel();
-  closeDb();
-  process.exit(0);
-});
+async function main() {
+  const transport = new StdioServerTransport();
+  transport.onclose = () => shutdownServer();
+  process.stdin.once('end', () => shutdownServer());
+  await server.connect(transport);
+
+  if (ACTIVE_POLL_MODE === 'managed' && process.ppid > 1) {
+    superviseDesktopPoller();
+  } else if (ACTIVE_POLL_MODE === 'embedded' || ACTIVE_POLL_MODE === 'managed') {
+    embeddedPoller = startRealtimePoller({
+      source: 'embedded',
+      hostId: ACTIVE_HOST,
+      db: getDb(),
+      closeDbOnStop: false,
+    });
+  }
+}
+
+process.on('SIGINT', () => shutdownServer('SIGINT'));
+process.on('SIGTERM', () => shutdownServer('SIGTERM'));
 
 main().catch((err) => {
   process.stderr.write(`[slack-mcp] fatal error: ${err?.stack || err?.message}\n`);
-  closeDb();
+  shutdownServer();
   process.exit(1);
 });

@@ -1,0 +1,216 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  compareSemverDesc,
+  findBinaryInPath,
+  isExecutableFile,
+} from '../shared/paths.mjs';
+
+export function findClaudeDesktopBinary(homeDir = os.homedir()) {
+  const baseDir = path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude-code');
+  if (!fs.existsSync(baseDir)) return '';
+
+  let versions = [];
+  try {
+    versions = fs
+      .readdirSync(baseDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort(compareSemverDesc);
+  } catch {
+    return '';
+  }
+
+  for (const ver of versions) {
+    const verDir = path.join(baseDir, ver);
+    const directCandidate = path.join(verDir, 'claude');
+    let subdirs = [];
+    try {
+      subdirs = fs
+        .readdirSync(verDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort();
+    } catch {
+      subdirs = [];
+    }
+
+    for (const sub of subdirs) {
+      const appCandidate = path.join(verDir, sub, 'claude.app', 'Contents', 'MacOS', 'claude');
+      if (isExecutableFile(appCandidate)) {
+        return appCandidate;
+      }
+      const binCandidate = path.join(verDir, sub, 'claude');
+      if (isExecutableFile(binCandidate)) {
+        return binCandidate;
+      }
+    }
+
+    if (isExecutableFile(directCandidate)) {
+      return directCandidate;
+    }
+  }
+
+  return '';
+}
+
+function parseClaudeJsonEnvelope(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // scan line-by-line from bottom for last valid JSON object
+  }
+  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim());
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i]);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // continue scanning
+    }
+  }
+  return null;
+}
+
+export const claudeCodeAdapter = {
+  id: 'claude-code',
+  label: 'Claude Code',
+  description: 'Claude Code headless session dispatch (`claude -p`) and Claude Desktop MCP.',
+  deliveryMode: 'claude-code',
+  defaultTimeoutSec: 600,
+  sessionEnvVars: ['CLAUDE_CODE_SESSION_ID'],
+  capabilities: {
+    livePane: true,
+    autoCreateSession: true,
+    customCwd: true,
+    permissionMode: true,
+    sandbox: false,
+    approveForMe: false,
+    trust: false,
+    skipGitRepoCheck: false,
+    model: true,
+    allowedTools: true,
+  },
+  buildUiToolMeta() {
+    // Universal `ui.resourceUri` is emitted by buildMergedUiToolMeta()
+    return {};
+  },
+  resolveBinary(overrideBin = '', { homeDir = os.homedir(), env = process.env } = {}) {
+    const clean = String(overrideBin || '').trim();
+    if (clean) {
+      const isPath = clean.includes(path.sep) || clean.startsWith('.');
+      return {
+        bin: clean,
+        found: isPath
+          ? isExecutableFile(path.resolve(clean))
+          : Boolean(findBinaryInPath(clean, env)),
+        source: 'target_override',
+      };
+    }
+
+    const envBin = String(env?.SLACK_SIDEBAR_CLAUDE_BIN || '').trim();
+    if (envBin) {
+      const isPath = envBin.includes(path.sep) || envBin.startsWith('.');
+      return {
+        bin: envBin,
+        found: isPath
+          ? isExecutableFile(path.resolve(envBin))
+          : Boolean(findBinaryInPath(envBin, env)),
+        source: 'env',
+      };
+    }
+
+    const inPath = findBinaryInPath('claude', env);
+    if (inPath) {
+      return { bin: inPath, found: true, source: 'path' };
+    }
+
+    const localCandidates = [
+      path.join(homeDir, '.claude', 'local', 'claude'),
+      path.join(homeDir, '.local', 'bin', 'claude'),
+    ];
+    for (const candidate of localCandidates) {
+      if (isExecutableFile(candidate)) {
+        return { bin: candidate, found: true, source: 'local_bin' };
+      }
+    }
+
+    const desktopBin = findClaudeDesktopBinary(homeDir);
+    if (desktopBin) {
+      return { bin: desktopBin, found: true, source: 'claude_desktop_bundle' };
+    }
+
+    return { bin: 'claude', found: false, source: 'fallback' };
+  },
+  buildInvocation(identity, item, { bin } = {}) {
+    const target = identity?.target || {};
+    const sessionId = String(target.sessionId || '').trim();
+    const args = ['-p', '--output-format', 'json'];
+    if (sessionId) {
+      args.push('--resume', sessionId);
+    }
+    args.push('--permission-mode', target.permissionMode || 'dontAsk');
+    if (Array.isArray(target.allowedTools) && target.allowedTools.length > 0) {
+      args.push('--allowedTools', ...target.allowedTools);
+    }
+    if (target.model) {
+      args.push('--model', target.model);
+    }
+    if (Array.isArray(target.extraArgs) && target.extraArgs.length > 0) {
+      args.push(...target.extraArgs);
+    }
+
+    const cwd = target.cwd ? path.resolve(target.cwd) : process.cwd();
+    const timeoutMs =
+      target.timeoutSec > 0 ? Number(target.timeoutSec) * 1000 : 600000;
+
+    return {
+      command: bin,
+      args,
+      cwd,
+      stdin: String(item?.prompt || ''),
+      timeoutMs,
+    };
+  },
+  parseOutput(stdout, stderr) {
+    const parsed = parseClaudeJsonEnvelope(stdout);
+    if (parsed?.is_error === true) {
+      const errMsg =
+        parsed.result ||
+        parsed.error ||
+        stderr ||
+        'claude returned is_error=true';
+      throw new Error(String(errMsg).trim().slice(0, 600));
+    }
+
+    const sessionId =
+      typeof parsed?.session_id === 'string' ? parsed.session_id.trim() : '';
+
+    let detail = '';
+    if (parsed && parsed.result !== undefined && parsed.result !== null) {
+      detail =
+        typeof parsed.result === 'string'
+          ? parsed.result.trim()
+          : JSON.stringify(parsed.result);
+    } else if (String(stdout || '').trim()) {
+      detail = String(stdout).trim();
+    } else if (String(stderr || '').trim()) {
+      detail = String(stderr).trim();
+    }
+
+    if (detail.length > 400) {
+      detail = detail.slice(0, 400);
+    }
+
+    return {
+      sessionId,
+      detail:
+        detail ||
+        (sessionId ? `dispatched via claude-code (${sessionId})` : 'dispatched via claude-code'),
+    };
+  },
+};

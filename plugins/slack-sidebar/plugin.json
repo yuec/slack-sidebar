@@ -1,0 +1,29 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "slack-sidebar",
+  "version": "4.2.1",
+  "description": "Manage a Slack identity for each ChatGPT desktop thread and keep listening while switching conversations.",
+  "author": { "name": "yuec" },
+  "license": "MIT",
+  "repository": "https://github.com/yuec/slack-sidebar",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Slack Sidebar",
+        "shortDescription": "为每个对话绑定独立的 Slack Bot",
+        "longDescription": "在对话侧栏创建或选择 Bot，在系统浏览器授权。切换对话后继续同步 Slack，回来时恢复原来的身份和频道。授权和消息缓存保存在本机。",
+        "developerName": "yuec",
+        "category": "Communication",
+        "capabilities": ["Interactive"],
+        "brandColor": "#4A154B",
+        "logo": "./assets/logo.svg",
+        "composerIcon": "./assets/logo.svg",
+        "defaultPrompt": [
+          "打开这个对话的 Slack 侧栏",
+          "总结当前 Slack 频道的未读消息",
+          "检查这个对话的 Slack Bot 是否在线"
+        ]
+      }
+    }
+  }
+}
