@@ -5,6 +5,9 @@
 export type PaneIdentity = {
   id: string;
   label: string;
+  // The Slack name without the @, and the workspace, drawn apart.
+  name: string;
+  team: string;
   kind: 'bot' | 'user';
   isInUseElsewhere: boolean;
   // What Slack said went wrong with its token, empty when nothing did.
@@ -17,11 +20,33 @@ export type PaneChannel = {
   id: string;
   label: string;
   unread: number;
+  // A muted channel wakes nobody; a watched (starred) one is always heard.
+  isMuted: boolean;
+  isWatched: boolean;
+};
+
+// The bound identity's wakeup and listening settings, and the global poll
+// interval: what the settings screen shows and saves.
+export type PaneSettings = {
+  displayName: string;
+  // Comma separated, as typed.
+  aliases: string;
+  keywords: string;
+  listenScope: 'all_joined' | 'active_only';
+  wakeEnabled: boolean;
+  onMention: boolean;
+  onDirectMessage: boolean;
+  onAllMessages: boolean;
+  maxHops: number;
+  cooldownSec: number;
+  pollSec: number;
 };
 
 export type PaneMessage = {
   ts: string;
   author: string;
+  // Who wrote it, stable across renames: groups messages and colors avatars.
+  authorId: string;
   time: string;
   text: string;
   replies: number;
@@ -79,6 +104,11 @@ export type PaneView = {
   formKey: number;
   // Whether the pane is open; the band above the prompt offers to open it.
   isPaneOpen: boolean;
+  // Which screen the pane shows: the conversation, or the settings.
+  screen: 'main' | 'settings';
+  settings: PaneSettings;
+  // True after the first press of "unbind", until it is confirmed or dropped.
+  isConfirmingUnbind: boolean;
 };
 
 declare module 'claude-code' {

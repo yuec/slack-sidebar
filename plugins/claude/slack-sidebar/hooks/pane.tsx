@@ -10,9 +10,9 @@
 // app_open_external_url.
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { BoxProps, ElementTable, EngineInterface, Register, Space } from 'claude-code'
 
-import type { PaneChannel, PaneIdentity, PaneMessage, PanePublicChannel, PaneView } from '../types'
+import type { PaneChannel, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
 
 type Engine = EngineInterface
 type Timer = ReturnType<Engine['clock']['every']>
@@ -31,8 +31,24 @@ const PUBLIC_CHANNEL_LIMIT = 30
 // Body rows asked for while the pane is seated above the prompt: more content
 // scrolls inside it instead of pushing the conversation up.
 const PANE_ROWS = 14
+// Time for the pane to redraw before it is scrolled to its newest rows.
+const FOLLOW_DELAY_MS = 150
 // Where the person makes the Slack App configuration token, once.
 const SLACK_APPS_URL = 'https://api.slack.com/apps'
+
+const DEFAULT_SETTINGS: PaneSettings = {
+  displayName: '',
+  aliases: '',
+  keywords: '',
+  listenScope: 'all_joined',
+  wakeEnabled: true,
+  onMention: true,
+  onDirectMessage: false,
+  onAllMessages: false,
+  maxHops: 10,
+  cooldownSec: 0,
+  pollSec: 3,
+}
 
 const INITIAL: PaneView = {
   phase: 'closed',
@@ -56,11 +72,14 @@ const INITIAL: PaneView = {
   sent: 0,
   formKey: 0,
   isPaneOpen: false,
+  screen: 'main',
+  settings: DEFAULT_SETTINGS,
+  isConfirmingUnbind: false,
 }
 
 // Change the tag whenever PaneView changes: it declines what an earlier
 // version stored, which outlives a reload.
-const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-3' })
+const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-5' })
 
 // $ is never stored: each helper takes the $ of the hook or timer that calls
 // it. session.start leaves two closures over its own $, so the long-lived work
@@ -263,6 +282,8 @@ function toIdentity(raw: Payload): PaneIdentity {
   return {
     id: String(raw.id),
     label: (raw.kind === 'bot' ? 'Bot ' : '') + '@' + name + team,
+    name,
+    team: String(raw.teamName || ''),
     kind: raw.kind === 'user' ? 'user' : 'bot',
     isInUseElsewhere: Boolean(lease?.active && lease.pane_id && lease.pane_id !== paneId),
     authNotice: String(raw.authNotice?.message || ''),
@@ -279,13 +300,41 @@ function toChannel(raw: Payload): PaneChannel {
   const name = String(raw.name || raw.id).replace(/^DM:\s*/i, '')
   channelNames.set(String(raw.id), name)
   const label = kind === 'im' ? '@' + name : kind === 'mpim' ? name : '#' + name
-  return { id: String(raw.id), label, unread: Number(raw.unread_count) || 0 }
+  return {
+    id: String(raw.id),
+    label,
+    unread: Number(raw.unread_count) || 0,
+    isMuted: Boolean(raw.muted),
+    isWatched: Boolean(raw.watched),
+  }
+}
+
+function listText(value: unknown) {
+  return Array.isArray(value) ? value.map(String).join(', ') : String(value || '')
+}
+
+function toSettings(raw: Payload, pollSec: number): PaneSettings {
+  const wakeup = raw.wakeup || {}
+  return {
+    displayName: String(raw.name || ''),
+    aliases: listText(raw.aliases),
+    keywords: listText(wakeup.triggerKeywords),
+    listenScope: raw.listenScope === 'active_only' ? 'active_only' : 'all_joined',
+    wakeEnabled: Boolean(wakeup.enabled),
+    onMention: wakeup.triggerOnMention !== false,
+    onDirectMessage: Boolean(wakeup.triggerOnDirectMessage),
+    onAllMessages: Boolean(wakeup.triggerOnAllMessages),
+    maxHops: Number(wakeup.maxAutomatedHops ?? 10),
+    cooldownSec: Number(wakeup.cooldownSec ?? 0),
+    pollSec,
+  }
 }
 
 function toMessage(raw: Payload): PaneMessage {
   return {
     ts: String(raw.ts),
     author: String(raw.user_name || userNames.get(raw.user_id) || raw.user_id || 'Slack'),
+    authorId: String(raw.user_id || raw.bot_id || raw.user_name || 'slack'),
     time: timeOf(String(raw.ts)),
     text: slackText(String(raw.text || '')),
     replies: Number(raw.reply_count) || 0,
@@ -306,6 +355,11 @@ async function applyPayload($: Engine, data: Payload) {
     const out: PaneView = { ...v }
     if (data.stage === 'unbound' || data.stage === 'wait_channel' || data.stage === 'active') out.stage = data.stage
     if (bound !== undefined) out.bound = bound
+    const pollSec = Number(data.config?.pollIntervalSec) || v.settings.pollSec
+    if (data.boundIdentity) out.settings = toSettings(data.boundIdentity, pollSec)
+    else out.settings = { ...out.settings, pollSec }
+    // Settings belong to a bound identity: with none, the pane shows the rest.
+    if (!out.bound) out.screen = 'main'
     if (identities) out.identities = identities
     if (channels) out.channels = channels
     if (data.activeView) {
@@ -481,10 +535,22 @@ function startPolling($: Engine) {
 // ---------------------------------------------------------------------------
 // Actions.
 
+// Brings the newest messages and the reply field into view once the pane has
+// redrawn. The desktop scrolls the whole pane, so the field moves with it.
+function followEnd($: Engine) {
+  $.clock.after(FOLLOW_DELAY_MS, () => {
+    void $.ui.scroll({ in: PANE, to: 'end' }).catch(() => {})
+  })
+}
+
 async function openPane($: Engine) {
   await $.ui.open({ id: PANE, title: 'Slack', rows: PANE_ROWS })
   await patch($, (v) => ({ ...v, isPaneOpen: true }))
-  if (pollTimer) return
+  if (pollTimer) {
+    // Already live (a bound session polls with the pane closed).
+    followEnd($)
+    return
+  }
   await patch($, (v) => ({ ...v, phase: 'connecting', error: '' }))
   try {
     const res = await callTool($, 'app_get_bootstrap', { paneId, refresh: false })
@@ -493,6 +559,7 @@ async function openPane($: Engine) {
     startPolling($)
     if (OAUTH_ACTIVE.has(String(res.oauthStatus?.status))) watchOAuth($)
     await offerChannels($)
+    followEnd($)
   } catch (err) {
     await patch($, (v) => ({ ...v, phase: 'failed', error: messageOf(err) }))
   }
@@ -701,6 +768,7 @@ async function selectChannel($: Engine, channelId: string) {
     $,
     await callTool($, 'app_select_view', { paneId, identityId: v.bound.id, channelId, threadTs: null, refresh: false }),
   )
+  followEnd($)
 }
 
 async function openThread($: Engine, threadTs: string) {
@@ -711,6 +779,7 @@ async function openThread($: Engine, threadTs: string) {
   const base = { identityId: v.bound.id, channelId: v.channelId, threadTs }
   await applyPayload($, await callTool($, 'app_select_view', { ...base, paneId, refresh: false }))
   await applyPayload($, await callTool($, 'app_sync_thread', base))
+  followEnd($)
 }
 
 async function closeThread($: Engine) {
@@ -727,6 +796,7 @@ async function closeThread($: Engine) {
       refresh: false,
     }),
   )
+  followEnd($)
 }
 
 async function send($: Engine, text: string) {
@@ -742,20 +812,346 @@ async function send($: Engine, text: string) {
   await applyPayload($, res)
   // A new key mounts an empty reply field.
   await patch($, (cur) => ({ ...cur, sent: cur.sent + 1 }))
+  followEnd($)
 }
 
 // ---------------------------------------------------------------------------
-// The band above the prompt.
+// Settings: channel mute and star, wakeup rules, the poll interval, unbinding.
 
-function bandLine(v: PaneView): { text: string; color?: string; isQuiet: boolean } {
-  if (OAUTH_ACTIVE.has(v.oauth.status)) return { text: 'Slack · 等待浏览器里的授权', color: 'warning', isQuiet: false }
-  if (v.bound) {
-    if (v.bound.authNotice) return { text: 'Slack · ' + v.bound.label + ' · 需要重新授权', color: 'warning', isQuiet: false }
-    return { text: 'Slack · 已绑定 ' + v.bound.label, color: 'success', isQuiet: false }
+type WakeupChange = {
+  enabled?: boolean
+  triggerOnMention?: boolean
+  triggerOnDirectMessage?: boolean
+  triggerOnAllMessages?: boolean
+  triggerKeywords?: string
+  maxAutomatedHops?: number
+  cooldownSec?: number
+}
+
+type SettingsChange = {
+  name?: string
+  aliases?: string
+  listenScope?: PaneSettings['listenScope']
+  pollIntervalSec?: number
+  wakeup?: WakeupChange
+}
+
+async function showScreen($: Engine, screen: PaneView['screen']) {
+  await patch($, (v) => ({ ...v, screen, isConfirmingUnbind: false, notice: '', error: '' }))
+  if (screen === 'settings') await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => {})
+}
+
+async function setChannelMuted($: Engine, channelId: string, muted: boolean) {
+  const v = await read($, view)
+  if (!v.bound) return
+  await applyPayload($, await callTool($, 'app_toggle_mute_channel', { identityId: v.bound.id, channelId, muted }))
+}
+
+async function setChannelWatched($: Engine, channelId: string, watched: boolean) {
+  const v = await read($, view)
+  if (!v.bound) return
+  await applyPayload($, await callTool($, 'app_toggle_watch_channel', { identityId: v.bound.id, channelId, watched }))
+}
+
+// Saves one change. Wakeup rules go whole, so one switch never resets another.
+async function saveSettings($: Engine, change: SettingsChange) {
+  const v = await read($, view)
+  if (!v.bound) return
+  const s = v.settings
+  const args: Payload = { paneId, identityId: v.bound.id }
+  if (change.name !== undefined) args.name = change.name
+  if (change.aliases !== undefined) args.aliases = change.aliases
+  if (change.listenScope) args.listenScope = change.listenScope
+  if (change.pollIntervalSec !== undefined) args.pollIntervalSec = change.pollIntervalSec
+  if (change.wakeup) {
+    args.wakeup = {
+      enabled: s.wakeEnabled,
+      triggerOnMention: s.onMention,
+      triggerOnDirectMessage: v.bound.kind === 'user' && s.onDirectMessage,
+      triggerOnAllMessages: s.onAllMessages,
+      triggerKeywords: s.keywords,
+      maxAutomatedHops: s.maxHops,
+      cooldownSec: s.cooldownSec,
+      ...change.wakeup,
+    }
   }
-  if (v.phase === 'connecting') return { text: 'Slack · 正在读取绑定状态', isQuiet: true }
-  if (v.phase === 'failed') return { text: 'Slack · 连接失败：' + v.error, color: 'error', isQuiet: false }
-  return { text: 'Slack · 这个对话还没有绑定身份', isQuiet: true }
+  await applyPayload($, await callTool($, 'app_save_identity_settings', args))
+  await patch($, (cur) => ({ ...cur, notice: '已保存' }))
+}
+
+// A whole number within its range, or an error that says the range.
+function wholeIn(text: string, min: number, max: number) {
+  const value = Number(text.trim())
+  if (!text.trim() || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error('请输入 ' + min + ' 到 ' + max + ' 之间的整数。')
+  }
+  return value
+}
+
+async function unbindIdentity($: Engine) {
+  const v = await read($, view)
+  if (!v.bound) return
+  const name = v.bound.name
+  const res = await callTool($, 'app_unbind_pane_identity', {
+    paneId,
+    identityId: v.bound.id,
+    clearBoundConversation: true,
+  })
+  await patch($, (cur) => ({
+    ...cur,
+    screen: 'main',
+    isConfirmingUnbind: false,
+    channelId: null,
+    threadTs: null,
+    messages: [],
+    threadMessages: [],
+    publicChannels: null,
+  }))
+  await applyPayload($, res)
+  await patch($, (cur) => ({ ...cur, notice: '已解除绑定 @' + name }))
+}
+
+// ---------------------------------------------------------------------------
+// The look. Surfaces that draw Svg get icons, avatars and soft cards; the
+// terminal gets the same content as plain text.
+
+// Drawn as images, so they cannot follow the theme: mid tones that read on
+// light and dark alike.
+const ICON_STROKE = '#8b919a'
+const CARD_FILL = '#8b919a14'
+const HOVER_FILL = '#8b919a29'
+const SHEET_BORDER = '#8b919a59'
+const COMPOSER_BORDER = '#8b919a4d'
+const BAR_BORDER = '#8b919a1f'
+const ACCENT = '#2f7cf6'
+const STAR_FILL = '#e8a33d'
+const AVATAR_FILLS = ['#4a7fd6', '#7c5cdb', '#d9733b', '#1e9e6a', '#d2507a', '#2a9da3', '#b7862b', '#5b6bc6']
+// A message within this many seconds of the one before, by the same author,
+// joins its group: no second avatar or name line.
+const GROUP_SECONDS = 300
+
+const ICONS = {
+  panelOpen: '<rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/><path d="M7 6.5 5.5 8 7 9.5"/>',
+  panelClose: '<rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/><path d="M5.5 6.5 7 8 5.5 9.5"/>',
+  refresh: '<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/>',
+  back: '<path d="M9.5 4 5.5 8l4 4"/>',
+  close: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>',
+  settings: '<path d="M2.5 4.5h7M12.5 4.5h1M2.5 11.5h1M6.5 11.5h7"/><circle cx="11" cy="4.5" r="1.5"/><circle cx="5" cy="11.5" r="1.5"/>',
+  star: '<path d="M8 2.3l1.75 3.6 3.95.55-2.86 2.77.68 3.93L8 11.3l-3.52 1.85.68-3.93L2.3 6.45l3.95-.55z"/>',
+  bell: '<path d="M4 11.5V7.2a4 4 0 0 1 8 0v4.3l1 1H3z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/>',
+  bellOff: '<path d="M4 11.5V7.2a4 4 0 0 1 8 0v4.3l1 1H3z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/><path d="M2.5 2.5l11 11"/>',
+  reply: '<path d="M6 4 2.5 7.5 6 11"/><path d="M2.5 7.5H9a4.5 4.5 0 0 1 4.5 4.5v.5"/>',
+} as const
+type IconName = keyof typeof ICONS
+
+function iconSource(name: IconName, size: number, stroke = ICON_STROKE, fill = 'none') {
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + size + '" height="' + size +
+    '" viewBox="0 0 16 16" fill="' + fill + '" stroke="' + stroke +
+    '" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + ICONS[name] + '</svg>'
+  )
+}
+
+// A switch drawn as the desktop's own: a blue track with the knob right when
+// on, a grey one with the knob left when off.
+function switchSource(isOn: boolean) {
+  const track = isOn ? '<rect width="28" height="16" rx="8" fill="' + ACCENT + '"/>' : '<rect width="28" height="16" rx="8" fill="#8b919a" fill-opacity=".45"/>'
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="16" viewBox="0 0 28 16">' + track +
+    '<circle cx="' + (isOn ? 20 : 8) + '" cy="8" r="6" fill="#fff"/></svg>'
+  )
+}
+
+function escapeXml(text: string) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+// The color follows the name, so one identity has one color in the header
+// and in the list, whichever Slack id a message carries.
+function avatarSource(name: string) {
+  const seed = name.replace(/^[@#]/, '').trim().toLowerCase()
+  let hash = 0
+  for (const ch of seed) hash = (hash * 31 + (ch.codePointAt(0) || 0)) >>> 0
+  const fill = AVATAR_FILLS[hash % AVATAR_FILLS.length]
+  const initial = escapeXml((Array.from(name.replace(/^[@#]/, '').trim())[0] || '?').toUpperCase())
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28">' +
+    '<rect width="28" height="28" rx="7" fill="' + fill + '"/>' +
+    '<text x="14" y="18.6" text-anchor="middle" fill="#fff" font-size="13" font-weight="600" ' +
+    'font-family="-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'PingFang SC\',sans-serif">' + initial + '</text></svg>'
+  )
+}
+
+const SPACER_SOURCE = '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="1" viewBox="0 0 28 1"></svg>'
+
+type Ui = ElementTable
+
+// The terminal's table may still carry Svg, drawn as nothing: ask by surface.
+function isRichSurface(surface: string) {
+  return surface !== 'terminal'
+}
+
+// The spacing and card style of a surface: none on the terminal, where every
+// row counts.
+type Look = {
+  isRich: boolean
+  // The pane's toolbar: a soft rounded bar that sets it apart from the list.
+  bar: BoxProps
+  gap: Space
+  card: BoxProps
+  sheet: BoxProps
+  // The page at least as tall as the pane, so the reply field sits at its foot.
+  // Set per drawing: it needs the pane's rows and seat.
+  page: BoxProps
+  // The message list takes the room left, so the reply field sits at the
+  // foot; the messages themselves start at the top, under the channel.
+  fill: BoxProps
+}
+
+function lookOf(ui: Ui, isRich: boolean): Look {
+  if (!isRich || !('Svg' in ui)) return { isRich: false, bar: {}, gap: 0, card: {}, sheet: {}, page: {}, fill: {} }
+  return {
+    isRich: true,
+    bar: { backgroundColor: CARD_FILL, borderStyle: 'round', borderColor: BAR_BORDER, paddingX: 'sm', paddingY: 'xs' },
+    gap: 'sm',
+    card: { backgroundColor: CARD_FILL, padding: 'sm', gap: 'xs' },
+    // The thread: a framed layer over the channel.
+    sheet: { borderStyle: 'round', borderColor: SHEET_BORDER, padding: 'sm', gap: 'xs' },
+    page: {},
+    fill: { flexGrow: 1 },
+  }
+}
+
+// A square icon control; the terminal draws its short label instead.
+function iconButton(ui: Ui, isRich: boolean, key: string, icon: IconName, label: string, short: string, onPress: () => void) {
+  return sourceButton(ui, isRich, key, iconSource(icon, 16), label, short, onPress)
+}
+
+function sourceButton(ui: Ui, isRich: boolean, key: string, source: string, label: string, short: string, onPress: () => void) {
+  const { Box, Button } = ui
+  if (!isRich || !('Svg' in ui)) return <Button key={key} plain label={short} onPress={onPress} />
+  const { Svg } = ui
+  return (
+    <Button key={key} plain label={label} onPress={onPress}>
+      <Box key={key + '-face'} padding="xs" hover={{ backgroundColor: HOVER_FILL }}>
+        <Svg source={source} alt={label} width={16} height={16} />
+      </Box>
+    </Button>
+  )
+}
+
+// One setting that is on or off: its name and a line on what it does, and a
+// switch. The whole row is the control.
+function switchRow(ui: Ui, isRich: boolean, key: string, label: string, hint: string, isOn: boolean, onPress: () => void) {
+  const { Box, Text, Button } = ui
+  if (!isRich || !('Svg' in ui)) {
+    return <Button key={key} plain label={(isOn ? '[开] ' : '[关] ') + label} onPress={onPress} />
+  }
+  const { Svg } = ui
+  return (
+    <Button key={key} plain label={label + (isOn ? '：开' : '：关')} onPress={onPress}>
+      <Box key={key + '-face'} flexDirection="row" alignItems="center" gap="sm" paddingY="xs" hover={{ backgroundColor: HOVER_FILL }}>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+          <Text>{label}</Text>
+          {hint ? <Text size="caption" dimColor>{hint}</Text> : null}
+        </Box>
+        <Svg source={switchSource(isOn)} alt={isOn ? '开' : '关'} width={28} height={16} />
+      </Box>
+    </Button>
+  )
+}
+
+// A joined channel with its star and its bell: a muted channel is drawn dim.
+function channelRow(ui: Ui, isRich: boolean, c: PaneChannel, onWatch: () => void, onMute: () => void) {
+  const { Box, Text } = ui
+  const star = c.isWatched
+    ? sourceButton(ui, isRich, 'watch-' + c.id, iconSource('star', 16, STAR_FILL, STAR_FILL), '取消星标 ' + c.label, '★', onWatch)
+    : iconButton(ui, isRich, 'watch-' + c.id, 'star', '加星标 ' + c.label, '☆', onWatch)
+  const bell = c.isMuted
+    ? iconButton(ui, isRich, 'mute-' + c.id, 'bellOff', '取消静音 ' + c.label, '已静音', onMute)
+    : iconButton(ui, isRich, 'mute-' + c.id, 'bell', '静音 ' + c.label, '静音', onMute)
+  return (
+    <Box key={'chan-' + c.id} flexDirection="row" alignItems="center" gap="xs">
+      <Box flexGrow={1} flexShrink={1} minWidth={0}>
+        <Text dimColor={c.isMuted} wrap="truncate-end">
+          {c.label + (c.isMuted ? '（已静音）' : '')}
+        </Text>
+      </Box>
+      {star}
+      {bell}
+    </Box>
+  )
+}
+
+// The status of the binding: a colored dot and a short line, for the band,
+// the pane header and the minimized pane.
+function statusOf(v: PaneView): { color: string; detail: string } {
+  if (OAUTH_ACTIVE.has(v.oauth.status)) return { color: 'warning', detail: '等待浏览器授权' }
+  if (v.bound) {
+    const who = '@' + v.bound.name
+    if (v.bound.authNotice) return { color: 'warning', detail: who + ' · 需要重新授权' }
+    return { color: 'success', detail: who + (v.bound.team ? ' · ' + v.bound.team : '') }
+  }
+  if (v.phase === 'connecting') return { color: 'inactive', detail: '正在读取绑定' }
+  if (v.phase === 'failed') return { color: 'error', detail: '连接失败' }
+  return { color: 'inactive', detail: '未绑定身份' }
+}
+
+function startsGroup(before: PaneMessage | undefined, current: PaneMessage) {
+  if (!before) return true
+  return before.authorId !== current.authorId || Number(current.ts) - Number(before.ts) > GROUP_SECONDS
+}
+
+function messageRow(ui: Ui, isRich: boolean, m: PaneMessage, before: PaneMessage | undefined, onThread: ((ts: string) => void) | null) {
+  const { Box, Text, Button } = ui
+  const isStart = startsGroup(before, m)
+  const head = isStart ? (
+    <Box flexDirection="row" gap="xs" alignItems="flex-end">
+      <Text weight="semibold">{m.author}</Text>
+      <Text size="caption" dimColor>{m.time}</Text>
+    </Box>
+  ) : null
+  if (!isRich || !('Svg' in ui)) {
+    return (
+      <Box key={'m-' + m.ts} flexDirection="column">
+        {head}
+        <Text wrap="wrap">{m.text}</Text>
+        {onThread && m.replies > 0 ? (
+          <Button key={'thread-' + m.ts} plain label={'↳ ' + m.replies + ' 条回复'} onPress={() => onThread(m.ts)} />
+        ) : null}
+      </Box>
+    )
+  }
+  const { Svg } = ui
+  return (
+    <Box key={'m-' + m.ts} flexDirection="row" alignItems="flex-start" gap="sm" marginTop={isStart && before ? 'sm' : 0}>
+      <Svg source={isStart ? avatarSource(m.author) : SPACER_SOURCE} alt={m.author} width={28} height={isStart ? 28 : 1} />
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+        {head}
+        <Text wrap="wrap">{m.text}</Text>
+        {onThread && m.replies > 0 ? (
+          // A row holder keeps the button, and its hover, to the icon and text.
+          <Box flexDirection="row">
+            <Button key={'thread-' + m.ts} plain label={m.replies + ' 条回复'} onPress={() => onThread(m.ts)}>
+              <Box key={'thread-face-' + m.ts} flexDirection="row" gap="xs" alignItems="center" paddingX="xs" paddingY="xs" hover={{ backgroundColor: HOVER_FILL }}>
+                <Svg source={iconSource('reply', 14)} alt="回复" width={14} height={14} />
+                <Text size="footnote" color="suggestion">{m.replies + ' 条回复'}</Text>
+              </Box>
+            </Button>
+          </Box>
+        ) : null}
+      </Box>
+    </Box>
+  )
+}
+
+function sectionTitle(ui: Ui, text: string) {
+  const { Text } = ui
+  return (
+    <Text size="footnote" weight="semibold" dimColor>
+      {text}
+    </Text>
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -797,53 +1193,61 @@ export const register: Register = (on) => {
     return closed
   })
 
-  // The row above the prompt: who this conversation is bound to, and a button
-  // that opens or hides the pane.
+  // The row above the prompt: a dot for the binding's state, who is bound
+  // (cut with an ellipsis when narrow), and an icon that opens or hides the pane.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const ui = $.ui.resolve(e)
+    const isRich = isRichSurface(e.surface)
+    const { Box, Text } = ui
     const v = await read($, view)
-    const line = bandLine(v)
+    const s = statusOf(v)
+    const toggle = v.isPaneOpen
+      ? iconButton(ui, isRich, 'slack-pane-hide', 'panelClose', '收起 Slack 面板', '收起', async () => {
+          // A plugin's own close does not reach its own ui.close hook.
+          await $.ui.close({ id: PANE }).catch(() => {})
+          await paneClosed($).catch(() => {})
+        })
+      : iconButton(ui, isRich, 'slack-pane-open', 'panelOpen', '打开 Slack 面板', '打开', () => {
+          void (openOnSession ? openOnSession() : openPane($))
+        })
     return (
-      <Box flexDirection="row" gap={1} alignItems="center">
-        <Text color={line.color} dimColor={line.isQuiet} wrap="truncate-end">
-          {line.text}
-        </Text>
-        {v.isPaneOpen ? (
-          <Button
-            key="slack-pane-hide"
-            plain
-            label="收起面板"
-            onPress={async () => {
-              // A plugin's own close does not reach its own ui.close hook.
-              await $.ui.close({ id: PANE }).catch(() => {})
-              await paneClosed($).catch(() => {})
-            }}
-          />
-        ) : (
-          <Button
-            key="slack-pane-open"
-            plain
-            label="打开 Slack 面板"
-            onPress={() => {
-              void (openOnSession ? openOnSession() : openPane($))
-            }}
-          />
-        )}
+      <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs">
+        <Text color={s.color}>●</Text>
+        <Text weight="semibold">Slack</Text>
+        <Box flexGrow={1} flexShrink={1} minWidth={0}>
+          <Text color={s.color === 'inactive' ? undefined : s.color} dimColor={s.color === 'inactive'} wrap="truncate-end" maxLines={1}>
+            {s.detail}
+          </Text>
+        </Box>
+        {toggle}
       </Box>
     )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const ui = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Select } = ui
+    const isRich = isRichSurface(e.surface)
+    const base = lookOf(ui, isRich)
+    // In a side seat the page fills the rows the pane gives, less one for
+    // rounding, so the reply field sits at the foot. Inline above the prompt
+    // the pane keeps to its content.
+    const bodyRows = e.props.scroll.bodyRows
+    const fillsSeat = base.isRich && (e.props.placement === 'dock' || e.props.placement === 'full')
+    const look: Look = fillsSeat && bodyRows >= 6 && bodyRows <= 400 ? { ...base, page: { minHeight: bodyRows - 1 } } : base
     const v = await read($, view)
+    const s = statusOf(v)
 
     // Minimized on the desktop app: one glance, no controls.
     if (e.props.placement === 'widget') {
       const latest = (v.threadTs ? v.threadMessages : v.messages).at(-1)
       return (
         <Box flexDirection="column">
-          <Text wrap="truncate-end">{bandLine(v).text}</Text>
+          <Box flexDirection="row" gap="xs">
+            <Text color={s.color}>●</Text>
+            <Text weight="semibold" wrap="truncate-end">{'Slack · ' + s.detail}</Text>
+          </Box>
           {latest ? <Text dimColor wrap="truncate-end">{latest.author + '：' + latest.text}</Text> : null}
         </Box>
       )
@@ -852,27 +1256,58 @@ export const register: Register = (on) => {
       void act($, work)
     }
 
+    // The header is a toolbar, not a message: a soft rounded bar with no
+    // avatar. Its title is where you are (the channel, or a switch among the
+    // channels when there are several); its small line is who you are, after
+    // a dot for the binding's state.
+    const current = v.channels.find((c) => c.id === v.channelId)
+    const isInChannel = Boolean(v.bound && v.stage === 'active' && current)
+    const kind = v.bound ? (v.bound.kind === 'bot' ? 'Bot' : '真人账号') + (v.bound.team ? ' · ' + v.bound.team : '') : ''
+    const title = isInChannel && current ? current.label : v.bound ? v.bound.name : 'Slack'
+    const caption = v.bound ? (isInChannel ? v.bound.name + ' · ' + kind : kind) : s.detail
+    const channelSwitch =
+      isInChannel && v.channels.length > 1 ? (
+        <Box flexDirection="row">
+          <Select
+            key="channel"
+            options={v.channels.map((c) => ({ value: c.id, label: c.unread ? c.label + ' · ' + c.unread : c.label }))}
+            value={v.channelId ?? undefined}
+            onSelect={(id) => {
+              void act($, () => selectChannel($, id))
+            }}
+          />
+        </Box>
+      ) : null
     const header = (
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
-        <Text weight="semibold" wrap="truncate-end">
-          {v.bound ? v.bound.label : 'Slack'}
-        </Text>
-        <Button key="refresh" plain label={v.busy ? '处理中' : '刷新'} onPress={press(() => refresh($))} />
+      <Box flexDirection="row" alignItems="center" gap="sm" {...look.bar}>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+          {channelSwitch ?? <Text weight="semibold" wrap="truncate-end">{title}</Text>}
+          <Box flexDirection="row" gap="xs" alignItems="center">
+            <Text size="caption" color={s.color}>●</Text>
+            <Box flexShrink={1} minWidth={0}>
+              <Text size="caption" dimColor wrap="truncate-end">{caption}</Text>
+            </Box>
+          </Box>
+        </Box>
+        {v.busy ? <Text size="caption" dimColor>同步中…</Text> : null}
+        {iconButton(ui, isRich, 'refresh', 'refresh', '刷新', '刷新', press(() => refresh($)))}
+        {v.bound ? iconButton(ui, isRich, 'settings', 'settings', '设置', '设置', press(() => showScreen($, 'settings'))) : null}
       </Box>
     )
 
-    const status = (
-      <Box flexDirection="column">
-        {v.error ? <Text color="error">{v.error}</Text> : null}
-        {v.notice ? <Text color="success">{v.notice}</Text> : null}
-      </Box>
-    )
+    const status =
+      v.error || v.notice ? (
+        <Box flexDirection="column">
+          {v.error ? <Text color="error">{'⚠ ' + v.error}</Text> : null}
+          {v.notice ? <Text color="success">{'✓ ' + v.notice}</Text> : null}
+        </Box>
+      ) : null
 
     if (v.phase === 'connecting' || v.phase === 'closed') {
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" gap={look.gap}>
           {header}
-          <Text dimColor>正在连接 Slack Sidebar...</Text>
+          <Text dimColor>正在连接 Slack Sidebar…</Text>
           {status}
         </Box>
       )
@@ -880,33 +1315,144 @@ export const register: Register = (on) => {
 
     if (v.phase === 'failed') {
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" gap={look.gap}>
           {header}
           {status}
-          <Button key="retry" label="重试" onPress={press(() => refresh($))} />
+          <Button key="retry" variant="primary" label="重试" onPress={press(() => refresh($))} />
         </Box>
       )
     }
 
     const isAuthorizing = OAUTH_ACTIVE.has(v.oauth.status)
     const waiting = isAuthorizing ? (
-      <Box flexDirection="column">
+      <Box flexDirection="column" {...look.card}>
         <Text>已在系统默认浏览器打开 Slack 授权页。授权完成后，这里会自动刷新。</Text>
-        {v.oauth.url ? (
-          <Button key="reopen" label="重新打开授权页" onPress={press(() => openUrl($, v.oauth.url))} />
-        ) : null}
-        <Button key="cancel" plain label="取消授权" onPress={press(() => cancelLogin($))} />
+        <Box flexDirection="row" gap="sm" flexWrap="wrap">
+          {v.oauth.url ? (
+            <Button key="reopen" label="重新打开授权页" onPress={press(() => openUrl($, v.oauth.url))} />
+          ) : null}
+          <Button key="cancel" plain dimColor label="取消授权" onPress={press(() => cancelLogin($))} />
+        </Box>
       </Box>
     ) : null
+
+    // The settings of the bound identity, in place of the conversation.
+    if (v.screen === 'settings' && v.bound) {
+      const me = v.bound
+      const st = v.settings
+      const save = (change: SettingsChange) => press(() => saveSettings($, change))
+      const field = (key: string, label: string, value: string, placeholder: string, apply: (text: string) => SettingsChange) => (
+        <Input
+          key={key + '-' + v.formKey}
+          label={label}
+          value={value}
+          placeholder={placeholder}
+          submitLabel="保存"
+          onSubmit={(text) => {
+            void act($, () => saveSettings($, apply(text)))
+          }}
+        />
+      )
+      const wakeOff = !st.wakeEnabled
+      return (
+        <Box flexDirection="column" gap={look.gap}>
+          <Box flexDirection="row" alignItems="center" gap="xs" {...look.bar}>
+            {iconButton(ui, isRich, 'settings-back', 'back', '返回', '返回', press(() => showScreen($, 'main')))}
+            <Text weight="semibold">设置</Text>
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              <Text size="caption" dimColor wrap="truncate-end">{me.label}</Text>
+            </Box>
+            {v.busy ? <Text size="caption" dimColor>保存中…</Text> : null}
+          </Box>
+          {status}
+
+          <Box flexDirection="column" {...look.card}>
+            {sectionTitle(ui, '频道')}
+            <Text size="caption" dimColor>☆ 星标：置顶并始终监听。静音：不再唤醒这个对话。</Text>
+            {v.channels.length === 0 ? <Text dimColor>还没有加入频道。</Text> : null}
+            {v.channels.map((c) =>
+              channelRow(
+                ui,
+                isRich,
+                c,
+                press(() => setChannelWatched($, c.id, !c.isWatched)),
+                press(() => setChannelMuted($, c.id, !c.isMuted)),
+              ),
+            )}
+          </Box>
+
+          <Box flexDirection="column" {...look.card}>
+            {sectionTitle(ui, '唤醒')}
+            {switchRow(ui, isRich, 'wake-enabled', '收到消息时唤醒这个对话', '关掉后只收消息，不提醒 Claude', st.wakeEnabled, save({ wakeup: { enabled: !st.wakeEnabled } }))}
+            <Select
+              key="listen-scope"
+              options={[
+                { value: 'all_joined', label: '监听全部已加入、未静音的频道' },
+                { value: 'active_only', label: '只监听当前频道和星标频道' },
+              ]}
+              value={st.listenScope}
+              onSelect={(scope) => {
+                void act($, () => saveSettings($, { listenScope: scope === 'active_only' ? 'active_only' : 'all_joined' }))
+              }}
+            />
+            {switchRow(ui, isRich, 'wake-mention', '被 @' + me.name + ' 时唤醒', '也匹配下面填的别名', st.onMention, save({ wakeup: { triggerOnMention: !st.onMention } }))}
+            {me.kind === 'user'
+              ? switchRow(ui, isRich, 'wake-dm', '收到私信时唤醒', '私信不用 @ 也会唤醒', st.onDirectMessage, save({ wakeup: { triggerOnDirectMessage: !st.onDirectMessage } }))
+              : null}
+            {switchRow(ui, isRich, 'wake-all', '频道里每条消息都唤醒', '多个 Bot 同在一个频道时不建议打开', st.onAllMessages, save({ wakeup: { triggerOnAllMessages: !st.onAllMessages } }))}
+            {wakeOff ? <Text size="caption" color="warning">唤醒已关闭，上面的规则暂时不生效。</Text> : null}
+          </Box>
+
+          <Box flexDirection="column" {...look.card}>
+            {sectionTitle(ui, '高级')}
+            {field('set-aliases', '@ 别名', st.aliases, '逗号分隔，例如 pm, 主控', (text) => ({ aliases: text.trim() }))}
+            {field('set-keywords', '触发关键词', st.keywords, '逗号分隔，留空表示不限', (text) => ({ wakeup: { triggerKeywords: text.trim() } }))}
+            {field('set-hops', '防互 @ 熔断跳数', String(st.maxHops), '0 到 100', (text) => ({ wakeup: { maxAutomatedHops: wholeIn(text, 0, 100) } }))}
+            {field('set-cooldown', '同频道冷却（秒）', String(st.cooldownSec), '0 到 3600', (text) => ({ wakeup: { cooldownSec: wholeIn(text, 0, 3600) } }))}
+            {field('set-poll', '消息轮询间隔（秒）', String(st.pollSec), '3 到 60，所有身份共用', (text) => ({ pollIntervalSec: wholeIn(text, 3, 60) }))}
+          </Box>
+
+          <Box flexDirection="column" {...look.card}>
+            {sectionTitle(ui, '身份')}
+            {v.isConfirmingUnbind ? (
+              <Box flexDirection="column" gap="xs">
+                <Text color="warning">{'解除后，这个对话不再收到 @' + me.name + ' 的消息和唤醒。'}</Text>
+                <Box flexDirection="row" gap="sm" flexWrap="wrap">
+                  <Button key="unbind-confirm" variant="primary" label="确认解除绑定" onPress={press(() => unbindIdentity($))} />
+                  <Button
+                    key="unbind-cancel"
+                    plain
+                    dimColor
+                    label="取消"
+                    onPress={press(() => patch($, (cur) => ({ ...cur, isConfirmingUnbind: false })).then(() => {}))}
+                  />
+                </Box>
+              </Box>
+            ) : (
+              <Box flexDirection="column" gap="xs">
+                <Text size="caption" dimColor>解除后可以重新选择或创建身份。身份本身不会被删除。</Text>
+                <Button
+                  key="unbind"
+                  label="解除绑定"
+                  onPress={press(() => patch($, (cur) => ({ ...cur, isConfirmingUnbind: true })).then(() => {}))}
+                />
+              </Box>
+            )}
+          </Box>
+        </Box>
+      )
+    }
 
     if (v.stage === 'unbound' || !v.bound) {
       const duplicate = v.duplicate
       const botSection = v.factory.isReady ? (
-        <Box flexDirection="column">
-          <Text weight="semibold">创建 Bot</Text>
-          <Box flexDirection="row" gap={1} alignItems="center">
-            <Text dimColor>{'已授权自动创建' + (v.factory.masked ? '（' + v.factory.masked + '）' : '')}</Text>
-            <Button key="factory-clear" plain label="更换" onPress={press(() => clearFactory($))} />
+        <Box flexDirection="column" {...look.card}>
+          {sectionTitle(ui, '创建 Bot')}
+          <Box flexDirection="row" gap="xs" alignItems="center">
+            <Text size="footnote" dimColor wrap="truncate-end">
+              {'已授权自动创建' + (v.factory.masked ? '（' + v.factory.masked + '）' : '')}
+            </Text>
+            <Button key="factory-clear" plain dimColor label="更换" onPress={press(() => clearFactory($))} />
           </Box>
           {v.factory.notice ? <Text color="warning">{v.factory.notice}</Text> : null}
           <Input
@@ -919,25 +1465,30 @@ export const register: Register = (on) => {
             }}
           />
           {duplicate ? (
-            <Box flexDirection="column">
+            <Box flexDirection="column" gap="xs">
               <Text>{'身份池里已有同名 Bot @' + duplicate.name + '。建议直接复用。'}</Text>
-              {duplicate.existing ? (
-                <Button
-                  key="dup-reuse"
-                  label={'绑定已有的 ' + duplicate.existing.label}
-                  onPress={press(() => bindIdentity($, duplicate.existing?.id || '', false))}
-                />
-              ) : null}
-              <Button key="dup-create" plain label="仍然新建" onPress={press(() => createBot($, duplicate.name, true))} />
+              <Box flexDirection="row" gap="sm" flexWrap="wrap">
+                {duplicate.existing ? (
+                  <Button
+                    key="dup-reuse"
+                    variant="primary"
+                    label={'绑定已有的 ' + duplicate.existing.label}
+                    onPress={press(() => bindIdentity($, duplicate.existing?.id || '', false))}
+                  />
+                ) : null}
+                <Button key="dup-create" plain dimColor label="仍然新建" onPress={press(() => createBot($, duplicate.name, true))} />
+              </Box>
             </Box>
           ) : null}
         </Box>
       ) : (
-        <Box flexDirection="column">
-          <Text weight="semibold">创建 Bot</Text>
-          <Text dimColor>第一次创建 Bot 时，需要授权一次 Slack 配置令牌。以后只填英文名就能创建。</Text>
+        <Box flexDirection="column" {...look.card}>
+          {sectionTitle(ui, '创建 Bot')}
+          <Text size="footnote" dimColor>第一次创建 Bot 时，需要授权一次 Slack 配置令牌。以后只填英文名就能创建。</Text>
           <Button key="factory-open" label="1. 打开 Slack 获取配置令牌" onPress={press(() => openUrl($, SLACK_APPS_URL))} />
-          <Text dimColor>在页面底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（xoxe-1- 开头）。</Text>
+          <Text size="footnote" dimColor>
+            在页面底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（xoxe-1- 开头）。
+          </Text>
           <Button key="factory-paste" variant="primary" label="2. 从剪贴板读取令牌" onPress={press(() => pasteToken($))} />
           <Input
             key={'factory-token-' + v.formKey}
@@ -947,40 +1498,47 @@ export const register: Register = (on) => {
               if (text.trim()) void act($, () => withFreshForm($, () => submitToken($, text)))
             }}
           />
-          <Text dimColor>令牌只交给本机的插件服务，不会发到对话里。粘贴到输入框时，令牌会显示在面板上。剪贴板里是 xoxb- 开头的 Bot Token 时，会直接绑定这个 Bot。</Text>
+          <Text size="caption" dimColor>
+            令牌只交给本机的插件服务，不会发到对话里。粘贴到输入框时，令牌会显示在面板上。剪贴板里是 xoxb- 开头的 Bot Token 时，会直接绑定这个 Bot。
+          </Text>
         </Box>
       )
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" gap={look.gap}>
           {header}
           {status}
-          <Text>这个对话还没有绑定 Slack 身份。</Text>
+          <Text dimColor>这个对话还没有绑定 Slack 身份。</Text>
           {waiting}
-          {v.identities.length > 0 ? <Text weight="semibold">已接入的身份</Text> : null}
-          {v.identities.map((identity) => (
-            <Box key={'row-' + identity.id} flexDirection="column">
-              <Button
-                key={'bind-' + identity.id}
-                label={identity.label + (identity.isInUseElsewhere ? '（其他会话在用）' : '')}
-                onPress={press(() => bindIdentity($, identity.id, false))}
-              />
-              {identity.authNotice ? <Text color="warning">{identity.authNotice}</Text> : null}
-              {identity.authNotice && identity.canReauth && !isAuthorizing ? (
-                <Button key={'reauth-' + identity.id} plain label="重新授权" onPress={press(() => reauthIdentity($, identity.id))} />
+          {v.identities.length > 0 ? (
+            <Box flexDirection="column" {...look.card}>
+              {sectionTitle(ui, '已接入的身份')}
+              {v.identities.map((identity) => (
+                <Box key={'row-' + identity.id} flexDirection="column">
+                  <Button
+                    key={'bind-' + identity.id}
+                    label={identity.label + (identity.isInUseElsewhere ? '（其他会话在用）' : '')}
+                    onPress={press(() => bindIdentity($, identity.id, false))}
+                  />
+                  {identity.authNotice ? (
+                    <Box flexDirection="row" gap="xs" alignItems="center">
+                      <Text size="footnote" color="warning">{identity.authNotice}</Text>
+                      {identity.canReauth && !isAuthorizing ? (
+                        <Button key={'reauth-' + identity.id} plain label="重新授权" onPress={press(() => reauthIdentity($, identity.id))} />
+                      ) : null}
+                    </Box>
+                  ) : null}
+                </Box>
+              ))}
+              {v.conflictId ? (
+                <Button key="takeover" label="仍然接管这个身份" onPress={press(() => bindIdentity($, v.conflictId || '', true))} />
               ) : null}
             </Box>
-          ))}
-          {v.conflictId ? (
-            <Button
-              key="takeover"
-              label="仍然接管这个身份"
-              onPress={press(() => bindIdentity($, v.conflictId || '', true))}
-            />
           ) : null}
           {isAuthorizing ? null : botSection}
           {isAuthorizing ? null : (
-            <Box flexDirection="column">
-              <Text weight="semibold">真人账号</Text>
+            <Box flexDirection="column" {...look.card}>
+              {sectionTitle(ui, '真人账号')}
+              <Text size="footnote" dimColor>真人账号还能读写私信和群聊。</Text>
               <Button key="login" label="用 Slack 账号登录" onPress={press(() => startLogin($))} />
             </Box>
           )}
@@ -990,10 +1548,10 @@ export const register: Register = (on) => {
 
     const bound = v.bound
     const reauthRow = bound.authNotice ? (
-      <Box flexDirection="column">
+      <Box flexDirection="column" {...look.card}>
         <Text color="warning">{bound.authNotice}</Text>
         {bound.canReauth && !isAuthorizing ? (
-          <Button key="reauth-bound" label="重新授权" onPress={press(() => reauthIdentity($, bound.id))} />
+          <Button key="reauth-bound" variant="primary" label="重新授权" onPress={press(() => reauthIdentity($, bound.id))} />
         ) : null}
       </Box>
     ) : null
@@ -1001,75 +1559,121 @@ export const register: Register = (on) => {
     if (v.stage === 'wait_channel' || v.channels.length === 0) {
       const publicChannels = v.publicChannels
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" gap={look.gap}>
           {header}
           {status}
           {waiting}
           {reauthRow}
-          <Text>{bound.label} 还没有加入任何频道。</Text>
-          {publicChannels === null ? (
-            <Button key="list-public" label="查看可加入的公开频道" onPress={press(() => loadPublicChannels($))} />
-          ) : publicChannels.length === 0 ? (
-            <Text dimColor>没有可加入的公开频道。</Text>
-          ) : (
-            <Text dimColor>选一个公开频道加入：</Text>
-          )}
-          {(publicChannels ?? []).map((c) => (
-            <Button key={'join-' + c.id} label={'加入 ' + c.label} onPress={press(() => joinChannel($, c.id))} />
-          ))}
-          {v.joinHint ? <Text color="warning">{v.joinHint}</Text> : null}
-          <Text dimColor>私有频道要先在 Slack 里邀请它，再点“刷新”。</Text>
+          <Box flexDirection="column" {...look.card}>
+            {sectionTitle(ui, '加入频道')}
+            <Text>{bound.label} 还没有加入任何频道。</Text>
+            {publicChannels === null ? (
+              <Button key="list-public" label="查看可加入的公开频道" onPress={press(() => loadPublicChannels($))} />
+            ) : publicChannels.length === 0 ? (
+              <Text dimColor>没有可加入的公开频道。</Text>
+            ) : (
+              <Text size="footnote" dimColor>选一个公开频道加入：</Text>
+            )}
+            {(publicChannels ?? []).map((c) => (
+              <Button key={'join-' + c.id} label={'加入 ' + c.label} onPress={press(() => joinChannel($, c.id))} />
+            ))}
+            {v.joinHint ? <Text color="warning">{v.joinHint}</Text> : null}
+            <Text size="caption" dimColor>私有频道要先在 Slack 里邀请它，再点刷新。</Text>
+          </Box>
         </Box>
       )
     }
 
     const channel = v.channels.find((c) => c.id === v.channelId)
-    const list = v.threadTs ? v.threadMessages : v.messages
+    // The reply field, framed as Claude's own prompt box: a rounded card as
+    // wide as the pane, the field and a small send arrow on top, and a quiet
+    // line under them naming where the message goes. The desktop draws a
+    // one-row field at a fixed width and a field of two rows or more as wide
+    // as its room, so the card's field takes two. The terminal keeps the bare
+    // one-row field.
+    const replyField = (placeholder: string, target: string) => {
+      const field = (
+        <Input
+          key={'reply-' + v.sent}
+          rows={isRich ? 2 : 1}
+          placeholder={placeholder}
+          submitLabel={isRich ? '↑' : '发送'}
+          onSubmit={(text) => {
+            const clean = text.trim()
+            if (clean) void act($, () => send($, clean))
+          }}
+        />
+      )
+      if (!isRich) return field
+      return (
+        <Box
+          flexDirection="column"
+          width="100%"
+          borderStyle="round"
+          borderColor={COMPOSER_BORDER}
+          paddingX="sm"
+          paddingY="xs"
+          gap="xs"
+        >
+          {field}
+          <Box flexDirection="row" justifyContent="space-between" gap="md">
+            <Text size="caption" dimColor wrap="truncate-end">{target}</Text>
+            <Text size="caption" dimColor>Enter 发送</Text>
+          </Box>
+        </Box>
+      )
+    }
+    // A thread opens as a framed layer in the channel's place: its parent, a
+    // count, the replies (the part that scrolls) and its own reply field.
+    if (v.threadTs) {
+      const parent = v.threadMessages.find((m) => m.ts === v.threadTs) ?? v.messages.find((m) => m.ts === v.threadTs)
+      const replies = v.threadMessages.filter((m) => m.ts !== v.threadTs)
+      return (
+        <Box flexDirection="column" gap={look.gap} {...look.page}>
+          {header}
+          {status}
+          {waiting}
+          {reauthRow}
+          <Box flexDirection="column" {...look.sheet}>
+            <Box flexDirection="row" alignItems="center" gap="xs">
+              <Text weight="semibold">Thread</Text>
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Text size="caption" dimColor wrap="truncate-end">{channel?.label || ''}</Text>
+              </Box>
+              {iconButton(ui, isRich, 'back', 'close', '关闭 Thread', '关闭', press(() => closeThread($)))}
+            </Box>
+            {parent ? messageRow(ui, isRich, parent, undefined, null) : null}
+            <Text size="caption" dimColor>{replies.length > 0 ? replies.length + ' 条回复' : '还没有回复'}</Text>
+            <Box flexDirection="column" overflowY="scroll">
+              {replies.map((m, index) => messageRow(ui, isRich, m, replies[index - 1], null))}
+            </Box>
+            {replyField('回复这个 Thread', 'Thread · ' + (channel?.label || ''))}
+          </Box>
+        </Box>
+      )
+    }
+
+    const list = v.messages
+    const onThread = (ts: string) => {
+      void act($, () => openThread($, ts))
+    }
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" gap={look.gap} {...look.page}>
         {header}
         {status}
         {waiting}
         {reauthRow}
-        <Select
-          key="channel"
-          options={v.channels.map((c) => ({ value: c.id, label: c.unread ? c.label + '（' + c.unread + '）' : c.label }))}
-          value={v.channelId ?? undefined}
-          onSelect={(id) => {
-            void act($, () => selectChannel($, id))
-          }}
-        />
-        {v.threadTs ? (
-          <Box flexDirection="row" gap={1} alignItems="center">
-            <Button key="back" plain label="返回频道" onPress={press(() => closeThread($))} />
-            <Text dimColor>Thread</Text>
+        {list.length === 0 ? (
+          <Box flexDirection="column" {...look.fill}>
+            <Text dimColor>{v.channelId ? '还没有消息。' : '请先选择一个频道。'}</Text>
           </Box>
-        ) : null}
-        {list.length === 0 ? <Text dimColor>{v.channelId ? '还没有消息。' : '请先选择一个频道。'}</Text> : null}
-        {list.map((m) => (
-          <Box key={'m-' + m.ts} flexDirection="column">
-            <Box flexDirection="row" gap={1}>
-              <Text weight="semibold">{m.author}</Text>
-              <Text dimColor>{m.time}</Text>
-            </Box>
-            <Text wrap="wrap">{m.text}</Text>
-            {!v.threadTs && m.replies > 0 ? (
-              <Button key={'thread-' + m.ts} plain label={m.replies + ' 条回复'} onPress={press(() => openThread($, m.ts))} />
-            ) : null}
+        ) : (
+          // The terminal keeps the reply field in place and scrolls this alone.
+          <Box flexDirection="column" overflowY="scroll" {...look.fill}>
+            {list.map((m, index) => messageRow(ui, isRich, m, list[index - 1], onThread))}
           </Box>
-        ))}
-        {v.channelId ? (
-          <Input
-            key={'reply-' + v.sent}
-            rows={3}
-            placeholder={v.threadTs ? '回复这个 Thread' : '发消息到 ' + (channel?.label || '频道')}
-            submitLabel="发送"
-            onSubmit={(text) => {
-              const clean = text.trim()
-              if (clean) void act($, () => send($, clean))
-            }}
-          />
-        ) : null}
+        )}
+        {v.channelId ? replyField('发消息到 ' + (channel?.label || '频道'), channel?.label || '') : null}
       </Box>
     )
   })
