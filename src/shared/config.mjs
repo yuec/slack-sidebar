@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getSafeTargetSummary, normalizeIdentityTarget } from '../hosts/index.mjs';
 import { getConfigPath, getDataDir, getDbPath } from './paths.mjs';
 
-export const DEFAULT_CONFIG = {
+const DEFAULT_CONFIG = {
   schemaVersion: 4,
   pollIntervalSec: 3,
 };
@@ -71,7 +71,7 @@ function sanitizeIdentitySlug(rawId) {
     .slice(0, 48);
 }
 
-export function makeIdentityId(kind = 'bot', preferredName = '', existingIds = []) {
+function makeIdentityId(kind = 'bot', preferredName = '', existingIds = []) {
   const prefix = kind === 'user' ? 'user' : 'bot';
   const existing = new Set(
     Array.from(existingIds || []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean)
@@ -177,7 +177,7 @@ function normalizeConfig(raw) {
   };
 }
 
-export function loadStoredConfig() {
+function loadStoredConfig() {
   const cfgPath = getConfigPath();
   if (!fs.existsSync(cfgPath)) {
     return normalizeConfig({});
@@ -504,7 +504,7 @@ export function saveConfig({ pollIntervalSec } = {}) {
   });
 }
 
-export function maskToken(token) {
+function maskToken(token) {
   if (!token || typeof token !== 'string') return '';
   const trimmed = token.trim();
   if (trimmed.length <= 10) return '••••';

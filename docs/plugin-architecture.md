@@ -1,6 +1,10 @@
 # Slack Sidebar 插件方案对比
 
-三个客户端使用独立的插件包。[构建脚本](../scripts/build-plugin.mjs) 只编译一次 MCP 服务和后台进程，把同一份程序、React 面板与 7 个技能复制到各包。各客户端独立管理凭证、会话绑定和进程。
+三个客户端使用独立的插件包。[构建脚本](../scripts/build-plugin.mjs) 只编译一次 MCP 服务和后台进程，把同一份程序、React 面板与 7 个技能复制到各包。Claude 包另带一个 Claude Code 原生面板。各客户端独立管理凭证、会话绑定和进程。
+
+![运行时架构](./images/architecture-runtime.svg)
+
+![打包与分发](./images/architecture-packaging.svg)
 
 安装与升级步骤见 [README](../README.md)。OpenAI 的原始规范见[插件架构](https://developers.openai.com/plugins/concepts/plugins)和[插件打包指南](https://developers.openai.com/plugins/build/plugins)。
 
@@ -30,7 +34,7 @@
 | 宿主 | 插件入口和运行模式 |
 | --- | --- |
 | ChatGPT 桌面版 / Codex | 已有[插件清单](../plugins/slack-sidebar/plugin.json)、[服务配置](../plugins/slack-sidebar/mcp.json)和 [Skill](../skills/slack-sidebar/SKILL.md)。对话侧栏使用 `thread` 入口，多个对话共用一个本机监听进程。[OpenAI 对话入口规范](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#thread-entrypoint) |
-| Claude Code | [本地市场](../plugins/claude/.claude-plugin/marketplace.json) 分发[插件](../plugins/claude/slack-sidebar/.claude-plugin/plugin.json)，[服务定义](../plugins/claude/slack-sidebar/.mcp.json) 使用 `${CLAUDE_PLUGIN_ROOT}`。MCP 进程内嵌轮询器，由进程锁协调接替。参见 [Claude Code 插件结构](https://code.claude.com/docs/en/plugins/manifest-reference) |
+| Claude Code | [本地市场](../plugins/claude/.claude-plugin/marketplace.json) 分发[插件](../plugins/claude/slack-sidebar/.claude-plugin/plugin.json)，[服务定义](../plugins/claude/slack-sidebar/.mcp.json) 使用 `${CLAUDE_PLUGIN_ROOT}`。MCP 进程内嵌轮询器，由进程锁协调接替。[hooks.json](../plugins/claude/slack-sidebar/hooks/hooks.json) 加载[原生面板](../plugins/claude/slack-sidebar/hooks/pane.tsx)，[状态契约](../plugins/claude/slack-sidebar/types/index.d.ts) 由清单的 `types` 字段声明。参见 [Claude Code 插件结构](https://code.claude.com/docs/en/plugins/manifest-reference) |
 | Claude Desktop 普通聊天 | [本机安装脚本](../scripts/claude-desktop.mjs) 复用 Claude 包内的 MCP、UI 和监听器，通过本机 stdio 启动。工具资源返回 `preferredDisplayMode: fullscreen`，由 Claude 打开[原生侧栏](https://claude.com/docs/connectors/building/mcp-apps/display-modes)。入口为当前对话中的工具调用 |
 | Antigravity Desktop | 保留根目录 [plugin.json](../plugin.json)、[mcp_config.json](../mcp_config.json)、[现有 Skill](../skills/slack-sidebar/SKILL.md) 和 [sidecar.json](../sidecars/realtime/sidecar.json)。沿用 `aux_pane` 入口，由宿主管理后台进程。参见 Google 的[插件规范](https://antigravity.google/docs/build-plugins/)、[面板入口](https://antigravity.google/docs/mcp-apps/)和[后台进程规范](https://antigravity.google/docs/sidecars/) |
 
@@ -38,7 +42,7 @@
 
 - **ChatGPT**　[会话上下文](../src/server/thread-context.mjs) 从每次调用的 `_meta.threadId` 选择身份。同一个桌面服务下的多个对话共享一个监听进程。短暂关闭所有面板后仍能同步，禁用插件或退出服务后停止。
 - **Claude Desktop**　Claude 没有公开聊天 ID。面板取[默认沙箱来源](https://claude.com/docs/connectors/building/mcp-apps/instance-supersession#channel-scope-and-uidomain)的摘要。服务端用它把每次打开生成的随机面板标识关联到对应会话。来源不可识别时仅恢复同一条工具结果。独立监听进程把离线事件留在本地收件箱，重新打开面板后可接收。
-- **Claude Code**　从 MCP 进程启动时的 [`CLAUDE_CODE_SESSION_ID`](https://code.claude.com/docs/en/env-vars) 读取会话。入口 Skill 把当前会话 ID 传给工具核对。若 `/clear` 后 ID 已变化，重新连接插件以取得新 ID。关闭最后一个 MCP 进程会停止内嵌轮询。只有支持 MCP Apps 的界面才能呈现 React 面板。
+- **Claude Code**　从 MCP 进程启动时的 [`CLAUDE_CODE_SESSION_ID`](https://code.claude.com/docs/en/env-vars) 读取会话。若 `/clear` 后 ID 已变化，重新连接插件以取得新 ID。关闭最后一个 MCP 进程会停止内嵌轮询。Code 标签页里的 MCP App 小组件不能调用工具，所以界面是[原生面板](../plugins/claude/slack-sidebar/hooks/pane.tsx)：输入框上方一行状态栏，加一个侧边面板。面板在会话开始时另起一个 MCP 服务子进程（`SLACK_SIDEBAR_POLL_MODE=disabled`），通过同一组 `app_*` 接口读写。会话已绑定时，面板关闭后子进程继续续租，唤醒以一轮新对话送入当前会话。插件从文件夹市场读取，改完代码后在会话里运行 `/reload-plugins` 即可加载。
 - **Antigravity**　原生面板继续用租约选择身份。持久绑定保存在身份配置里，原生 Sidecar 独立运行。安装包不包含本机身份数据。所有身份从各自客户端的授权流程创建。
 
 ## 维护共用技能

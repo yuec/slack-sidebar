@@ -124,24 +124,6 @@ export function normalizeIdentityTarget(rawTarget = {}, { defaultAdapter = '' } 
     extraArgs,
   };
 
-  if (typeof adapterObj?.normalizeOptions === 'function') {
-    const custom = adapterObj.normalizeOptions(src, canonical);
-    if (custom && typeof custom === 'object') {
-      return {
-        ...canonical,
-        ...custom,
-        adapter: adapterId,
-        sessionId: canonical.sessionId,
-        allowedTools: Array.isArray(custom.allowedTools)
-          ? [...custom.allowedTools]
-          : canonical.allowedTools,
-        extraArgs: Array.isArray(custom.extraArgs)
-          ? [...custom.extraArgs]
-          : canonical.extraArgs,
-      };
-    }
-  }
-
   return canonical;
 }
 
@@ -250,7 +232,7 @@ function finalizeTailBuffer(state) {
   return state.truncated ? `[truncated]\n${text}` : text;
 }
 
-export function execAdapterCommand(
+function execAdapterCommand(
   command,
   args = [],
   {

@@ -1,12 +1,87 @@
-# Slack Sidebar for ChatGPT Desktop, Claude Desktop & Antigravity
+# Slack Sidebar for ChatGPT, Claude & Antigravity
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 ![Version](https://img.shields.io/badge/version-4.2.1-4A154B)
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5.0-339933)
 
-**Slack Sidebar** 为 ChatGPT 桌面版、Claude Desktop 和 Antigravity 提供同一套 Slack 工具、React 面板与消息同步逻辑。三个客户端都支持按会话绑定 Bot，关闭面板后仍可同步。普通 Claude 聊天和 Claude Code 使用同一份安装包，各自保存凭证与会话绑定。
+**Slack Sidebar** 把 Slack 放进 AI 客户端的侧栏。它支持三类客户端，共四个入口：ChatGPT 桌面版（Codex）、Claude（Claude Code 和 Claude 桌面版的普通聊天）、Antigravity。四个入口用同一套 Slack 工具、技能和同步程序。每个对话可以绑定自己的 Bot 或真人账号。关闭面板后，后台继续同步，有人 @ 这个身份时会通知绑定的对话。
+
+各客户端分别保存自己的凭证和绑定。Claude Code 和 Claude 桌面聊天共用一个安装包，但数据目录分开。
 
 Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot 不申请一对一或多人私信的读取权限。已授权的 Bot 同样按频道范围运行，无需重新授权。真人账号仍可浏览、搜索和接收私信。
+
+## 三端一览
+
+### 入口和面板
+
+| 客户端 | 插件包 | 怎么打开面板 | 面板形式 |
+| --- | --- | --- | --- |
+| ChatGPT 桌面版 / Codex | [`plugins/slack-sidebar`](./plugins/slack-sidebar/plugin.json) | 对话右侧 **Show Tabs → Slack**，或让模型打开 | MCP App（React），`thread` 入口 |
+| Claude Code（终端和 Claude 桌面版的 Code 标签页） | [`plugins/claude/slack-sidebar`](./plugins/claude/slack-sidebar/.claude-plugin/plugin.json) | 点输入框上方 Slack 状态栏右侧的图标，或输入 `/slack-sidebar:slack-sidebar` | 原生面板（Claude Code mod） |
+| Claude 桌面版的普通聊天（macOS） | 复用 Claude 包，由 [安装脚本](./scripts/claude-desktop.mjs) 登记 | 让 Claude 调用 `open_slack_sidebar` | MCP App，侧栏或全屏 |
+| Antigravity | 构建生成 `plugins/antigravity/slack-sidebar`，源清单为 [`plugin.json`](./plugin.json) | 右侧边栏 **`+` → Slack**，或让 Agent 打开 | MCP App，`aux_pane` 入口 |
+
+### 会话、同步和通知
+
+| 客户端 | 怎么认出当前对话 | 后台同步 | 面板关闭后怎么通知 | 数据目录 |
+| --- | --- | --- | --- | --- |
+| ChatGPT / Codex | 每次调用带的 `_meta.threadId` | `managed`：桌面服务托管一个进程 | `codex exec --json resume`，对话忙时进 Codex 队列 | `~/.slack-sidebar/hosts/codex/` |
+| Claude Code | 启动 MCP 时的 `CLAUDE_CODE_SESSION_ID` | `embedded`：内嵌在 MCP 进程里 | 会话开着时直接作为一轮对话送入，会话关闭后用 `claude -p` | `~/.slack-sidebar/hosts/claude-code/` |
+| Claude 桌面聊天 | 面板沙箱来源的摘要 | `managed`：本地连接器托管 | 存进本机收件箱，面板重新打开后送达 | `~/.slack-sidebar/hosts/claude-desktop/` |
+| Antigravity | 面板租约和 `ANTIGRAVITY_CONVERSATION_ID` | `external`：宿主按 `sidecar.json` 启动 | `agentapi send-message` | `~/.slack-sidebar/hosts/antigravity/` |
+
+### 架构图
+
+四个入口各自启动同一份 MCP 服务。服务和后台轮询器共用本机数据。面板关闭时，轮询器通过宿主适配器调用宿主 CLI，把通知送进绑定的对话。
+
+![运行时架构](./docs/images/architecture-runtime.svg)
+
+一份源码由 `build-plugin.mjs` 打成三个插件包。Claude 桌面聊天不单独打包，安装脚本复用 Claude 包。
+
+![打包与分发](./docs/images/architecture-packaging.svg)
+
+更多细节见[三端架构](./docs/plugin-architecture.md)和[代码导读](./docs/code-map.md)。
+
+## 快速开始
+
+### 1. 准备
+
+- Node.js 22.5 或更高版本。程序使用 Node.js 内置的 `node:sqlite`。
+- 一个 Slack 工作区。创建 Bot 需要工作区允许安装应用。企业工作区首次可能要管理员批准。
+- 在仓库根目录构建插件：
+
+```sh
+npm ci
+npm run build:plugin
+```
+
+### 2. 安装到客户端
+
+按你用的客户端选一节：
+
+- [ChatGPT 桌面版 / Codex](#在-chatgpt-桌面版安装)
+- [Claude Code](#在-claude-code-安装)
+- [Claude 桌面版的普通聊天](#在-claude-desktop-的普通聊天中安装macos)
+- [Antigravity](#在-antigravity-安装和使用)
+
+### 3. 接入 Slack 身份（各端相同）
+
+第一次打开面板时，按面板提示选一条路径。凭证只交给本机的插件服务，不要粘贴到聊天里。
+
+| 路径 | 适合 | 步骤 |
+| --- | --- | --- |
+| 创建专用 Bot（推荐） | 给这个对话一个独立的 Bot | 1. 授权一次 Slack App 配置令牌：在 [api.slack.com/apps](https://api.slack.com/apps) 页面底部的 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（`xoxe-1-` 开头）。2. 填 Bot 英文名，创建后在系统默认浏览器里点 Allow。3. 选一个公开频道加入，或在 Slack 里用 `/invite @Bot名` 邀请它进私有频道 |
+| 使用已有 Bot | 工作区里已有 Bot Token | 提供 `xoxb-` 开头的 Bot Token，面板会直接绑定这个 Bot |
+| 真人账号登录 | 要读写私信和群聊 | 点“用 Slack 账号登录”，在浏览器里授权。授权页提示 `Invalid client_id` 时，见 [Fork / 自托管可选环境变量](#fork--自托管可选环境变量一般用户无需配置) |
+
+配置令牌只需要授权一次，以后创建 Bot 只填英文名。Claude Code 的面板从剪贴板读取令牌，令牌不会显示在面板上。
+
+### 4. 日常使用
+
+- 在面板里看频道、读 Thread、发消息和回复。
+- 有人 @ 绑定的身份时，通知会送进绑定的对话。是否回复 Slack 由你决定。
+- 在面板设置里调整频道星标和静音、监听范围和唤醒规则。也可以直接让模型改，例如“把 #random 静音”。
+- 更多操作见[日常使用指南](#日常使用指南)。
 
 ## 构建三个插件
 
@@ -56,6 +131,59 @@ codex plugin list --marketplace slack-sidebar-local
 
 如果 Show Tabs 提示 `unknown MCP server 'slack-sidebar'`，先在同一项目的新工作对话中打开 Slack。已经运行的旧对话可能仍使用安装前的工具列表。保存工作后完全退出并重新打开 ChatGPT 可让旧对话重新加载配置。无需添加第二份 MCP。
 
+## 在 Claude Code 安装
+
+适用于终端里的 Claude Code，也适用于 Claude 桌面版的 Code 标签页。在仓库根目录执行以下命令。终端里没有 `claude` 命令时，可以用 Claude 桌面版附带的可执行文件路径代替，或在 Code 标签页里让 Claude 执行。
+
+```sh
+npm run build:plugin
+claude plugin marketplace add "$PWD/plugins/claude" --scope user
+claude plugin install slack-sidebar@slack-sidebar-local --scope user
+claude plugin details slack-sidebar@slack-sidebar-local
+```
+
+安装后重启 Claude Code。Claude 桌面版要用 `Cmd+Q` 完全退出再打开。插件包含 MCP 服务、7 个技能和一个原生面板。
+
+> **版本要求**　原生面板在 Claude Code 2.1.345 上验证过。2.1.330 缺少面板用到的进程接口（`$.process.open`），面板无法正常工作。可以用 `claude --version` 查看版本。
+
+### 打开面板
+
+- **输入框上方的状态栏**　显示 Slack 绑定状态。圆点颜色：绿色表示已绑定，黄色表示等待浏览器授权或需要重新授权，灰色表示未绑定，红色表示连接失败。圆点后面是绑定的身份，太长时用省略号截断。点右侧图标打开或收起面板。
+- **命令**　输入 `/slack-sidebar:slack-sidebar`，或直接让 Claude 打开 Slack 侧栏。
+- Code 标签页里的 MCP App 小组件不能调用插件工具，所以 Claude Code 用原生面板代替 React 面板。终端版用文字控件显示同一个面板。
+
+### 面板里能做什么
+
+- **未绑定时**　选身份池里已有的身份，创建并授权 Bot，或用真人账号登录。见[接入 Slack 身份](#3-接入-slack-身份各端相同)。
+- **顶部工具条**　显示当前频道和绑定的身份。Bot 加入多个频道时，工具条上出现频道切换。右侧是刷新和设置图标。
+- **消息**　同一个人连续发的消息合在一组。点“N 条回复”打开 Thread 卡片，在卡片里回复，点右上角的关闭图标返回频道。
+- **输入框**　固定在面板底部，按 `Enter` 发送。
+- **设置**　点工具条的设置图标。可以给频道加星标或静音，调整唤醒开关、监听范围、@ 别名、触发关键词、熔断跳数、冷却时间和轮询间隔，也可以解除绑定。
+
+### 会话和后台
+
+- 绑定跟随 Claude Code 启动 MCP 时提供的 `CLAUDE_CODE_SESSION_ID`。若 `/clear` 后出现会话变更提示，重新连接该 MCP。
+- 会话已绑定身份时，关闭面板后仍在后台同步。有人 @ 这个身份时，通知作为一轮新对话送进当前会话。
+- 至少一个该插件的 MCP 服务在运行时，内嵌轮询器持续同步。此客户端单独使用 `~/.slack-sidebar/hosts/claude-code/`，不复制其他客户端的授权。
+
+### 升级和卸载
+
+插件从本地文件夹市场 `plugins/claude` 安装，运行时直接读取仓库里的 `plugins/claude/slack-sidebar`。更新代码后运行：
+
+```sh
+npm run build:plugin
+```
+
+然后在 Claude Code 的输入框里发送 `/reload-plugins`，不需要重启。卸载：
+
+```sh
+claude plugin uninstall slack-sidebar@slack-sidebar-local --scope user
+```
+
+卸载会保留 `~/.slack-sidebar/hosts/claude-code/` 里的授权和绑定。
+
+[Claude 插件清单](./plugins/claude/slack-sidebar/.claude-plugin/plugin.json) · [Claude 本地插件市场](./plugins/claude/.claude-plugin/marketplace.json) · [原生面板源码](./plugins/claude/slack-sidebar/hooks/pane.tsx)
+
 ## 在 Claude Desktop 的普通聊天中安装（macOS）
 
 在仓库根目录运行以下命令，再完全退出并重新启动 Claude Desktop。
@@ -80,74 +208,6 @@ node src/cli/index.mjs doctor --host codex
 ```
 
 `last panel bootstrap` 记录最近一次面板请求的版本、服务进程、显示模式和会话范围。它不能证明面板仍然可见。`lock` 和 `heartbeat` 用来确认监听进程是否运行。未授权时显示 `idle_no_identity`。
-
-## 在 Claude Code 安装
-
-在同一仓库根目录执行。使用 Claude 桌面版附带的 Claude Code 时，可将命令中的 `claude` 替换为该可执行文件的路径。
-
-```sh
-claude plugin marketplace add "$PWD/plugins/claude" --scope user
-claude plugin install slack-sidebar@slack-sidebar-local --scope user
-claude plugin details slack-sidebar@slack-sidebar-local
-claude mcp get plugin:slack-sidebar:slack-sidebar
-```
-
-- 输入 `/slack-sidebar`，从菜单中选 `/slack-sidebar:slack-sidebar`，Claude 会调用 `open_slack_sidebar` 打开侧栏。该技能预先允许这个工具，不需要确认权限。也可以让 Claude 检查当前 Slack 身份。支持 MCP Apps 的视图可以渲染面板。纯文本终端可调用工具或技能。本步骤安装 Claude Code 的 7 个技能和 MCP。普通聊天按上节单独注册。
-- Claude Code 启动 MCP 时提供的 `CLAUDE_CODE_SESSION_ID` 用于绑定和恢复会话。若 `/clear` 后出现会话变更提示，重新连接该 MCP。缺少会话标识时请手动选择身份。
-- 至少一个该插件的 MCP 服务在运行时，内嵌轮询器持续同步。最后一个服务退出后同步停止。此客户端单独使用 `~/.slack-sidebar/hosts/claude-code/`，无需复制其他客户端的授权。
-
-[Claude 插件清单](./plugins/claude/slack-sidebar/.claude-plugin/plugin.json) · [Claude 本地插件市场](./plugins/claude/.claude-plugin/marketplace.json)
-
----
-
-## 核心特性
-
-- **零配置 PKCE 浏览器一键登录**
-  - 插件内置已激活 Public Distribution 的公共纯用户 Slack App（`Client ID: 12783570504215.12800166108594`，无 Client Secret），采用标准 RFC-7636 PKCE（`S256`）授权流。
-  - 点击登录后，通过零服务端状态的 GitHub Pages 回调页（https://yuec.github.io/slack-sidebar/oauth-callback.html）安全跳转回本机 `127.0.0.1` 回环端口完成换票，Token 全程仅保存在本机。
-- **12 小时令牌静默续期 + 纯用户 3 秒同步**
-  - 内置跨进程 SQLite 事务锁（`oauth_refresh_lock`），Sidecar 与 MCP Server 并发请求时安全完成单次 Refresh Token 轮换（Access Token 约 12 小时过期前自动静默刷新；Refresh Token 有效期 30 天，到期后侧边栏直接提示一键重新登录）。
-  - 纯用户身份轮询同步（默认 **3 秒**），完整覆盖公共频道、私密群组与全部私信，不依赖 Bot 入群。
-- **完整侧边栏 Slack 交互体验**
-  - **频道与私信列表**：支持关键词筛选、未读数角标与星标置顶（Watched）。
-  - **Thread 线程面板**：点击回复计数即可打开 Thread 面板独立加载与回复讨论串。
-  - **`@` 智能补全与原生通知**：输入 `@` 弹出工作区成员与 `@here` / `@channel` 候选，发送时自动解析为 Slack 原生 `<@USER_ID>` / `<!here>` / `<!channel>`，同时保护代码块与邮箱地址不被误替换。
-  - **消息引用（主消息 & Thread）**：悬停消息点击 **「引用」**，会在输入框上方显示引用预览条，发送时自动格式化为 Slack 引用块（`> *作者*：...`）。
-  - **本人消息撤回**：悬停自己发送的消息点击 **「撤回」** -> 内联 **「确认撤回?」**（3.5 秒自动复位），确认后调用 Slack `chat.delete` 删除并同步清理本地缓存。
-  - **输入法组合态防误触**：内置 `compositionstart` / `compositionend` 与 `isComposing` / `keyCode === 229` 防护，修复切换中英文或输入法候选上屏时按 `Enter` 误发送的问题。
-- **与 Antigravity Agent 深度协同**
-  - **一键上下文传递**：工具栏 **「附带」** 与 **「问 Agent」** 可快速将当前频道或 Thread 会话送入左侧对话。
-  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线时使用 `app.sendMessage`，离线时由 Sidecar 调用 `agentapi send-message` 通知绑定的对话。收到通知后是否向 Slack 发消息由用户决定。
-
----
-
-## 架构与 OAuth PKCE 安全流程
-
-### 运行架构
-
-```text
-ChatGPT thread / global ─┐
-Claude Code MCP Apps ────┼── React UI + Skills ── MCP Server ── Slack API
-Antigravity aux_pane ────┘                            │
-                                             每个宿主独立的 SQLite
-                                                      │
-                     managed / embedded / Sidecar ── 同步与唤醒
-```
-
-### 一键 PKCE 授权时序
-
-```text
-1. 用户点击「使用 Slack 一键登录」
-   -> 本机启动临时回环监听 127.0.0.1:<port>/oauth/callback (默认 29481，冲突自动顺延)
-   -> 生成随机 code_verifier + S256 code_challenge，打开 Slack 授权页
-2. 用户在浏览器确认授权
-   -> Slack 重定向到 https://yuec.github.io/slack-sidebar/oauth-callback.html?code=...&state=...
-3. 静态回调页从 state 提取端口并立即跳转回 http://127.0.0.1:<port>/oauth/callback
-   -> 本机校验 state 与 code_verifier，直接向 Slack oauth.v2.access 换取 xoxe.xoxp- 与 Refresh Token
-   -> 令牌以 0600 权限写入当前宿主独立目录 ~/.slack-sidebar/hosts/<host>/config.json，立即开始同步
-```
-
----
 
 ## 在 Antigravity 安装和使用
 
@@ -178,6 +238,48 @@ node src/cli/index.mjs doctor --host antigravity
 5. 授权成功后，侧栏自动绑定身份并同步已加入的频道。Bot 还没有加入频道时，按面板提示选择公开频道或从 Slack 中邀请它加入私有频道。
 
 > **关于 Refresh Token 生命周期**：Slack 对开启 PKCE 的公开应用默认启用 Token Rotation（Access Token 约 12 小时自动无感刷新，Refresh Token 最长 30 天有效）。若连续超过 30 天未使用导致凭证失效，侧边栏账号卡片会弹出提示，点击一次 **「切换 / 重新登录」** 即可恢复。
+
+---
+
+## 核心特性
+
+- **零配置 PKCE 浏览器一键登录**
+  - 插件内置已激活 Public Distribution 的公共纯用户 Slack App（`Client ID: 12783570504215.12800166108594`，无 Client Secret），采用标准 RFC-7636 PKCE（`S256`）授权流。
+  - 点击登录后，通过零服务端状态的 GitHub Pages 回调页（https://yuec.github.io/slack-sidebar/oauth-callback.html）安全跳转回本机 `127.0.0.1` 回环端口完成换票，Token 全程仅保存在本机。
+- **令牌静默续期和 3 秒同步**
+  - 内置跨进程 SQLite 事务锁（`oauth_refresh_lock`），Sidecar 与 MCP Server 并发请求时安全完成单次 Refresh Token 轮换（Access Token 约 12 小时过期前自动静默刷新；Refresh Token 有效期 30 天，到期后侧边栏直接提示一键重新登录）。
+  - 轮询默认每 **3 秒** 一轮，可设为 3 到 60 秒。Bot 默认监听所有已加入且未静音的频道，真人账号默认只监听当前频道和星标频道。私信只对真人账号开放。
+- **完整侧边栏 Slack 交互体验**
+  - **频道与私信列表**：支持关键词筛选、未读数角标与星标置顶（Watched）。
+  - **Thread 线程面板**：点击回复计数即可打开 Thread 面板独立加载与回复讨论串。
+  - **`@` 智能补全与原生通知**：输入 `@` 弹出工作区成员与 `@here` / `@channel` 候选，发送时自动解析为 Slack 原生 `<@USER_ID>` / `<!here>` / `<!channel>`，同时保护代码块与邮箱地址不被误替换。
+  - **消息引用（主消息 & Thread）**：悬停消息点击 **「引用」**，会在输入框上方显示引用预览条，发送时自动格式化为 Slack 引用块（`> *作者*：...`）。
+  - **本人消息撤回**：悬停自己发送的消息点击 **「撤回」** -> 内联 **「确认撤回?」**（3.5 秒自动复位），确认后调用 Slack `chat.delete` 删除并同步清理本地缓存。
+  - **输入法组合态防误触**：内置 `compositionstart` / `compositionend` 与 `isComposing` / `keyCode === 229` 防护，修复切换中英文或输入法候选上屏时按 `Enter` 误发送的问题。
+- **与 Antigravity Agent 深度协同**
+  - **一键上下文传递**：工具栏 **「附带」** 与 **「问 Agent」** 可快速将当前频道或 Thread 会话送入左侧对话。
+  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线时使用 `app.sendMessage`，离线时由 Sidecar 调用 `agentapi send-message` 通知绑定的对话。收到通知后是否向 Slack 发消息由用户决定。
+
+---
+
+## 架构与 OAuth PKCE 安全流程
+
+### 运行架构
+
+见上文[架构图](#架构图)。四个入口启动同一份 MCP 服务，后台轮询器按宿主以 `managed`、`embedded` 或 `external` 方式运行，各宿主的数据目录互相独立。
+
+### 一键 PKCE 授权时序
+
+```text
+1. 用户点击「使用 Slack 一键登录」
+   -> 本机启动临时回环监听 127.0.0.1:<port>/oauth/callback (默认 29481，冲突自动顺延)
+   -> 生成随机 code_verifier + S256 code_challenge，打开 Slack 授权页
+2. 用户在浏览器确认授权
+   -> Slack 重定向到 https://yuec.github.io/slack-sidebar/oauth-callback.html?code=...&state=...
+3. 静态回调页从 state 提取端口并立即跳转回 http://127.0.0.1:<port>/oauth/callback
+   -> 本机校验 state 与 code_verifier，直接向 Slack oauth.v2.access 换取 xoxe.xoxp- 与 Refresh Token
+   -> 令牌以 0600 权限写入当前宿主独立目录 ~/.slack-sidebar/hosts/<host>/config.json，立即开始同步
+```
 
 ---
 
@@ -254,7 +356,7 @@ node src/cli/index.mjs doctor --host antigravity
 
 ## 数据存储与安全说明
 
-- **客户端独立隔离**　每个宿主使用独立数据目录 `~/.slack-sidebar/hosts/<host>/` 和运行锁。Claude 默认内嵌轮询，ChatGPT 使用托管进程，Antigravity 由宿主启动 Sidecar。可通过 `SLACK_SIDEBAR_DATA_DIR` 和 `SLACK_SIDEBAR_RUNTIME_DIR` 自定义目录。目录权限为 `0700`，凭证文件权限为 `0600`。
+- **客户端独立隔离**　每个宿主使用独立数据目录 `~/.slack-sidebar/hosts/<host>/` 和运行锁。Claude Code 内嵌轮询，ChatGPT 和 Claude 桌面聊天使用托管进程，Antigravity 由宿主启动 Sidecar。可通过 `SLACK_SIDEBAR_DATA_DIR` 和 `SLACK_SIDEBAR_RUNTIME_DIR` 自定义目录。目录权限为 `0700`，凭证文件权限为 `0600`。
 - **零 Client Secret 设计**：公开 PKCE App 无 Client Secret；GitHub Pages 静态回调页 `docs/oauth-callback.html` 不接触任何 Token，仅将一次性 `code` 与 `state` 转发回本机 `127.0.0.1`。
 - **零明文泄漏给模型**：`accessToken` 与 `refreshToken` 永远不会暴露给任何模型工具；`slack_get_config`、`slack_sidecar_status` 与 `slack://config` 仅返回掩码与状态标识。
 
@@ -268,7 +370,7 @@ node src/cli/index.mjs doctor --host antigravity
 slack-sidebar/
 ├── .agents/plugins/marketplace.json # ChatGPT 本地插件市场
 ├── plugins/slack-sidebar/           # ChatGPT 插件清单、MCP 启动定义和技能
-├── plugins/claude/                  # Claude 本地插件市场和插件
+├── plugins/claude/                  # Claude 本地插件市场和插件（hooks/pane.tsx 是 Claude Code 原生面板）
 ├── plugins/antigravity/             # 构建生成的原生插件
 ├── skills/                          # 三端共用的 7 个技能及展示信息
 ├── plugin.json                      # Antigravity 插件元信息
@@ -278,6 +380,7 @@ slack-sidebar/
 ├── vite.config.ts                   # Vite + Tailwind CSS v4 IIFE 构建配置
 ├── tsconfig.json                    # 前端 TypeScript 严格类型检查配置
 ├── docs/oauth-callback.html         # GitHub Pages 静态 HTTPS OAuth 回调转发页
+├── docs/images/                     # 架构图（运行时、打包与分发）
 ├── slack-app-manifest.yaml          # 参考 Public PKCE Slack App Manifest 模板
 ├── assets/logo.svg                  # 插件图标
 ├── rules/AGENTS.md                  # 常驻唤醒处理规范（避免在聊天中重复灌水提示词）
@@ -310,7 +413,16 @@ npm test
 npm run test:plugin
 ```
 
-更新已安装版本时运行 `npm run build:plugin`，通过对应客户端更新插件，并重开面板。若旧 MCP 进程仍在运行，刷新 MCP 或重启客户端以加载新版服务。
+更新已安装版本时先运行 `npm run build:plugin`，再按客户端加载新版：
+
+| 客户端 | 加载新版 |
+| --- | --- |
+| ChatGPT / Codex | 重新执行 `codex plugin add slack-sidebar@slack-sidebar-local`，重开面板 |
+| Claude Code | 在输入框发送 `/reload-plugins` |
+| Claude 桌面聊天 | 重新运行 `npm run install:claude-desktop`，再重启 Claude |
+| Antigravity | 重新运行 `npm run install:antigravity` |
+
+若旧 MCP 进程仍在运行，刷新 MCP 或重启客户端。
 
 ---
 

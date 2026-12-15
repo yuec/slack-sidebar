@@ -79,7 +79,7 @@ export async function slackCall(
   throw new Error(`Slack rate limit exhausted on ${method}`);
 }
 
-export async function runWithIdentityToken(db, identity, fn) {
+async function runWithIdentityToken(db, identity, fn) {
   let active = identity;
   if (!active || !active.accessToken) {
     throw new Error('请先为该身份配置 Slack 授权凭证');
@@ -119,7 +119,7 @@ export async function runWithIdentityToken(db, identity, fn) {
   }
 }
 
-export async function authTest(token) {
+async function authTest(token) {
   if (!token) return null;
   return slackCall('auth.test', token, {}, { httpMethod: 'POST' });
 }
@@ -154,29 +154,6 @@ function normalizeSlackUser(u) {
   };
 }
 
-function updateSelfIdentityIfMatched(db, record) {
-  const currentSelf = db.getKv('self_identity', null);
-  const hb = db.getKv('sidecar_heartbeat', null);
-  const targetId = currentSelf?.userId || hb?.selfUserId || '';
-  if (!targetId || targetId !== record.id) return false;
-  const nextSelf = {
-    userId: record.id,
-    name: record.name || currentSelf?.name || '',
-    displayName: record.display_name || record.name || '',
-    realName: record.real_name || '',
-  };
-  if (
-    !currentSelf ||
-    currentSelf.name !== nextSelf.name ||
-    currentSelf.displayName !== nextSelf.displayName ||
-    currentSelf.realName !== nextSelf.realName
-  ) {
-    db.setKv('self_identity', nextSelf);
-    return true;
-  }
-  return false;
-}
-
 export function buildKnownMentionUsers(db, cfg) {
   const cached = db ? db.listUsers({ includeBots: true }) : [];
   const byId = new Map();
@@ -202,7 +179,7 @@ export function buildKnownMentionUsers(db, cfg) {
   return Array.from(byId.values());
 }
 
-export function buildMentionDisplayMap(db, cfg) {
+function buildMentionDisplayMap(db, cfg) {
   const map = db ? db.getUserDisplayMap() : new Map();
   for (const ident of cfg?.identities || []) {
     if (!ident || !ident.userId) continue;
@@ -213,7 +190,7 @@ export function buildMentionDisplayMap(db, cfg) {
   return map;
 }
 
-export async function resolveUserInfo(db, token, userId, { forceRefresh = false, timeoutMs = 8000 } = {}) {
+async function resolveUserInfo(db, token, userId, { forceRefresh = false, timeoutMs = 8000 } = {}) {
   if (!userId) return { id: '', name: 'Unknown', display_name: 'Unknown', real_name: '', is_bot: false };
   const cached = db.getUser(userId);
   if (!forceRefresh && cached && Date.now() - cached.updated_at < 15 * 60 * 1000) {
@@ -237,7 +214,6 @@ export async function resolveUserInfo(db, token, userId, { forceRefresh = false,
         },
       ]);
     }
-    updateSelfIdentityIfMatched(db, record);
     return record;
   } catch {
     return cached || { id: userId, name: userId, display_name: userId, real_name: '', is_bot: false };
@@ -268,7 +244,6 @@ async function syncWorkspaceUsersWithToken(db, token, { maxPages = 5 } = {}) {
           newDisplayName: record.display_name,
         });
       }
-      updateSelfIdentityIfMatched(db, record);
     }
     cursor = res.response_metadata?.next_cursor || '';
     if (!cursor) break;

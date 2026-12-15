@@ -1815,8 +1815,6 @@ registerTool(
     description: 'Internal UI bootstrap state for Slack Sidebar.',
     inputSchema: {
       paneId: z.string().optional(),
-      identityId: z.string().optional(),
-      conversationId: z.string().optional(),
       refresh: z.boolean().optional(),
       displayMode: z.enum(['inline', 'fullscreen', 'pip']).optional(),
     },
@@ -1836,16 +1834,9 @@ registerTool(
       });
     }
 
-    let targetIdentityId = currentThread()
-      ? threadIdentity(cfg)?.id || null
-      : args.identityId ? String(args.identityId).trim().toLowerCase() : null;
-    if (!currentThread() && !targetIdentityId && args.conversationId) {
-      const matched = (cfg.identities || []).find(
-        (i) => i.target.sessionId === String(args.conversationId).trim()
-      );
-      if (matched) targetIdentityId = matched.id;
-    }
-    if (!currentThread() && !targetIdentityId && paneId) {
+    // A thread's own binding first; without a thread, the identity this pane leases.
+    let targetIdentityId = currentThread() ? threadIdentity(cfg)?.id || null : null;
+    if (!currentThread() && paneId) {
       const existingLease = db.findIdentityLeaseByPane(paneId, { ttlMs: LEASE_TTL_MS });
       if (existingLease) targetIdentityId = existingLease.identity_id;
     }
@@ -2018,7 +2009,6 @@ registerTool(
     description: 'Generate a copyable Slack Bot App YAML manifest and creation URL.',
     inputSchema: {
       name: z.string().optional(),
-      includeOAuthRedirect: z.boolean().optional(),
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -2026,10 +2016,11 @@ registerTool(
   },
   async (args = {}) => {
     const botName = String(args.name || '').trim() || 'Slack Agent';
+    // A manifest made by hand is installed from Slack's own page: no redirect.
     const manifestOpts = {
       name: botName,
       displayName: botName,
-      includeOAuthRedirect: Boolean(args.includeOAuthRedirect),
+      includeOAuthRedirect: false,
     };
     const yaml = formatBotManifestYaml(manifestOpts);
     const createAppUrl = buildCreateBotAppUrl(manifestOpts);
@@ -2039,7 +2030,6 @@ registerTool(
         name: botName,
         yaml,
         createAppUrl,
-        createAppFallbackUrl: 'https://api.slack.com/apps?new_app=1',
       },
     };
   }
@@ -2129,7 +2119,6 @@ registerTool(
       content: [{ type: 'text', text: `added:${identity.id}` }],
       structuredContent: {
         ...state,
-        addedIdentityId: identity.id,
         handshakePrompt,
       },
     };
@@ -2159,21 +2148,6 @@ registerTool(
   {
     title: 'App Start Human User PKCE Login',
     description: 'Start local loopback PKCE OAuth 2.0 flow for a human Slack account.',
-    inputSchema: {
-      paneId: z.string().optional(),
-    },
-    _meta: {
-      ui: { visibility: ['app'] },
-    },
-  },
-  startUserOAuthHandler
-);
-
-registerTool(
-  'app_start_oauth',
-  {
-    title: 'App Start Slack PKCE Login (Compat)',
-    description: 'Alias of app_start_user_oauth for PKCE human user login.',
     inputSchema: {
       paneId: z.string().optional(),
     },
@@ -2257,7 +2231,6 @@ registerTool(
     inputSchema: {
       paneId: z.string(),
       name: z.string().min(1),
-      displayName: z.string().optional(),
       allowDuplicate: z.boolean().optional(),
     },
     _meta: {
@@ -2267,22 +2240,14 @@ registerTool(
   async (args) => {
     const db = getDb();
     const botName = String(args.name || '').trim().replace(/^@+/, '');
-    const displayName = String(args.displayName || botName).trim().replace(/^@+/, '');
+    // The Bot's display name is its name.
+    const displayName = botName;
     const nameCheck = validateNewBotEnglishName(botName);
     if (!nameCheck.ok) {
       return {
         isError: true,
         content: [{ type: 'text', text: nameCheck.error }],
       };
-    }
-    if (args.displayName !== undefined) {
-      const displayCheck = validateNewBotEnglishName(displayName);
-      if (!displayCheck.ok) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: displayCheck.error }],
-        };
-      }
     }
     const normalizeBotNameKey = (value) =>
       String(value || '')
@@ -2293,7 +2258,7 @@ registerTool(
     if (args.allowDuplicate !== true) {
       const cfg = loadConfig();
       const targetKeys = new Set(
-        [normalizeBotNameKey(botName), normalizeBotNameKey(displayName)].filter(Boolean)
+        [normalizeBotNameKey(botName)].filter(Boolean)
       );
       const duplicate = cfg.identities.find((item) => {
         if (item.kind !== 'bot') return false;
@@ -2702,7 +2667,6 @@ registerTool(
           structuredContent: {
             joined: false,
             missingScope: true,
-            neededScope: 'channels:join',
             inviteCommand: `/invite @${handleOrName}`,
             apiError: res.message,
           },
@@ -2745,7 +2709,6 @@ registerTool(
         structuredContent: {
           ...state,
           joined: true,
-          joinedChannelId: args.channelId,
         },
       };
     } catch (err) {
@@ -3176,7 +3139,6 @@ registerTool(
     return {
       content: [{ type: 'text', text: `deleted:${args.ts}` }],
       structuredContent: {
-        deleted: result.deleted,
         messages: db.listMessages(args.channelId, { limit: 60 }),
         threadMessages:
           args.threadTs && args.threadTs !== args.ts

@@ -59,7 +59,7 @@ export function hasPersistedState(dir) {
   }
 }
 
-export function ensureDir(dir) {
+function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
@@ -115,7 +115,7 @@ export function getDataDir(opts = {}) {
   return ensureDir(getDataDirResolution(opts).dir);
 }
 
-export function getRuntimeDir(opts = {}) {
+function getRuntimeDir(opts = {}) {
   return ensureDir(getRuntimeDirResolution(opts).dir);
 }
 

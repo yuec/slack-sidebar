@@ -72,13 +72,6 @@ export function formatTs(ts?: string): string {
   });
 }
 
-export function channelGlyph(kind?: string): string {
-  if (kind === 'im') return '@';
-  if (kind === 'mpim') return '◈';
-  if (kind === 'private_channel') return '●';
-  return '#';
-}
-
 export function displayChannelTitle(ch?: SlackChannel | null): string {
   if (!ch) return '未选择频道';
   if (ch.kind === 'im') return String(ch.name || '').replace(/^DM:\s*/i, '');
@@ -124,7 +117,7 @@ export function isOwnMessage(m: SlackMessage | null | undefined, selfIdentity: S
         (selfIdentity.botId && m.user_id === selfIdentity.botId)
     );
   }
-  return m.source === 'sent';
+  return false;
 }
 
 export function quotePreviewSnippet(text?: string): string {

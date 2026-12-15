@@ -581,7 +581,6 @@ test('Username rename propagates to cached message authors, thread @mentions, DM
       { id: 'U_RENAME', name: 'oldhandle', display_name: 'OldName', is_bot: false },
       { id: 'U_OTHER', name: 'andy', display_name: 'Andy', is_bot: false },
     ]);
-    db.setKv('self_identity', { userId: 'U_RENAME', name: 'oldhandle', displayName: 'OldName', realName: 'OldName' });
 
     db.upsertChannels([
       { id: 'C_DEV', name: 'dev-channel', kind: 'public_channel', last_ts: '500.002' },
@@ -623,9 +622,6 @@ test('Username rename propagates to cached message authors, thread @mentions, DM
 
     const dm = db.getChannel('D_RENAME');
     assert.equal(dm.name, 'DM: NewName');
-
-    const selfId = db.getKv('self_identity');
-    assert.equal(selfId.displayName, 'NewName');
 
     // Also verify reconcileAllCachedUserNames heals any stale text when users table is already ahead
     db.raw.prepare('UPDATE messages SET text = ? WHERE channel_id = ? AND ts = ?').run('@StaleName check this thread', 'C_DEV', '500.002');
@@ -1400,7 +1396,7 @@ test('PKCE OAuth flow, rotating token auto-refresh with SQLite lock, token_expir
     fs.rmSync(tmpRefresh, { recursive: true, force: true });
   }
 
-  // 3. MCP zero-arg app_start_oauth + app_sign_out clears both tokens cleanly without leaks
+  // 3. MCP zero-arg app_start_user_oauth, then removing the identity clears both tokens without leaks
   const tmpData = makeTempDir('slack-sidebar-v200-auth-');
   process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
   upsertIdentityConfig({
@@ -1424,7 +1420,7 @@ test('PKCE OAuth flow, rotating token auto-refresh with SQLite lock, token_expir
     });
     rpc.notify('notifications/initialized', {});
 
-    const startRes = await rpc.request('tools/call', { name: 'app_start_oauth', arguments: {} });
+    const startRes = await rpc.request('tools/call', { name: 'app_start_user_oauth', arguments: {} });
     const startUrl = new URL(startRes.structuredContent.oauthStatus.authorizeUrl);
     assert.equal(startUrl.searchParams.get('client_id'), PUBLIC_SLACK_CLIENT_ID);
     assert.ok(startUrl.searchParams.get('code_challenge'));
@@ -2738,7 +2734,7 @@ test('MCP stdio end-to-end: unbound fresh start, exclusive slack_bind_conversati
     const openFresh = await rpc.request('tools/call', { name: 'open_slack_sidebar', arguments: {} });
     assert.equal(openFresh.structuredContent.stage, 'unbound');
 
-    // 2. app_get_bot_manifest returns YAML, prefilled manifest_json deep-link, and fallback createAppUrl
+    // 2. app_get_bot_manifest returns YAML and a prefilled manifest_json deep-link
     const manifestRes = await rpc.request('tools/call', {
       name: 'app_get_bot_manifest',
       arguments: { name: 'Agile PM' },
@@ -2752,10 +2748,6 @@ test('MCP stdio end-to-end: unbound fresh start, exclusive slack_bind_conversati
     assert.equal(decodedManifest.display_information?.name, 'Agile PM');
     assert.equal(decodedManifest.features?.bot_user?.display_name, 'Agile PM');
     assert.ok(decodedManifest.oauth_config?.scopes?.bot?.includes('chat:write'));
-    assert.equal(
-      manifestRes.structuredContent.createAppFallbackUrl,
-      'https://api.slack.com/apps?new_app=1'
-    );
 
     // 3. Seed two identities, test slack_list_identities, app_bind_pane_identity handshakePrompt, and exclusive slack_bind_conversation
     upsertIdentityConfig({
@@ -4106,7 +4098,7 @@ test('Thread OAuth scopes callbacks, recovery, leases and explicit takeover to t
     assert.doesNotMatch(JSON.stringify(first), /test-secret/);
     assert.equal(fs.readdirSync(dir).some((f) => f.startsWith('pending-bot-')), false);
     const identityId = first.boundIdentity.id;
-    const restore = await call('A', 'app_get_bootstrap', { paneId: 'remount', conversationId: 'B' });
+    const restore = await call('A', 'app_get_bootstrap', { paneId: 'remount' });
     assert.equal(restore.structuredContent.boundIdentity.id, identityId);
     assert.equal(restore.structuredContent.activeChannel.id, 'CAlpha');
     assert.equal((await call('B', 'open_slack_sidebar')).structuredContent.boundIdentity.name, 'Beta');

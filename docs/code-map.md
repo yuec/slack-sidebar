@@ -11,11 +11,12 @@
 | 增改技能、检查模型工具覆盖率 | [共用技能](../skills/) 和 [技能清单](../src/shared/skills.mjs) | [覆盖检查](../scripts/check-skills.mjs) 读取各宿主 MCP 工具，见[技能维护说明](./plugin-architecture.md#维护共用技能) |
 | 打开侧栏、调用工具 | [MCP Server](../src/server/mcp-server.mjs) 的 `main`、`open_slack_sidebar` | `buildUiState` 组装数据，`registerResource` 提供前端页面 |
 | 渲染侧栏、响应交互 | [main.tsx](../src/ui/main.tsx) → [App.tsx](../src/ui/App.tsx) | `callAppTool` 发请求，`mergePayload` 合并返回值，字段见 [types.ts](../src/ui/types.ts) |
+| Claude Code 原生面板 | [pane.tsx](../plugins/claude/slack-sidebar/hooks/pane.tsx) 的 `register` | `session.start` 读绑定，`callTool` 经子进程调用 `app_*`，`applyPayload` 写入 `view` 状态，`ui.render` 画状态栏（`AbovePrompt`）和面板（`Pane`） |
 | 同步消息、唤醒 Agent | [realtime-sidecar.mjs](../src/sidecar/realtime-sidecar.mjs) 的 `startRealtimePoller` | `pollTick` → `evaluateAndEnqueueIdentityInbox` → `dispatchOfflineInboxItems` |
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
 | 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 选择适配器，具体适配器构造命令、解析结果 |
 
-MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 29 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-desktop`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。普通 Claude 聊天不注册手动指定会话的 `slack_bind_conversation` 或缺少会话上下文的 `slack://` 资源。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
+MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-desktop`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。普通 Claude 聊天不注册手动指定会话的 `slack_bind_conversation` 或缺少会话上下文的 `slack://` 资源。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 
 ### 谁负责轮询
 
@@ -23,7 +24,7 @@ MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模�
 | --- | --- | --- |
 | [Antigravity](../src/hosts/antigravity.mjs) | [mcp_config.json](../mcp_config.json) 指定 `external`，由 [sidecar.json](../sidecars/realtime/sidecar.json) 启动独立进程 | `agentapi send-message`，依赖已绑定的对话 ID |
 | [Claude Desktop](../src/hosts/claude-desktop.mjs) | `managed`，本地连接器托管独立进程 | 待投递事件以 `pending_pane` 状态等候，不调用 Claude Code |
-| [Claude Code](../src/hosts/claude-code.mjs) | `embedded`，MCP Server 内启动轮询器 | `claude -p`，可从返回的 JSON 记录会话 ID |
+| [Claude Code](../src/hosts/claude-code.mjs) | `embedded`，MCP Server 内启动轮询器 | 会话已绑定时由原生面板认领，作为一轮新对话送入。会话关闭后用 `claude -p --resume`，可从返回的 JSON 记录会话 ID |
 | [ChatGPT 桌面版 / Codex](../src/hosts/codex.mjs) | `managed`，桌面服务存活期间共享一个独立进程 | `codex exec --json resume` 使用绑定线程的工作目录。已有进程占用线程时通过 [Codex 队列](../src/hosts/codex-thread.mjs) 投递并核对回执 |
 
 三种启动方式共用 `startRealtimePoller`。同一运行目录通过 `sidecar.lock` 协调轮询进程。后台投递给宿主 CLI 时，`dispatchToHostTarget` 给子进程设置 `SLACK_SIDEBAR_DISPATCH=1` 及 `SLACK_SIDEBAR_POLL_MODE=disabled`，避免嵌套启动轮询器。
@@ -34,7 +35,7 @@ MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模�
 
 [Claude Desktop 安装脚本](../scripts/claude-desktop.mjs) 只登记本机 MCP。普通聊天的 `open_slack_sidebar` 只返回随机 `slackViewId`。面板首次 `app_get_bootstrap` 用默认沙箱来源的 SHA-256 摘要确定所属对话。服务端在本机保存映射，后续调用复用该标识，切换对话不会覆盖全局状态。缺少可识别的沙箱时，绑定仅跟随该条消息。诊断中的 `scope=view` 表示按视图绑定，`scope=conversation` 表示按 Claude 聊天绑定。
 
-Claude Code 中的快捷入口是 `/slack-sidebar:slack-sidebar`，即共享的 [slack-sidebar 技能](../skills/slack-sidebar/SKILL.md)。它的 `allowed-tools` 预先允许 Claude 插件的 `open_slack_sidebar`，所以打开侧栏不弹权限确认。侧栏仍由模型的工具调用打开。其他宿主不使用这个字段。
+Claude Code 的界面是插件自带的[原生面板](../plugins/claude/slack-sidebar/hooks/pane.tsx)，由 [hooks.json](../plugins/claude/slack-sidebar/hooks/hooks.json) 加载。输入框上方的状态栏显示绑定状态，右侧图标打开或收起面板。快捷入口 `/slack-sidebar:slack-sidebar` 即共享的 [slack-sidebar 技能](../skills/slack-sidebar/SKILL.md)。它的 `allowed-tools` 预先允许 Claude 插件的 `open_slack_sidebar`，面板的 `tool.call` 钩子在这个工具返回后打开面板。其他宿主不使用这个字段。面板自己起一个关闭轮询的 MCP 子进程，和模型用的 MCP 服务共用数据目录。它在 `deliverWakeups` 里依次调用 `app_claim_inbox_wakeup`、`$.prompt.submit` 和 `app_finish_inbox_wakeup`。
 
 [thread-context.mjs](../src/server/thread-context.mjs) 读取 ChatGPT 每次调用的 `_meta.threadId` 或 Claude Code 启动进程时提供的 `CLAUDE_CODE_SESSION_ID`，按宿主与会话隔离 OAuth，回调使用发起授权时的对话。空参数打开面板和 `app_get_bootstrap` 都优先查找该对话的绑定。没有 thread ID 时沿用原来的手动选择和临时租约。
 

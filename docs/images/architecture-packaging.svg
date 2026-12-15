@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 572" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <title>Slack Sidebar 打包与分发</title>
+  <desc>一份源码由一个构建脚本打成三个插件包。Claude 桌面聊天不单独打包，安装脚本复用 Claude 包。</desc>
+  <!-- 边表
+       共享程序 -> 构建脚本 : 打包
+       React 面板 -> 构建脚本 : 复制
+       7 个技能 -> 构建脚本 : 复制
+       Antigravity 专用文件 -> 构建脚本 : 复制
+       构建脚本 -> ChatGPT/Codex 插件包
+       构建脚本 -> Claude Code 插件包
+       构建脚本 -> Antigravity 插件包
+       Claude Code 插件包 -> Claude 桌面聊天安装脚本 : 复用
+  -->
+  <rect x="0" y="0" width="960" height="572" fill="#F3F5F7"/>
+  <defs>
+    <marker id="pk-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5B6B7A"/></marker>
+  </defs>
+
+  <!-- inputs to the build -->
+  <path d="M260 72 L316 192" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M260 160 L316 200" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M260 248 L316 208" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M260 336 L316 216" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+
+  <!-- build to packages -->
+  <path d="M548 192 L604 72" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M548 204 H604" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M548 216 L604 336" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+
+  <!-- the Claude package feeds the Claude Desktop chat install -->
+  <path d="M932 204 H948 V468 H932" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <text x="940" y="416" text-anchor="end" font-size="14" fill="#5B6B7A">复用</text>
+
+  <!-- inputs -->
+  <rect x="28" y="40" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="144" y="68" text-anchor="middle" font-size="16" fill="#14202B">共享程序 src/</text>
+  <text x="144" y="90" text-anchor="middle" font-size="14" fill="#5B6B7A">esbuild 打成两个入口</text>
+
+  <rect x="28" y="128" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="144" y="156" text-anchor="middle" font-size="16" fill="#14202B">React 面板</text>
+  <text x="144" y="178" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">dist/app.html</text>
+
+  <rect x="28" y="216" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="144" y="244" text-anchor="middle" font-size="16" fill="#14202B">7 个共享技能 skills/</text>
+  <text x="144" y="266" text-anchor="middle" font-size="14" fill="#5B6B7A">三端用同一份</text>
+
+  <rect x="28" y="304" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="144" y="332" text-anchor="middle" font-size="16" fill="#14202B">Antigravity 专用文件</text>
+  <text x="144" y="354" text-anchor="middle" font-size="14" fill="#5B6B7A">Sidecar 配置 · 规则 · 生命周期</text>
+
+  <!-- build -->
+  <rect x="316" y="172" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="432" y="200" text-anchor="middle" font-size="15" fill="#14202B" font-family="Monaco, Menlo, monospace">build-plugin.mjs</text>
+  <text x="432" y="222" text-anchor="middle" font-size="14" fill="#5B6B7A">打包 · 校验 · 查技能覆盖</text>
+
+  <!-- packages -->
+  <rect x="604" y="40" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="768" y="68" text-anchor="middle" font-size="15" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/slack-sidebar</text>
+  <text x="768" y="90" text-anchor="middle" font-size="14" fill="#5B6B7A">ChatGPT / Codex 插件包</text>
+
+  <rect x="604" y="172" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="768" y="200" text-anchor="middle" font-size="15" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/claude/slack-sidebar</text>
+  <text x="768" y="222" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude Code 插件包 + 原生 mod 面板</text>
+
+  <rect x="604" y="304" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="768" y="332" text-anchor="middle" font-size="15" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/antigravity/slack-sidebar</text>
+  <text x="768" y="354" text-anchor="middle" font-size="14" fill="#5B6B7A">Antigravity 插件包 + Sidecar</text>
+
+  <rect x="604" y="436" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="768" y="464" text-anchor="middle" font-size="15" fill="#14202B" font-family="Monaco, Menlo, monospace">scripts/claude-desktop.mjs</text>
+  <text x="768" y="486" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude 桌面聊天：登记本机 MCP</text>
+
+  <!-- legend -->
+  <rect x="28" y="532" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="60" y="545" font-size="14" fill="#5B6B7A">仓库里的源码和构建脚本</text>
+  <rect x="268" y="532" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="300" y="545" font-size="14" fill="#5B6B7A">交给宿主安装的插件包和安装脚本</text>
+</svg>

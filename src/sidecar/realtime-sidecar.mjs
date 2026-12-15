@@ -991,7 +991,7 @@ export function startRealtimePoller({
   };
 }
 
-export async function runRealtimeSidecar({
+async function runRealtimeSidecar({
   source = 'sidecar',
   hostId = getActiveHostId(),
   ownerPid = 0,

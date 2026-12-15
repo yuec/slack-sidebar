@@ -49,7 +49,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function getOAuthClientConfig() {
+function getOAuthClientConfig() {
   return {
     clientId: process.env.SLACK_OAUTH_CLIENT_ID?.trim() || PUBLIC_SLACK_CLIENT_ID,
     redirectUri: process.env.SLACK_OAUTH_REDIRECT_URI?.trim() || PUBLIC_OAUTH_REDIRECT_URI,
@@ -251,7 +251,7 @@ export function buildSlackAuthorizeUrl({
   return url.toString();
 }
 
-export async function exchangeSlackOAuthCode({
+async function exchangeSlackOAuthCode({
   clientId,
   clientSecret = '',
   code,

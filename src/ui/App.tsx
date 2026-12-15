@@ -1128,7 +1128,7 @@ export function App() {
       try {
         const res = await callAppTool(
           'app_get_bot_manifest',
-          { name, includeOAuthRedirect: false },
+          { name },
           { applyPayload: false }
         );
         if (res?.yaml && res?.createAppUrl) {

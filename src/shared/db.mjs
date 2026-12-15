@@ -222,7 +222,7 @@ function wrapDb(db) {
       text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
       reply_count = MAX(messages.reply_count, excluded.reply_count),
       reactions_json = CASE WHEN excluded.reactions_json != '[]' THEN excluded.reactions_json ELSE messages.reactions_json END,
-      source = CASE WHEN messages.source IN ('sent', 'agent_sent', 'ui_sent', 'bot_sent') THEN messages.source ELSE excluded.source END,
+      source = CASE WHEN messages.source IN ('agent_sent', 'ui_sent') THEN messages.source ELSE excluded.source END,
       raw_json = COALESCE(excluded.raw_json, messages.raw_json)
   `);
 
@@ -1478,7 +1478,6 @@ function wrapDb(db) {
       const rawBotId = raw?.bot_id ? String(raw.bot_id) : '';
       const isAuto =
         row.source === 'agent_sent' ||
-        row.source === 'bot_sent' ||
         Boolean(rawBotId) ||
         raw?.subtype === 'bot_message' ||
         Boolean(row.user_is_bot) ||

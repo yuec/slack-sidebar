@@ -41,13 +41,13 @@ export function isMessageFromIdentity(identity, msg) {
   return false;
 }
 
-export function isAutomatedMessage(
+function isAutomatedMessage(
   msg,
   { automatedUserIds = new Set(), automatedBotIds = new Set() } = {}
 ) {
   if (!msg) return false;
   if (msg.source === 'ui_sent') return false;
-  if (msg.source === 'agent_sent' || msg.source === 'bot_sent') return true;
+  if (msg.source === 'agent_sent') return true;
   const senderId = String(msg.user_id || '').trim();
   if (senderId && automatedUserIds.has(senderId)) return true;
   const raw = parseRawJsonSafe(msg.raw_json);

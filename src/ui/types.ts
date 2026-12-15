@@ -342,7 +342,6 @@ export interface UiPayload {
   rateLimited?: boolean;
   synced?: boolean;
   seq?: number;
-  deleted?: boolean;
   claimed?: boolean;
   bound?: boolean;
   duplicate?: boolean;
@@ -358,9 +357,7 @@ export interface UiPayload {
   publicChannels?: PublicChannelOption[];
   publicChannelsError?: string;
   joined?: boolean;
-  joinedChannelId?: string;
   missingScope?: boolean;
-  neededScope?: string;
   inviteCommand?: string;
   usedSlackApi?: boolean;
   apiError?: string;
