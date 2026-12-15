@@ -9,8 +9,8 @@
 | 要追踪的行为 | 从这里开始 | 下一步 |
 | --- | --- | --- |
 | 增改技能、检查模型工具覆盖率 | [共用技能](../skills/) 和 [技能清单](../src/shared/skills.mjs) | [覆盖检查](../scripts/check-skills.mjs) 读取各宿主 MCP 工具，见[技能维护说明](./plugin-architecture.md#维护共用技能) |
-| 打开侧栏、调用工具 | [mcp-server.mjs](../src/server/mcp-server.mjs) 按顺序加载[资源](../src/server/resources.mjs)和 [tools/](../src/server/tools/) 下的 7 个领域模块，再启动 stdio 和轮询器 | 工具通过 [context.mjs](../src/server/context.mjs) 的 `registerTool` 注册。`open_slack_sidebar` 在 [tools/sidebar.mjs](../src/server/tools/sidebar.mjs)，面板初始状态由 [state.mjs](../src/server/state.mjs) 的 `buildUiState` 组装 |
-| 面板协议 | [panel.mjs](../src/protocol/panel.mjs) | 用 zod 定义服务端返回给面板的每个字段。React 面板的类型从这里推导。测试设置 `SLACK_SIDEBAR_CHECK_PROTOCOL=1`，`registerTool` 会严格校验每个面板结果，多出或写错的字段都会让测试失败 |
+| 打开侧栏、调用工具 | [mcp-server.mjs](../src/server/mcp-server.mjs) 按顺序加载[资源](../src/server/resources.mjs)和 [tools/](../src/server/tools/) 下的 7 个领域模块，再启动 stdio 和轮询器 | 工具通过 [register-tool.mjs](../src/server/register-tool.mjs) 的 `registerTool` 注册。`open_slack_sidebar` 在 [tools/sidebar.mjs](../src/server/tools/sidebar.mjs)，面板初始状态由 [state.mjs](../src/server/state.mjs) 的 `buildUiState` 组装 |
+| 面板协议 | [panel.mjs](../src/protocol/panel.mjs) | 用 zod 定义服务端返回给面板的每个字段。`npm run gen:protocol` 据此和服务端的 `tools/list` 生成 [protocol.d.ts](../src/client/protocol.d.ts)，两个面板的类型都从这里来。[panel-client.ts](../src/client/panel-client.ts) 提供带类型的调用签名和共用的辅助函数，构建时复制进 Claude 包给原生面板用。测试设置 `SLACK_SIDEBAR_CHECK_PROTOCOL=1`，`registerTool` 会严格校验每个面板结果，多出或写错的字段都会让测试失败 |
 | 渲染侧栏、响应交互 | [main.tsx](../src/ui/main.tsx) → [App.tsx](../src/ui/App.tsx) | `callAppTool` 发请求，`mergePayload` 合并返回值，字段类型见 [types.ts](../src/ui/types.ts)，由面板协议推导 |
 | Claude Code 原生面板 | [pane.tsx](../plugins/claude/slack-sidebar/hooks/pane.tsx) 的 `register` | `session.start` 读绑定，`callTool` 经子进程调用 `app_*`，`applyPayload` 写入 `view` 状态，`ui.render` 画状态栏（`AbovePrompt`）和面板（`Pane`） |
 | 同步消息、唤醒 Agent | [realtime-sidecar.mjs](../src/sidecar/realtime-sidecar.mjs) 的 `startRealtimePoller` | `pollTick` → `evaluateAndEnqueueIdentityInbox` → `dispatchOfflineInboxItems` |
@@ -141,4 +141,5 @@ npm test
 - [插件集成测试](../test/codex-plugin.test.mjs) 通过真实 Codex app-server 验证插件安装、工具与 UI 资源发现、两个对话分别授权、切回后恢复以及禁用停机。
 - [MCP 测试](../test/smoke.test.mjs) 验证并发授权、取消与重试、绑定接管、跨对话误操作保护，以及所有 stdio 客户端退出后的消息同步。
 - [桌面插件测试](../test/desktop-plugin.test.mjs) 验证三个分发包的一致性、Claude 双会话隔离和重连、Antigravity 原生入口与外部轮询器，并调用可用的 Claude Code 和 Antigravity CLI 执行隔离安装。
+- [原生面板测试](../test/mod/pane.test.tsx) 用 `npm run test:mod` 在 Claude Code 的模组测试器里运行，覆盖绑定、读写、Thread、创建和授权 Bot、设置页、状态栏和布局。
 - 上述测试均使用隔离数据目录。[模拟 Slack 服务](../test/fixtures/thread-slack.mjs) 在本机生成授权结果和测试消息，不需要真实令牌。

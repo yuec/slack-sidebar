@@ -4,7 +4,8 @@ import { deliversInBackgroundWhenBound } from '../../hosts/index.mjs';
 import { getIdentityById, loadConfig } from '../../shared/config.mjs';
 import { inboxKinds } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
-import { LEASE_TTL_MS, registerTool } from '../context.mjs';
+import { LEASE_TTL_MS } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import { visibleInbox } from '../state.mjs';
 
 registerTool(

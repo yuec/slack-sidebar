@@ -15,5 +15,6 @@ config.json
 /plugins/claude/slack-sidebar/assets/
 /plugins/claude/slack-sidebar/src/
 /plugins/claude/slack-sidebar/LICENSE
+/plugins/claude/slack-sidebar/client/
 /plugins/antigravity/
 /plugins/**/slack-sidebar/skills/

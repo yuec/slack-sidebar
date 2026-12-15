@@ -52,6 +52,7 @@ import type {
   SlackUser,
   UiPayload,
 } from './types';
+import { isOAuthPending, type PanelCall } from '../client/panel-client';
 
 const CLIENT_UI_VERSION = __SLACK_SIDEBAR_UI_VERSION__;
 
@@ -259,15 +260,13 @@ export function App() {
     };
   }, []);
 
-  const callAppTool = useCallback(
-    async (
-      name: string,
-      args: Record<string, unknown> = {},
-      { applyPayload = true }: { applyPayload?: boolean } = {}
-    ): Promise<UiPayload | undefined> => {
+  // Tool names and arguments are checked against the server's tool list
+  // (src/client/protocol.d.ts).
+  const callAppTool: PanelCall<{ applyPayload?: boolean }> = useCallback(
+    async (name, args, { applyPayload = true } = {}) => {
       const currentApp = appRef.current;
       if (!currentApp) throw new Error('尚未连接到 Slack Sidebar MCP Server');
-      const payload = { ...args };
+      const payload: Record<string, unknown> = { ...args };
       if (name === 'app_get_bootstrap') {
         const mode = currentApp.getHostContext()?.displayMode;
         if (mode) payload.displayMode = mode;
@@ -557,7 +556,7 @@ export function App() {
   }, [callAppTool, maybeSendHandshake, mergePayload, paneId, showToast, stopOAuthPolling]);
 
   useEffect(() => {
-    if ((oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') &&
+    if (isOAuthPending(oauthStatus?.status) &&
         oauthPollTimerRef.current === null) startOAuthPolling();
   }, [oauthStatus?.status, startOAuthPolling]);
 
@@ -920,11 +919,12 @@ export function App() {
   const deleteMessageItem = useCallback(
     async (m: SlackMessage) => {
       const identId = boundIdentityIdRef.current;
-      if (!identId) return;
+      const channelId = m.channel_id || activeChannelRef.current?.id;
+      if (!identId || !channelId) return;
       try {
         await callAppTool('app_delete_message', {
           identityId: identId,
-          channelId: m.channel_id || activeChannelRef.current?.id,
+          channelId,
           ts: m.ts,
           threadTs: activeThreadTsRef.current || null,
         });
@@ -1362,7 +1362,7 @@ export function App() {
   const openSettings = useCallback(() => {
     setCapsOpen(false);
     setSettingsOpen(true);
-    if (oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') {
+    if (isOAuthPending(oauthStatus?.status)) {
       startOAuthPolling();
     }
   }, [oauthStatus?.status, startOAuthPolling]);

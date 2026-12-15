@@ -16,9 +16,9 @@ import {
   ACTIVE_POLL_MODE,
   CAPABILITIES_CATALOG,
   getScopedHostAdapters,
-  registerTool,
   threadTarget,
 } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import {
   buildRuntimeIdentities,
   buildUiState,

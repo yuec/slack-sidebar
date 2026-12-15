@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { skillFiles } from '../src/shared/skills.mjs';
 import { checkSkills } from './check-skills.mjs';
+import { renderProtocolTypes } from './gen-protocol-types.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const json = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
@@ -41,10 +42,18 @@ const nativeOnly = ['plugin.json', 'mcp_config.json', 'sidecars/realtime/sidecar
   'src/hosts/antigravity-lifecycle.mjs', 'rules/AGENTS.md'];
 const layouts = new Map([
   [codex, ['plugin.json', 'mcp.json']],
-  // The mod draws the Code tab's Slack pane: see hooks/pane.tsx.
-  [claude, ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts']],
+  // The mod draws the Code tab's Slack pane: see hooks/pane.tsx. It imports the
+  // shared panel client, copied in from src/client below.
+  [claude, ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts',
+    'client/panel-client.ts', 'client/protocol.d.ts']],
   [agy, nativeOnly],
 ]);
+
+// The panels' protocol types must match the protocol and the server's tools.
+assert.equal(fs.readFileSync(path.join(root, 'src/client/protocol.d.ts'), 'utf8'), await renderProtocolTypes(),
+  'src/client/protocol.d.ts is out of date: run npm run gen:protocol');
+const copies = new Map([[claude, [['src/client/panel-client.ts', 'client/panel-client.ts'],
+  ['src/client/protocol.d.ts', 'client/protocol.d.ts']]]]);
 
 // Ship only declared components. State, credentials and dependencies stay out
 // of the marketplace even if an extra file was added to a package directory.
@@ -87,6 +96,11 @@ for (const [dest, files] of layouts) {
     const target = path.join(dir, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, runtime.get(file) ?? fs.readFileSync(path.join(root, file)));
+  }
+  for (const [from, to] of copies.get(dest) || []) {
+    const target = path.join(dir, to);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(root, from), target);
   }
   for (const file of [ui.logo, ui.composerIcon, ...files, ...entries, ...shared]) {
     assert.ok(fs.statSync(path.join(dir, file)).size > 0, 'Missing ' + file);

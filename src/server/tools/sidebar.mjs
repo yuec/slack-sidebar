@@ -25,8 +25,8 @@ import {
   LEASE_TTL_MS,
   oauthManager,
   pluginVersion,
-  registerTool,
 } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import {
   buildRuntimeIdentities,
   buildUiState,

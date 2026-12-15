@@ -59,4 +59,6 @@
 
 `npm run test:plugin` 使用临时配置和模拟 Slack 回调。它会在三种运行模式下逐个调用面向模型的工具，把成功调用的工具集合和 `tools/list` 比对。发送、引用、撤回、修改监听规则都使用模拟账号。新增工具时需同时补充技能指引和对应的[调用测试](../test/desktop-plugin.test.mjs)。
 
+Claude Code 原生面板的测试用 `npm run test:mod` 运行。所有测试都打开 `SLACK_SIDEBAR_CHECK_PROTOCOL=1`，面板工具的返回值不符合[面板协议](../src/protocol/panel.mjs)就会失败。
+
 测试还会检查三个包是否提供相同的 UI、服务与技能，验证两个对话的独立授权、切换和恢复，以及 Antigravity 的外部 Sidecar。测试报告中的 CLI 项目仅在本机安装了对应客户端时运行。桌面窗口内的展示效果还需在支持该入口的宿主中验证。

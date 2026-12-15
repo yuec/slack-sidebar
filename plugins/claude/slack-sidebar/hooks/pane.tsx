@@ -13,12 +13,23 @@ import { atom, read, update } from 'claude-code'
 import type { BoxProps, ElementTable, EngineInterface, Register, Space } from 'claude-code'
 
 import type { PaneChannel, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
+// Shared with the React panel: the protocol's types and the panel helpers.
+import { classifySlackToken, isOAuthPending } from '../client/panel-client'
+import type {
+  PanelPayload,
+  PanelTool,
+  PanelToolArgs,
+  PendingWakeup,
+  PublicChannelOption,
+  SafeIdentity,
+  SlackChannel,
+  SlackMessage,
+} from '../client/protocol'
 
 type Engine = EngineInterface
 type Timer = ReturnType<Engine['clock']['every']>
 type ChildToken = Awaited<ReturnType<Engine['process']['open']>>['token']
 // Server payloads are plain JSON shaped by src/server/mcp-server.mjs.
-type Payload = { [key: string]: any }
 
 const PANE = 'slack'
 const OPEN_TOOL = 'mcp__plugin_slack-sidebar_slack-sidebar__open_slack_sidebar'
@@ -26,7 +37,6 @@ const POLL_MS = 3_000
 const OAUTH_POLL_MS = 1_500
 const CALL_TIMEOUT_MS = 30_000
 const MESSAGE_LIMIT = 40
-const OAUTH_ACTIVE = new Set(['waiting', 'exchanging'])
 const PUBLIC_CHANNEL_LIMIT = 30
 // Body rows asked for while the pane is seated above the prompt: more content
 // scrolls inside it instead of pushing the conversation up.
@@ -207,10 +217,11 @@ async function connect($: Engine): Promise<ChildToken> {
   return connecting
 }
 
-async function callTool($: Engine, name: string, args: Record<string, unknown> = {}): Promise<Payload> {
+// Tool names and arguments are checked against the server's tool list.
+async function callTool<T extends PanelTool>($: Engine, name: T, args: PanelToolArgs[T]): Promise<PanelPayload> {
   const token = child ?? (connectOnSession ? await connectOnSession() : await connect($))
   const result = (await request($, token, 'tools/call', { name, arguments: args })) as
-    | { isError?: boolean; content?: { type: string; text?: string }[]; structuredContent?: Payload }
+    | { isError?: boolean; content?: { type: string; text?: string }[]; structuredContent?: PanelPayload }
     | undefined
   if (result?.isError) {
     const text = result.content?.find((block) => block.type === 'text')?.text
@@ -275,7 +286,7 @@ function rememberUsers(list: unknown) {
   }
 }
 
-function toIdentity(raw: Payload): PaneIdentity {
+function toIdentity(raw: SafeIdentity): PaneIdentity {
   const name = String(raw.name || raw.handle || raw.id)
   const team = raw.teamName ? ' · ' + raw.teamName : ''
   const lease = raw.lease
@@ -291,11 +302,11 @@ function toIdentity(raw: Payload): PaneIdentity {
   }
 }
 
-function toPublicChannel(raw: Payload): PanePublicChannel {
+function toPublicChannel(raw: PublicChannelOption): PanePublicChannel {
   return { id: String(raw.id), label: '#' + String(raw.name || raw.id), isMember: Boolean(raw.isMember) }
 }
 
-function toChannel(raw: Payload): PaneChannel {
+function toChannel(raw: SlackChannel): PaneChannel {
   const kind = String(raw.kind || '')
   const name = String(raw.name || raw.id).replace(/^DM:\s*/i, '')
   channelNames.set(String(raw.id), name)
@@ -313,7 +324,7 @@ function listText(value: unknown) {
   return Array.isArray(value) ? value.map(String).join(', ') : String(value || '')
 }
 
-function toSettings(raw: Payload, pollSec: number): PaneSettings {
+function toSettings(raw: SafeIdentity, pollSec: number): PaneSettings {
   const wakeup = raw.wakeup || {}
   return {
     displayName: String(raw.name || ''),
@@ -330,10 +341,10 @@ function toSettings(raw: Payload, pollSec: number): PaneSettings {
   }
 }
 
-function toMessage(raw: Payload): PaneMessage {
+function toMessage(raw: SlackMessage): PaneMessage {
   return {
     ts: String(raw.ts),
-    author: String(raw.user_name || userNames.get(raw.user_id) || raw.user_id || 'Slack'),
+    author: String(raw.user_name || (raw.user_id && userNames.get(raw.user_id)) || raw.user_id || 'Slack'),
     authorId: String(raw.user_id || raw.bot_id || raw.user_name || 'slack'),
     time: timeOf(String(raw.ts)),
     text: slackText(String(raw.text || '')),
@@ -341,7 +352,7 @@ function toMessage(raw: Payload): PaneMessage {
   }
 }
 
-async function applyPayload($: Engine, data: Payload) {
+async function applyPayload($: Engine, data: PanelPayload) {
   rememberUsers(data.users)
   if (typeof data.seq === 'number') lastSeq = data.seq
   const channels = Array.isArray(data.channels) ? data.channels.map(toChannel) : null
@@ -411,7 +422,7 @@ async function act($: Engine, work: () => Promise<void>) {
 // ---------------------------------------------------------------------------
 // Live updates and wakeups.
 
-async function deliverWakeups($: Engine, items: Payload[], boundId: string | undefined) {
+async function deliverWakeups($: Engine, items: PendingWakeup[], boundId: string | undefined) {
   if (isDelivering) return
   isDelivering = true
   try {
@@ -505,7 +516,7 @@ async function checkOAuth($: Engine) {
     const res = await callTool($, 'app_get_oauth_status', { paneId })
     await applyPayload($, res)
     const status = String(res.oauthStatus?.status || 'idle')
-    if (OAUTH_ACTIVE.has(status)) return
+    if (isOAuthPending(status)) return
     oauthTimer?.cancel()
     oauthTimer = null
     if (status === 'succeeded') {
@@ -516,7 +527,8 @@ async function checkOAuth($: Engine) {
       await applyPayload($, await callTool($, 'app_get_bootstrap', { paneId, refresh: false }))
       await offerChannels($)
     } else if (res.oauthStatus?.error) {
-      await patch($, (v) => ({ ...v, error: String(res.oauthStatus.error) }))
+      const failure = String(res.oauthStatus.error)
+      await patch($, (v) => ({ ...v, error: failure }))
     }
   } catch {
     // Retried on the next tick.
@@ -557,7 +569,7 @@ async function openPane($: Engine) {
     await applyPayload($, res)
     await patch($, (v) => ({ ...v, phase: 'ready' }))
     startPolling($)
-    if (OAUTH_ACTIVE.has(String(res.oauthStatus?.status))) watchOAuth($)
+    if (isOAuthPending(String(res.oauthStatus?.status))) watchOAuth($)
     await offerChannels($)
     followEnd($)
   } catch (err) {
@@ -576,7 +588,7 @@ async function loadStatus($: Engine) {
     const v = await patch($, (cur) => ({ ...cur, phase: 'ready' }))
     if (v.bound) startPolling($)
     // The pane may have opened meanwhile: it keeps the child then.
-    else if (!v.isPaneOpen && !OAUTH_ACTIVE.has(v.oauth.status)) await shutdown($)
+    else if (!v.isPaneOpen && !isOAuthPending(v.oauth.status)) await shutdown($)
   } catch (err) {
     await patch($, (v) => ({ ...v, phase: 'failed', error: messageOf(err) }))
   }
@@ -586,7 +598,7 @@ async function loadStatus($: Engine) {
 // for wakeups.
 async function paneClosed($: Engine) {
   const v = await patch($, (cur) => ({ ...cur, isPaneOpen: false }))
-  if (!v.bound && !OAUTH_ACTIVE.has(v.oauth.status)) await shutdown($)
+  if (!v.bound && !isOAuthPending(v.oauth.status)) await shutdown($)
 }
 
 async function refresh($: Engine) {
@@ -635,15 +647,6 @@ async function bindIdentity($: Engine, identityId: string, force: boolean) {
 // ---------------------------------------------------------------------------
 // Bots: the factory token, creating a Bot, authorizing, joining channels.
 
-type TokenKind = 'refresh' | 'access' | 'bot' | 'invalid'
-
-function tokenKind(token: string): TokenKind {
-  if (token.startsWith('xoxe-1-')) return 'refresh'
-  if (token.startsWith('xoxe.xoxp-')) return 'access'
-  if (token.startsWith('xoxb-')) return 'bot'
-  return 'invalid'
-}
-
 // Reads the clipboard on the host, so a token is never drawn in the pane or
 // written into the conversation. Only a press of the person's runs it.
 async function readClipboard($: Engine): Promise<string> {
@@ -667,7 +670,7 @@ async function readClipboard($: Engine): Promise<string> {
 
 async function submitToken($: Engine, raw: string) {
   const token = raw.trim()
-  const kind = tokenKind(token)
+  const kind = classifySlackToken(token)
   if (kind === 'invalid') {
     throw new Error('这不是 Slack 令牌。请复制以 xoxe-1- 开头的 Refresh Token。')
   }
@@ -858,7 +861,7 @@ async function saveSettings($: Engine, change: SettingsChange) {
   const v = await read($, view)
   if (!v.bound) return
   const s = v.settings
-  const args: Payload = { paneId, identityId: v.bound.id }
+  const args: PanelToolArgs['app_save_identity_settings'] = { paneId, identityId: v.bound.id }
   if (change.name !== undefined) args.name = change.name
   if (change.aliases !== undefined) args.aliases = change.aliases
   if (change.listenScope) args.listenScope = change.listenScope
@@ -1086,7 +1089,7 @@ function channelRow(ui: Ui, isRich: boolean, c: PaneChannel, onWatch: () => void
 // The status of the binding: a colored dot and a short line, for the band,
 // the pane header and the minimized pane.
 function statusOf(v: PaneView): { color: string; detail: string } {
-  if (OAUTH_ACTIVE.has(v.oauth.status)) return { color: 'warning', detail: '等待浏览器授权' }
+  if (isOAuthPending(v.oauth.status)) return { color: 'warning', detail: '等待浏览器授权' }
   if (v.bound) {
     const who = '@' + v.bound.name
     if (v.bound.authNotice) return { color: 'warning', detail: who + ' · 需要重新授权' }
@@ -1323,7 +1326,7 @@ export const register: Register = (on) => {
       )
     }
 
-    const isAuthorizing = OAUTH_ACTIVE.has(v.oauth.status)
+    const isAuthorizing = isOAuthPending(v.oauth.status)
     const waiting = isAuthorizing ? (
       <Box flexDirection="column" {...look.card}>
         <Text>已在系统默认浏览器打开 Slack 授权页。授权完成后，这里会自动刷新。</Text>

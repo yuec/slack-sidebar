@@ -21,13 +21,8 @@ import {
   syncIdentityWorkspaceUsers,
   verifyIdentityToken,
 } from '../../shared/slack-api.mjs';
-import {
-  LEASE_TTL_MS,
-  oauthManager,
-  prepareBot,
-  registerTool,
-  saveBoundIdentity,
-} from '../context.mjs';
+import { LEASE_TTL_MS, oauthManager, prepareBot, saveBoundIdentity } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import { buildRuntimeIdentities, buildUiState } from '../state.mjs';
 import { belongsToThread, currentThread } from '../thread-context.mjs';
 

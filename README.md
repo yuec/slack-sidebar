@@ -374,11 +374,16 @@ slack-sidebar/
 │   ├── server/resources.mjs         # UI 资源与 slack:// 资源
 │   ├── server/tools/                # 按领域划分的模型工具和面板工具
 │   ├── server/thread-context.mjs    # 对话身份和 OAuth 会话
-│   ├── protocol/panel.mjs           # 面板协议（zod），React 面板类型由此推导
+│   ├── server/register-tool.mjs     # 工具注册：对话上下文、身份与频道检查、协议校验
+│   ├── protocol/panel.mjs           # 面板协议（zod）
+│   ├── client/                      # 两个面板共用：生成的协议类型 protocol.d.ts、调用签名和辅助函数
 │   ├── sidecar/realtime-sidecar.mjs # 后台 Sidecar（Token 自动续期 / 轮询 / 唤醒分发）
 │   ├── shared/                      # config / db / oauth / slack-api / wakeup-matcher
 │   └── ui/                          # React 19 + TypeScript + shadcn/ui + AI Elements 前端源码（MessageScroller / Message / Bubble / Marker / InputGroup / Attachment / Item / Empty）
 ├── test/smoke.test.mjs              # 核心功能与多宿主回归测试
+├── test/hosts.test.mjs              # 宿主档案一致性检查
+├── test/protocol.test.mjs           # 面板协议检查
+├── test/mod/pane.test.tsx           # Claude Code 原生面板测试（npm run test:mod）
 ├── test/codex-plugin.test.mjs       # ChatGPT 插件隔离安装与对话切换
 └── test/desktop-plugin.test.mjs     # Claude Code、Antigravity 及三端一致性检查
 ```
@@ -390,12 +395,18 @@ slack-sidebar/
 npm run typecheck
 npm run build
 
-# 2. 运行核心功能与多宿主回归测试
-npm run check:skills  # 单独核对源码中的技能与四种 MCP 运行模式
+# 2. 运行核心功能与多宿主回归测试（含宿主档案、面板协议校验）
+npm run check:skills  # 单独核对源码中的技能与三种 MCP 运行模式
 npm test
 
 # 3. 重新打包并在临时目录中验证插件。需有 codex，未安装的 claude 和 agy 会跳过相应 CLI 测试
 npm run test:plugin
+
+# 4. 在 Claude Code 的模组测试器里运行原生面板测试（需要 Claude Code 2.1.345 或更高版本，没有时跳过）
+npm run test:mod
+
+# 修改面板协议（src/protocol/panel.mjs）或面板工具的参数后，重新生成两个面板共用的类型
+npm run gen:protocol
 ```
 
 更新已安装版本时先运行 `npm run build:plugin`，再按客户端加载新版：

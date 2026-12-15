@@ -32,6 +32,7 @@ import type {
   SafeIdentity,
   SidecarHealth,
 } from '@/types';
+import { classifySlackToken, isOAuthPending } from '../../client/panel-client';
 
 interface IdentityOnboardingProps {
   identities: SafeIdentity[];
@@ -139,7 +140,7 @@ export function IdentityOnboarding({
   const [actionBusy, setActionBusy] = useState(false);
   const [userBusy, setUserBusy] = useState(false);
 
-  const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
+  const oauthWaiting = isOAuthPending(oauthStatus?.status);
   const factoryReady = Boolean(appFactory?.configured);
   const isAddExpanded = identities.length === 0 || addOpen || oauthWaiting;
 
@@ -156,15 +157,7 @@ export function IdentityOnboarding({
       : null) || serverDuplicateBot;
 
   const trimmedFactoryAuth = factoryAuthToken.trim();
-  const factoryAuthKind = !trimmedFactoryAuth
-    ? 'empty'
-    : trimmedFactoryAuth.startsWith('xoxe-1-')
-      ? 'refresh'
-      : trimmedFactoryAuth.startsWith('xoxe.xoxp-')
-        ? 'access'
-        : trimmedFactoryAuth.startsWith('xoxb-')
-          ? 'bot'
-          : 'invalid';
+  const factoryAuthKind = !trimmedFactoryAuth ? 'empty' : classifySlackToken(trimmedFactoryAuth);
   const canActivateFactory =
     factoryAuthKind === 'refresh' || factoryAuthKind === 'access' || factoryAuthKind === 'bot';
 
@@ -229,19 +222,13 @@ export function IdentityOnboarding({
 
   async function handleActivateFactory() {
     const clean = factoryAuthToken.trim();
-    if (!clean) return;
-    if (
-      !clean.startsWith('xoxe-1-') &&
-      !clean.startsWith('xoxe.xoxp-') &&
-      !clean.startsWith('xoxb-')
-    ) {
-      return;
-    }
+    const kind = classifySlackToken(clean);
+    if (kind === 'invalid') return;
     setActionBusy(true);
     try {
-      if (clean.startsWith('xoxb-')) {
+      if (kind === 'bot') {
         await onAddBotToken('', clean);
-      } else if (clean.startsWith('xoxe-1-')) {
+      } else if (kind === 'refresh') {
         await onSaveAppFactory({ configRefreshToken: clean });
       } else {
         await onSaveAppFactory({ configToken: clean });
@@ -269,7 +256,7 @@ export function IdentityOnboarding({
 
   async function handleSubmitExistingBotToken() {
     const cleanToken = smartToken.trim();
-    if (!cleanToken.startsWith('xoxb-')) return;
+    if (classifySlackToken(cleanToken) !== 'bot') return;
     setActionBusy(true);
     try {
       await onAddBotToken('', cleanToken);
@@ -815,7 +802,7 @@ export function IdentityOnboarding({
                         onKeyDown={(e) => {
                           if (
                             e.key === 'Enter' &&
-                            smartToken.trim().startsWith('xoxb-') &&
+                            classifySlackToken(smartToken) === 'bot' &&
                             !actionBusy
                           ) {
                             e.preventDefault();
@@ -824,7 +811,7 @@ export function IdentityOnboarding({
                         }}
                         placeholder="粘贴已有 Bot Token (xoxb-...)"
                       />
-                      {smartToken.trim() && !smartToken.trim().startsWith('xoxb-') ? (
+                      {smartToken.trim() && classifySlackToken(smartToken) !== 'bot' ? (
                         <p className="text-[11px] text-amber-600 dark:text-amber-400">
                           Bot Token 需以 xoxb- 开头
                         </p>
@@ -833,7 +820,7 @@ export function IdentityOnboarding({
                         id="btn-smart-token-submit"
                         variant="outline"
                         className="w-full"
-                        disabled={actionBusy || !smartToken.trim().startsWith('xoxb-')}
+                        disabled={actionBusy || classifySlackToken(smartToken) !== 'bot'}
                         onClick={() => void handleSubmitExistingBotToken()}
                       >
                         <Bot className="h-3.5 w-3.5" />

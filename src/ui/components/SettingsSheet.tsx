@@ -44,6 +44,7 @@ import type {
   SafeConfig,
   SafeIdentity,
 } from '@/types';
+import { classifySlackToken, isOAuthPending } from '../../client/panel-client';
 
 const FALLBACK_HOST_ADAPTERS: HostAdapterInfo[] = [
   {
@@ -237,7 +238,7 @@ export function SettingsSheet({
 
   const isRealIdentity = Boolean(boundIdentity);
   const isBot = boundIdentity?.kind === 'bot';
-  const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
+  const oauthWaiting = isOAuthPending(oauthStatus?.status);
   const selectedAdapterInfo =
     availableAdapters.find((a) => a.id === targetAdapter) || availableAdapters[0];
   const hideCliSettings =
@@ -504,7 +505,7 @@ export function SettingsSheet({
                     />
                     <Button
                       size="xs"
-                      disabled={!newBotToken.trim().startsWith('xoxb-')}
+                      disabled={classifySlackToken(newBotToken) !== 'bot'}
                       onClick={async () => {
                         await onReplaceBotToken(boundIdentity.id, identName, newBotToken.trim());
                         setReplaceTokenOpen(false);

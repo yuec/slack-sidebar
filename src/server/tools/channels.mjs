@@ -10,7 +10,8 @@ import {
   syncIdentityChannels,
   syncIdentityWorkspaceUsers,
 } from '../../shared/slack-api.mjs';
-import { LEASE_TTL_MS, registerTool } from '../context.mjs';
+import { LEASE_TTL_MS } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import { buildUiState, resolveIdentityChannel, resolveModelIdentity } from '../state.mjs';
 
 registerTool(

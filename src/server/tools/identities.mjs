@@ -16,14 +16,8 @@ import {
 import { listJoinedChannels } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
 import { syncIdentityChannels } from '../../shared/slack-api.mjs';
-import {
-  HOST,
-  LEASE_TTL_MS,
-  oauthManager,
-  registerTool,
-  saveBoundIdentity,
-  threadTarget,
-} from '../context.mjs';
+import { HOST, LEASE_TTL_MS, oauthManager, saveBoundIdentity, threadTarget } from '../context.mjs';
+import { registerTool } from '../register-tool.mjs';
 import { buildRuntimeIdentities, buildUiState } from '../state.mjs';
 import { belongsToThread, currentThread, threadIdentity } from '../thread-context.mjs';
 
