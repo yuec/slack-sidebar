@@ -15,6 +15,24 @@ export const antigravityAdapter = {
   // No call names the conversation: the panel's lease picks the identity and
   // the model registers the conversation with slack_bind_conversation.
   session: { from: 'none' },
+  docs: {
+    order: 3,
+    name: 'Antigravity',
+    shortName: 'Antigravity',
+    open: '右侧边栏 **`+` → Slack**，或让 Agent 打开',
+    panel: 'MCP App，`aux_pane` 入口',
+    session: '面板租约和 `ANTIGRAVITY_CONVERSATION_ID`',
+    sync: '宿主按 `sidecar.json` 启动',
+    notify: '`agentapi send-message`',
+  },
+  // Built entirely from files kept at the repository root.
+  package: {
+    dir: 'plugins/antigravity/slack-sidebar',
+    manifest: 'plugin.json',
+    files: [],
+    copies: ['plugin.json', 'mcp_config.json', 'sidecars/realtime/sidecar.json',
+      'src/hosts/antigravity-lifecycle.mjs', 'rules/AGENTS.md'].map((file) => [file, file]),
+  },
   // The host starts the poller from sidecars/realtime/sidecar.json.
   pollMode: 'external',
   bindingInstruction:

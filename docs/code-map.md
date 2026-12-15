@@ -134,7 +134,7 @@ npm test
 | 侧栏正常，消息不更新 | `node src/cli/index.mjs doctor --host all` 对照宿主、数据目录、锁持有者和 `sidecar_heartbeat`，再看 `messages` 有无新记录 |
 | 消息已缓存，Agent 没收到 | 查该身份的 `identity_channels` 游标、静音和星标，再看 `identity_inbox.status`、`detail` 和租约。按身份匹配的入口为 `evaluateAndEnqueueIdentityInbox` |
 | 改设置后行为不符 | 从 [SettingsSheet.tsx](../src/ui/components/SettingsSheet.tsx) 跟到 `app_save_identity_settings`、`normalizeIdentity` 及实际使用该选项的函数 |
-| 新增宿主 | 参照 [Codex 适配器](../src/hosts/codex.mjs) 写一个档案：`session`、`pollMode`、`opensSystemBrowser`、`bindingInstruction` 和投递相关的 `buildInvocation`、`parseOutput`。在 [hosts/index.mjs](../src/hosts/index.mjs) 注册后，[宿主一致性测试](../test/hosts.test.mjs) 会自动覆盖它。共享代码不需要改，测试也禁止在共享代码里比较宿主名 |
+| 新增宿主 | 参照 [Codex 适配器](../src/hosts/codex.mjs) 写一个档案：`session`、`pollMode`、`panel`、`opensSystemBrowser`、`bindingInstruction`、打包用的 `package`、README 表格用的 `docs`，以及投递相关的 `buildInvocation`、`parseOutput`。构建脚本按 `package` 打包，`npm run gen:docs` 按 `docs` 重写 README 的三端表格。在 [hosts/index.mjs](../src/hosts/index.mjs) 注册后，[宿主一致性测试](../test/hosts.test.mjs) 会自动覆盖它。共享代码不需要改，测试也禁止在共享代码里比较宿主名 |
 
 ### 插件回归检查
 

@@ -57,7 +57,9 @@ async function connect(dir, env, localServer) {
   };
   assert.equal(client.getServerVersion().version, json(path.join(root, 'package.json')).version);
   const tools = (await client.listTools()).tools;
-  const meta = tools.find((tool) => tool.name === 'open_slack_sidebar')._meta;
+  const meta = tools.find((tool) => tool.name === 'open_slack_sidebar')._meta || {};
+  // A host with a native pane (Claude Code) is offered no MCP App.
+  if (!meta.ui) return { call, client, meta, view: null, tools };
   const view = await client.readResource({ uri: meta.ui.resourceUri });
   assert.ok(view.contents[0].text === appHtml, 'must serve the built React view');
   return { call, client, meta, view: view.contents[0], tools };

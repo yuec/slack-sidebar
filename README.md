@@ -12,6 +12,9 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 
 ## 三端一览
 
+<!-- hosts:begin -->
+<!-- 由 scripts/gen-docs.mjs 根据宿主档案（src/hosts/*.mjs）生成。改档案后运行 npm run gen:docs。 -->
+
 ### 入口和面板
 
 | 客户端 | 插件包 | 怎么打开面板 | 面板形式 |
@@ -27,6 +30,7 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 | ChatGPT / Codex | 每次调用带的 `_meta.threadId` | `managed`：桌面服务托管一个进程 | `codex exec --json resume`，对话忙时进 Codex 队列 | `~/.slack-sidebar/hosts/codex/` |
 | Claude Code | 启动 MCP 时的 `CLAUDE_CODE_SESSION_ID` | `embedded`：内嵌在 MCP 进程里 | 会话开着时直接作为一轮对话送入，会话关闭后用 `claude -p` | `~/.slack-sidebar/hosts/claude-code/` |
 | Antigravity | 面板租约和 `ANTIGRAVITY_CONVERSATION_ID` | `external`：宿主按 `sidecar.json` 启动 | `agentapi send-message` | `~/.slack-sidebar/hosts/antigravity/` |
+<!-- hosts:end -->
 
 ### 架构图
 
@@ -407,6 +411,9 @@ npm run test:mod
 
 # 修改面板协议（src/protocol/panel.mjs）或面板工具的参数后，重新生成两个面板共用的类型
 npm run gen:protocol
+
+# 修改宿主档案（src/hosts/*.mjs）后，重新生成 README 的三端表格
+npm run gen:docs
 ```
 
 更新已安装版本时先运行 `npm run build:plugin`，再按客户端加载新版：

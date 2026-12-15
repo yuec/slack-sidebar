@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { parse as parseYaml } from 'yaml';
+import { listHostAdapterIds } from '../src/hosts/index.mjs';
 import { readSkills, skillFiles, skillNames } from '../src/shared/skills.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const hosts = ['codex', 'claude-code', 'antigravity'];
+const hosts = listHostAdapterIds();
 
 function checkFiles(dir) {
   const folders = fs.readdirSync(path.join(dir, 'skills'), { withFileTypes: true })

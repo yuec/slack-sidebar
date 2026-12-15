@@ -271,7 +271,7 @@ function cmdIdentity(argv) {
       allowPositionals: true,
     });
     if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host, { allowAll: true });
+      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
     }
     const db = getDb();
     let summaries = [];
@@ -329,7 +329,7 @@ function cmdIdentity(argv) {
       allowPositionals: true,
     });
     if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host, { allowAll: true });
+      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
     }
 
     const identityId = String(positionals[0] || '').trim().toLowerCase();
@@ -410,7 +410,7 @@ function cmdIdentity(argv) {
       allowPositionals: true,
     });
     if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host, { allowAll: true });
+      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
     }
     const identityId = String(positionals[0] || '').trim().toLowerCase();
     if (!identityId) {
@@ -448,7 +448,7 @@ async function cmdDaemon(argv) {
   });
 
   const hostId = values.host
-    ? resolveCliHostId(values.host, { allowAll: true })
+    ? resolveCliHostId(values.host)
     : getActiveHostId();
 
   if (sub === 'status') {

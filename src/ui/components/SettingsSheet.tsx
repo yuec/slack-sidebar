@@ -31,7 +31,6 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { avatarColor, avatarInitials, cn } from '@/lib/utils';
 import type {
-  AgentApiInfo,
   AuthNotice,
   HostAdapterInfo,
   HostCapabilities,
@@ -46,41 +45,12 @@ import type {
 } from '@/types';
 import { classifySlackToken, isOAuthPending } from '../../client/panel-client';
 
-const FALLBACK_HOST_ADAPTERS: HostAdapterInfo[] = [
-  {
-    id: 'antigravity',
-    label: 'Antigravity',
-    capabilities: { livePane: true, autoCreateSession: false, customCwd: false },
-    bin: 'agentapi',
-    found: false,
-    source: 'fallback',
-  },
-  {
-    id: 'claude-code',
-    label: 'Claude Code',
-    capabilities: { livePane: true, autoCreateSession: true, customCwd: true, permissionMode: true, model: true },
-    bin: 'claude',
-    found: false,
-    source: 'fallback',
-  },
-  {
-    id: 'codex',
-    label: 'Codex CLI',
-    capabilities: { livePane: true, autoCreateSession: true, customCwd: true, sandbox: true, model: true },
-    bin: 'codex',
-    found: false,
-    source: 'fallback',
-  },
-];
-
 interface SettingsSheetProps {
   open: boolean;
   clientUiVersion: string;
   boundIdentity: SafeIdentity | null;
   config: SafeConfig | null;
   appFactory: SafeAppFactory | null;
-  agentApi: AgentApiInfo | null;
-  activeHostId?: string;
   threadManaged?: boolean;
   hostAdapters?: HostAdapterInfo[];
   oauthStatus: OAuthStatus | null;
@@ -140,8 +110,6 @@ export function SettingsSheet({
   boundIdentity,
   config,
   appFactory,
-  agentApi,
-  activeHostId,
   threadManaged,
   hostAdapters,
   oauthStatus,
@@ -161,7 +129,7 @@ export function SettingsSheet({
   const [identName, setIdentName] = useState('');
   const [aliases, setAliases] = useState('');
   const [listenScope, setListenScope] = useState<ListenScope>('all_joined');
-  const [targetAdapter, setTargetAdapter] = useState('antigravity');
+  const [targetAdapter, setTargetAdapter] = useState('');
   const [targetSessionId, setTargetSessionId] = useState('');
   const [targetCwd, setTargetCwd] = useState('');
   const [targetModel, setTargetModel] = useState('');
@@ -188,14 +156,8 @@ export function SettingsSheet({
   const [syncMsg, setSyncMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const availableAdapters = (() => {
-    if (hostAdapters && hostAdapters.length > 0) return hostAdapters;
-    if (activeHostId && activeHostId !== 'all') {
-      const matched = FALLBACK_HOST_ADAPTERS.filter((a) => a.id === activeHostId);
-      if (matched.length > 0) return matched;
-    }
-    return FALLBACK_HOST_ADAPTERS;
-  })();
+  // The server always sends the hosts this one can wake.
+  const availableAdapters = hostAdapters || [];
   const singleHostMode = availableAdapters.length === 1;
 
   useEffect(() => {
@@ -206,17 +168,11 @@ export function SettingsSheet({
       setAliases((boundIdentity.aliases || []).join(', '));
       setListenScope(boundIdentity.listenScope || 'all_joined');
       const curTarget = boundIdentity.target;
-      const defaultAdapterId = availableAdapters[0]?.id || 'antigravity';
-      const curAdapter = curTarget?.adapter || defaultAdapterId;
-      setTargetAdapter(curAdapter);
+      setTargetAdapter(curTarget?.adapter || availableAdapters[0]?.id || '');
       setTargetSessionId(curTarget?.sessionId ?? '');
       setTargetCwd(curTarget?.cwd || '');
       setTargetModel(curTarget?.model || '');
-      setTargetAutoCreateSession(
-        typeof curTarget?.autoCreateSession === 'boolean'
-          ? curTarget.autoCreateSession
-          : curAdapter !== 'antigravity'
-      );
+      setTargetAutoCreateSession(Boolean(curTarget?.autoCreateSession));
       setTargetPermissionMode(curTarget?.permissionMode || 'dontAsk');
       setTargetSandbox(curTarget?.sandbox || 'workspace-write');
       setWakeEnabled(Boolean(boundIdentity.wakeup?.enabled));
@@ -241,15 +197,12 @@ export function SettingsSheet({
   const oauthWaiting = isOAuthPending(oauthStatus?.status);
   const selectedAdapterInfo =
     availableAdapters.find((a) => a.id === targetAdapter) || availableAdapters[0];
+  // A lone host with no working folder and no new sessions has no CLI options.
   const hideCliSettings =
     singleHostMode &&
-    selectedAdapterInfo?.id === 'antigravity' &&
     !selectedAdapterInfo?.capabilities?.customCwd &&
     !selectedAdapterInfo?.capabilities?.autoCreateSession;
-  const selectedAdapterFound =
-    selectedAdapterInfo?.id === 'antigravity'
-      ? Boolean(selectedAdapterInfo?.found ?? agentApi?.found)
-      : Boolean(selectedAdapterInfo?.found);
+  const selectedAdapterFound = Boolean(selectedAdapterInfo?.found);
 
   const parsedKwList = wakeKeywords
     .split(/[,，\n]/)
@@ -587,11 +540,7 @@ export function SettingsSheet({
                             onValueChange={(nextId) => {
                               setTargetAdapter(nextId);
                               const info = availableAdapters.find((a) => a.id === nextId);
-                              setTargetAutoCreateSession(
-                                typeof info?.capabilities?.autoCreateSession === 'boolean'
-                                  ? info.capabilities.autoCreateSession
-                                  : nextId !== 'antigravity'
-                              );
+                              setTargetAutoCreateSession(Boolean(info?.capabilities?.autoCreateSession));
                             }}
                           >
                             <SelectTrigger id="set-target-adapter">

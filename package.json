@@ -22,10 +22,11 @@
     "build:plugin": "npm run build && node scripts/build-plugin.mjs",
     "check:skills": "node scripts/check-skills.mjs",
     "gen:protocol": "node scripts/gen-protocol-types.mjs",
+    "gen:docs": "node scripts/gen-docs.mjs",
     "install:antigravity": "npm run build:plugin && node scripts/install-antigravity.mjs",
     "test:plugin": "npm run build:plugin && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/*-plugin.test.mjs",
     "test:mod": "npm run build:plugin && node scripts/test-mod.mjs",
-    "test": "npm run check:skills && node scripts/gen-protocol-types.mjs --check && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/smoke.test.mjs test/skills.test.mjs test/hosts.test.mjs test/protocol.test.mjs"
+    "test": "npm run check:skills && node scripts/gen-protocol-types.mjs --check && node scripts/gen-docs.mjs --check && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/smoke.test.mjs test/skills.test.mjs test/hosts.test.mjs test/protocol.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",
@@ -34,16 +35,6 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@radix-ui/react-avatar": "^1.3.3",
-    "@radix-ui/react-collapsible": "^1.2.3",
-    "@radix-ui/react-label": "^2.1.19",
-    "@radix-ui/react-scroll-area": "^1.4.2",
-    "@radix-ui/react-select": "^2.4.3",
-    "@radix-ui/react-separator": "^1.2.2",
-    "@radix-ui/react-slot": "^1.5.2",
-    "@radix-ui/react-switch": "^1.4.3",
-    "@radix-ui/react-tabs": "^1.2.3",
-    "@radix-ui/react-tooltip": "^1.4.3",
     "@shadcn/react": "^0.3.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",

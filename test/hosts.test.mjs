@@ -23,8 +23,12 @@ for (const host of hosts) {
     assert.equal(getActivePollMode({ env: { SLACK_SIDEBAR_HOST: host.id } }), host.pollMode);
     assert.ok(['meta', 'env', 'none'].includes(host.session.from), 'session.from');
     assert.equal(typeof host.opensSystemBrowser, 'boolean');
+    assert.ok(['mcp-app', 'native'].includes(host.panel), 'panel');
     assert.ok(host.bindingInstruction.startsWith('1. '), 'bindingInstruction');
     assert.equal(typeof host.manifestPath, 'string');
+    assert.ok(host.package?.dir?.startsWith('plugins/'), 'package.dir');
+    assert.ok(fs.existsSync(path.join(root, host.package.manifest)), 'package.manifest');
+    for (const [from] of host.package.copies || []) assert.ok(fs.existsSync(path.join(root, from)), 'copies ' + from);
     for (const fn of ['resolveBinary', 'buildInvocation', 'parseOutput', 'buildUiToolMeta']) {
       assert.equal(typeof host[fn], 'function', fn);
     }

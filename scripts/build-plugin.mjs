@@ -3,15 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { getHostProfile, listHostAdapters } from '../src/hosts/index.mjs';
 import { skillFiles } from '../src/shared/skills.mjs';
 import { checkSkills } from './check-skills.mjs';
 import { renderProtocolTypes } from './gen-protocol-types.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const json = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
-const codex = 'plugins/slack-sidebar';
-const claude = 'plugins/claude/slack-sidebar';
-const agy = 'plugins/antigravity/slack-sidebar';
+// Each host's profile declares its package (src/hosts/*.mjs).
+const hosts = listHostAdapters();
+const codex = getHostProfile('codex').package.dir;
+const claude = getHostProfile('claude-code').package.dir;
 const native = json('plugin.json');
 assert.ok(native.version);
 assert.equal(native.version, json('package.json').version);
@@ -38,26 +40,18 @@ for (const meta of [manifest, claudeManifest]) {
 
 const entries = ['src/server/mcp-server.mjs', 'src/sidecar/realtime-sidecar.mjs'];
 const shared = ['dist/app.html', 'assets/logo.svg', 'LICENSE', ...skillFiles];
-const nativeOnly = ['plugin.json', 'mcp_config.json', 'sidecars/realtime/sidecar.json',
-  'src/hosts/antigravity-lifecycle.mjs', 'rules/AGENTS.md'];
-const layouts = new Map([
-  [codex, ['plugin.json', 'mcp.json']],
-  // The mod draws the Code tab's Slack pane: see hooks/pane.tsx. It imports the
-  // shared panel client, copied in from src/client below.
-  [claude, ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts',
-    'client/panel-client.ts', 'client/protocol.d.ts']],
-  [agy, nativeOnly],
-]);
+const layouts = new Map(hosts.map(({ package: pkg }) => [pkg.dir, {
+  files: [...(pkg.files || []), ...(pkg.copies || []).map(([, to]) => to)],
+  copies: pkg.copies || [],
+}]));
 
 // The panels' protocol types must match the protocol and the server's tools.
 assert.equal(fs.readFileSync(path.join(root, 'src/client/protocol.d.ts'), 'utf8'), await renderProtocolTypes(),
   'src/client/protocol.d.ts is out of date: run npm run gen:protocol');
-const copies = new Map([[claude, [['src/client/panel-client.ts', 'client/panel-client.ts'],
-  ['src/client/protocol.d.ts', 'client/protocol.d.ts']]]]);
 
 // Ship only declared components. State, credentials and dependencies stay out
 // of the marketplace even if an extra file was added to a package directory.
-for (const [dest, files] of layouts) {
+for (const [dest, { files }] of layouts) {
   const dir = path.join(root, dest);
   fs.mkdirSync(dir, { recursive: true });
   assert.ok(!fs.lstatSync(dir).isSymbolicLink());
@@ -90,14 +84,14 @@ const runtime = new Map(output.outputFiles.map((file) => [
   path.relative(path.join(root, codex), file.path).split(path.sep).join('/'), file.contents,
 ]));
 for (const file of shared) runtime.set(file, fs.readFileSync(path.join(root, file)));
-for (const [dest, files] of layouts) {
+for (const [dest, { files, copies }] of layouts) {
   const dir = path.join(root, dest);
-  for (const file of [...entries, ...shared, ...(dest === agy ? nativeOnly : [])]) {
+  for (const file of [...entries, ...shared]) {
     const target = path.join(dir, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, runtime.get(file) ?? fs.readFileSync(path.join(root, file)));
   }
-  for (const [from, to] of copies.get(dest) || []) {
+  for (const [from, to] of copies) {
     const target = path.join(dir, to);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.copyFileSync(path.join(root, from), target);
@@ -108,4 +102,4 @@ for (const [dest, files] of layouts) {
   console.log('Built ' + native.name + ' ' + native.version + ' in ' + dest);
 }
 
-await checkSkills({ codex, 'claude-code': claude, antigravity: agy });
+await checkSkills(Object.fromEntries(hosts.map((host) => [host.id, host.package.dir])));

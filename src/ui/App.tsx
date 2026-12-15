@@ -69,7 +69,6 @@ export function App() {
   const [identities, setIdentities] = useState<SafeIdentity[]>([]);
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
   const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
-  const [activeHostId, setActiveHostId] = useState('');
   const [hostProfile, setHostProfile] = useState<HostProfile | null>(null);
   const [currentThreadId, setCurrentThreadId] = useState('');
   // Before the first state arrives, keep links in the system browser.
@@ -168,9 +167,6 @@ export function App() {
     if (Array.isArray(data.identities)) setIdentities(data.identities);
     if (data.appFactory) setAppFactory(data.appFactory);
     if (data.agentApi) setAgentApi(data.agentApi);
-    if (typeof data.activeHostId === 'string' && data.activeHostId) {
-      setActiveHostId(data.activeHostId);
-    }
     if (data.hostProfile) setHostProfile(data.hostProfile);
     if (Array.isArray(data.hostAdapters)) setHostAdapters(data.hostAdapters);
     if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
@@ -1682,8 +1678,6 @@ export function App() {
             boundIdentity={boundIdentity}
             config={config}
             appFactory={appFactory}
-            agentApi={agentApi}
-            activeHostId={activeHostId}
             threadManaged={Boolean(currentThreadId)}
             hostAdapters={hostAdapters}
             oauthStatus={oauthStatus}

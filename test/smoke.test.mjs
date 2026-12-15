@@ -3815,8 +3815,9 @@ test('MCP stdio scopes sidebar metadata and the app-only system browser tool per
     });
     assert.equal(codexMeta['com.google.antigravity/ui'], undefined);
 
+    // Claude Code draws a native pane and is offered no MCP App.
     const claudeMeta = await inspectHostMeta('claude-code');
-    assert.equal(claudeMeta.ui.resourceUri, 'ui://slack-sidebar/app.html');
+    assert.equal(claudeMeta.ui, undefined);
     assert.equal(claudeMeta['openai/ui'], undefined);
     assert.equal(claudeMeta['com.google.antigravity/ui'], undefined);
 

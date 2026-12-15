@@ -37,6 +37,20 @@ export const codexAdapter = {
   checkReceipt: checkCodexReceipt,
   sessionEnvVars: ['CODEX_THREAD_ID'],
   session: { from: 'meta' },
+  docs: {
+    order: 1,
+    name: 'ChatGPT 桌面版 / Codex',
+    shortName: 'ChatGPT / Codex',
+    open: '对话右侧 **Show Tabs → Slack**，或让模型打开',
+    panel: 'MCP App（React），`thread` 入口',
+    sync: '桌面服务托管一个进程',
+    notify: '`codex exec --json resume`，对话忙时进 Codex 队列',
+  },
+  package: {
+    dir: 'plugins/slack-sidebar',
+    manifest: 'plugins/slack-sidebar/plugin.json',
+    files: ['plugin.json', 'mcp.json'],
+  },
   // One poller for the desktop service; a thread's stdio process comes and goes.
   pollMode: 'managed',
   createPollingGuard: createCodexPollingGuard,

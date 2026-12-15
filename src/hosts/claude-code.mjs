@@ -86,6 +86,25 @@ export const claudeCodeAdapter = {
   sessionEnvVars: ['CLAUDE_CODE_SESSION_ID'],
   // Fixed when Claude Code starts the MCP server; /clear can make it stale.
   session: { from: 'env', envVar: 'CLAUDE_CODE_SESSION_ID' },
+  // The Code tab cannot run an MCP App's tool calls: the plugin's hooks module
+  // draws a native pane instead (plugins/claude/slack-sidebar/hooks/pane.tsx).
+  panel: 'native',
+  docs: {
+    order: 2,
+    name: 'Claude Code（终端和 Claude 桌面版的 Code 标签页）',
+    shortName: 'Claude Code',
+    open: '点输入框上方 Slack 状态栏右侧的图标，或输入 `/slack-sidebar:slack-sidebar`',
+    panel: '原生面板（Claude Code mod）',
+    sync: '内嵌在 MCP 进程里',
+    notify: '会话开着时直接作为一轮对话送入，会话关闭后用 `claude -p`',
+  },
+  package: {
+    dir: 'plugins/claude/slack-sidebar',
+    manifest: 'plugins/claude/slack-sidebar/.claude-plugin/plugin.json',
+    files: ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts'],
+    // The native pane imports the panel client shared with the React panel.
+    copies: [['src/client/panel-client.ts', 'client/panel-client.ts'], ['src/client/protocol.d.ts', 'client/protocol.d.ts']],
+  },
   pollMode: 'embedded',
   opensSystemBrowser: true,
   bindingInstruction: THREAD_BINDING_INSTRUCTION,
@@ -103,7 +122,6 @@ export const claudeCodeAdapter = {
     allowedTools: true,
   },
   buildUiToolMeta() {
-    // Universal `ui.resourceUri` is emitted by buildMergedUiToolMeta()
     return {};
   },
   resolveBinary(overrideBin = '', { homeDir = os.homedir(), env = process.env } = {}) {

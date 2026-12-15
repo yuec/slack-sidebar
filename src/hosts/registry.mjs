@@ -22,10 +22,19 @@ const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-ful
 //                  server supervises), 'embedded' (inside the MCP server) or
 //                  'external' (the host starts it)
 //   createPollingGuard()  optional; a managed poller stops when it says false
+//   panel          'mcp-app' (the React panel, served as an MCP App) or 'native'
+//                  (the host draws its own pane; no MCP App entry is offered)
 //   opensSystemBrowser    links open in the system browser through the server
 //   bindingInstruction    how the model learns which identity is bound
 //   manifestPath          the package manifest that carries the version
 //   handshakePrompt(identity)  optional; the message that registers a binding
+//   package        the plugin package built for the host: its folder, the
+//                  manifest that names it, the files kept in the folder and
+//                  the files the build copies in ([from, to] in the repository)
+//   docs           what the README's host tables say about the host
+//                  (scripts/gen-docs.mjs): its name, how to open the panel,
+//                  the panel's form, sync and notify notes, and the session
+//                  note when session.from is none
 //   capabilities.backgroundWhenBound  a bound session always takes wakeups
 //                  in the background, never through a live panel
 const POLL_MODES = new Set(['external', 'embedded', 'managed', 'disabled']);
@@ -34,6 +43,7 @@ const POLL_MODES = new Set(['external', 'embedded', 'managed', 'disabled']);
 export const THREAD_BINDING_INSTRUCTION =
   '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.';
 const SESSION_SOURCES = new Set(['meta', 'env', 'none']);
+const PANELS = new Set(['mcp-app', 'native']);
 
 // Not a host: one MCP server for every host at once, used by diagnostics and
 // tests. Calls carry the thread in _meta, as Codex's do.
@@ -42,6 +52,7 @@ export const ALL_HOSTS = Object.freeze({
   label: 'All hosts',
   servesAllHosts: true,
   session: Object.freeze({ from: 'meta' }),
+  panel: 'mcp-app',
   threadAdapterId: 'codex',
   pollMode: 'external',
   opensSystemBrowser: true,
@@ -65,6 +76,7 @@ export function registerHostAdapter(adapter) {
     sessionEnvVars: [],
     capabilities: {},
     session: { from: 'none' },
+    panel: 'mcp-app',
     opensSystemBrowser: false,
     bindingInstruction: '',
     manifestPath: 'plugin.json',
@@ -73,6 +85,9 @@ export function registerHostAdapter(adapter) {
   };
   if (!POLL_MODES.has(normalized.pollMode) || normalized.pollMode === 'disabled') {
     throw new Error(`Host "${id}" needs a pollMode of managed, embedded or external`);
+  }
+  if (!PANELS.has(normalized.panel)) {
+    throw new Error(`Host "${id}" needs a panel of mcp-app or native`);
   }
   if (!SESSION_SOURCES.has(normalized.session?.from) ||
       (normalized.session.from === 'env' && !normalized.session.envVar)) {
@@ -301,10 +316,9 @@ export function buildHostUiToolMeta(hostId, resourceUri, title = 'Slack') {
   if (!cleanHost || cleanHost === 'all') {
     return buildMergedUiToolMeta(resourceUri, title);
   }
-  const meta = {
-    ui: { resourceUri },
-  };
   const adapter = getHostAdapter(cleanHost, { strict: true });
+  // A host that draws its own pane is offered no MCP App.
+  const meta = adapter?.panel === 'native' ? {} : { ui: { resourceUri } };
   if (adapter && typeof adapter.buildUiToolMeta === 'function') {
     const fragment = adapter.buildUiToolMeta(resourceUri, title);
     if (fragment && typeof fragment === 'object') {
