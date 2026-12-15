@@ -252,7 +252,7 @@ export const CAPABILITIES_CATALOG = {
     { name: 'slack_delete_message', title: '撤回/删除消息', description: '撤回指定身份本人发出的 Slack 消息并同步本地缓存。' },
     { name: 'slack_set_channel_mute', title: '频道静音开关', description: '静音或取消静音指定身份在某个已入群频道的消息唤醒。' },
     { name: 'slack_set_watch_channel', title: '星标关注频道', description: '为指定身份的频道添加或取消星标置顶（active_only 模式下仍保持监听）。' },
-    { name: 'slack_sidecar_status', title: 'Sidecar 与投递状态', description: '查看后台引擎心跳、agentapi 可用性、身份队列与唤醒日志。' },
+    { name: 'slack_sidecar_status', title: 'Sidecar 与投递状态', description: '查看后台引擎心跳、各宿主 CLI 是否可用、身份队列与唤醒日志。' },
     { name: 'slack_get_config', title: '查看配置与能力', description: '读取全部非敏感配置项、Schema 说明、身份摘要及能力清单。' },
     { name: 'slack_update_config', title: '修改非敏感配置', description: '动态修改轮询间隔、监听范围、别名、唤醒规则与熔断阈值（禁止修改凭证）。' },
   ],

@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { getSafeTargetSummary } from '../src/hosts/index.mjs';
 import { checkPanelPayload, isPanelResult, panelPayload } from '../src/protocol/panel.mjs';
 
-const target = {
-  adapter: 'codex', sessionId: '', cwd: '', bin: '', model: '', timeoutSec: 0, autoCreateSession: false,
-  permissionMode: 'dontAsk', allowedTools: [], sandbox: 'workspace-write', approveForMe: false,
-  trust: false, skipGitRepoCheck: false, extraArgs: [],
-};
+// A target carries every option the host profiles declare.
+const target = getSafeTargetSummary({ adapter: 'codex' });
 const identity = {
   id: 'bot-a', kind: 'bot', name: 'A', handle: 'a', aliases: [], teamId: 'T', teamName: 'Team', userId: 'U',
   botId: 'B', appId: '', hasClientCredentials: false, hasAccessToken: true, accessTokenMasked: 'xoxb-****',

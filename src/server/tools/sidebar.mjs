@@ -9,7 +9,6 @@ import {
 } from '../../shared/config.mjs';
 import { getJoinedChannel, listJoinedChannels } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
-import { getAgentApiResolution } from '../../shared/paths.mjs';
 import {
   syncIdentityChannelHistory,
   syncIdentityChannels,
@@ -72,7 +71,7 @@ registerTool(
     // A session read from the environment is fixed at start; /clear can leave it behind.
     if (HOST.session.from === 'env' && currentThread() && args.conversationId &&
         args.conversationId.trim() !== currentThread()) {
-      return { isError: true, content: [{ type: 'text', text: 'Claude 会话已变更，请重新连接插件后再打开侧栏。' }] };
+      return { isError: true, content: [{ type: 'text', text: `${HOST.label} 会话已变更，请重新连接插件后再打开侧栏。` }] };
     }
     if (targetIdentityId && args.channelId) {
       db.setLastIdentityView(targetIdentityId, args.channelId, args.threadTs || null);
@@ -304,7 +303,6 @@ registerTool(
     const db = getDb();
     const cfg = loadConfig();
     const sidecar = getSidecarHealth(db);
-    const agentApi = getAgentApiResolution();
     const oauthStatus = oauthManager.getStatus();
     const appFactory = getSafeAppFactorySummary(
       cfg.appFactory,
@@ -323,7 +321,6 @@ registerTool(
           pluginVersion,
           seq: db.getSyncSeq(),
           sidecar,
-          agentApi,
           oauthStatus,
           appFactory,
           identities,
@@ -342,7 +339,6 @@ registerTool(
           pluginVersion,
           seq: db.getSyncSeq(),
           sidecar,
-          agentApi,
           oauthStatus,
           appFactory,
           identities,
@@ -368,7 +364,6 @@ registerTool(
           pluginVersion,
           seq: db.getSyncSeq(),
           sidecar,
-          agentApi,
           oauthStatus,
           appFactory,
           identities,
@@ -389,7 +384,6 @@ registerTool(
           pluginVersion,
           seq: currentSeq,
           sidecar,
-          agentApi,
           authNotice,
           appFactory,
           oauthStatus,

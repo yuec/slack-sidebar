@@ -4,6 +4,7 @@ import {
   buildHandshakePrompt,
   getHostAdapter,
   listHostAdapterIds,
+  listHostAdapters,
   threadAdapterOf,
 } from '../../hosts/index.mjs';
 import {
@@ -39,7 +40,7 @@ registerTool(
         : identities
             .map(
               (i) =>
-                `- ${i.id} [${i.kind}] @${i.name} (${i.teamName || i.teamId || 'no-team'}) target=${i.target?.adapter || 'antigravity'}${i.target?.cwd ? `@${i.target.cwd}` : ''} channels=${i.channelCount} lease=${i.lease?.active ? i.lease.pane_id : 'idle'} boundConv=${i.target.sessionId || 'none'} pending=${i.pendingInboxCount}`
+                `- ${i.id} [${i.kind}] @${i.name} (${i.teamName || i.teamId || 'no-team'}) target=${i.target?.adapter || 'none'}${i.target?.cwd ? `@${i.target.cwd}` : ''} channels=${i.channelCount} lease=${i.lease?.active ? i.lease.pane_id : 'idle'} boundConv=${i.target.sessionId || 'none'} pending=${i.pendingInboxCount}`
             )
             .join('\n');
     return {
@@ -54,14 +55,14 @@ registerTool(
   {
     title: 'Bind Slack Identity to Client Conversation',
     description:
-      'Register this client conversation/session ID (e.g. ANTIGRAVITY_CONVERSATION_ID, CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID) on a Slack identity so offline background wakeups route to this conversation.',
+      `Register this client conversation/session ID (e.g. ${listHostAdapters().flatMap((a) => a.sessionEnvVars).join(', ')}) on a Slack identity so offline background wakeups route to this conversation.`,
     inputSchema: {
       identityId: z.string().describe('Slack identity ID (e.g. bot-pm).'),
       conversationId: z.string().min(1).describe('Host conversation/session/thread ID to bind.'),
       adapter: (() => {
         const ids = listHostAdapterIds();
         return ids.length > 0
-          ? z.enum(ids).optional().describe('Optional host adapter ID (antigravity, claude-code, codex).')
+          ? z.enum(ids).optional().describe(`Optional host adapter ID (${ids.join(', ')}).`)
           : z.string().optional().describe('Optional host adapter ID.');
       })(),
     },
@@ -84,7 +85,7 @@ registerTool(
 
     let requestedAdapter = '';
     if (args.adapter !== undefined) {
-      const adapterObj = getHostAdapter(args.adapter, { strict: true });
+      const adapterObj = getHostAdapter(args.adapter);
       if (!adapterObj) {
         return {
           isError: true,
@@ -120,7 +121,7 @@ registerTool(
         );
     const seq = db.bumpSyncSeq();
     const safe = getSafeIdentitySummary(identity);
-    const activeAdapter = safe.target?.adapter || 'antigravity';
+    const activeAdapter = safe.target.adapter;
     return {
       content: [
         {

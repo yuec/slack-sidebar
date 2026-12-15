@@ -1,9 +1,4 @@
 import path from 'node:path';
-import {
-  findBinaryInPath,
-  getAgentApiResolution,
-  isExecutableFile,
-} from '../shared/paths.mjs';
 
 export const antigravityAdapter = {
   id: 'antigravity',
@@ -29,6 +24,7 @@ export const antigravityAdapter = {
   package: {
     dir: 'plugins/antigravity/slack-sidebar',
     manifest: 'plugin.json',
+    mcpConfig: 'mcp_config.json',
     files: [],
     copies: ['plugin.json', 'mcp_config.json', 'sidecars/realtime/sidecar.json',
       'src/hosts/antigravity-lifecycle.mjs', 'rules/AGENTS.md'].map((file) => [file, file]),
@@ -51,13 +47,6 @@ export const antigravityAdapter = {
     livePane: true,
     autoCreateSession: false,
     customCwd: false,
-    permissionMode: false,
-    sandbox: false,
-    approveForMe: false,
-    trust: false,
-    skipGitRepoCheck: false,
-    model: false,
-    allowedTools: false,
   },
   buildUiToolMeta(_resourceUri, title = 'Slack') {
     return {
@@ -69,19 +58,14 @@ export const antigravityAdapter = {
       },
     };
   },
-  resolveBinary(overrideBin = '') {
-    const clean = String(overrideBin || '').trim();
-    if (clean) {
-      const isPath = clean.includes(path.sep) || clean.startsWith('.');
-      return {
-        bin: clean,
-        found: isPath
-          ? isExecutableFile(path.resolve(clean))
-          : Boolean(findBinaryInPath(clean)),
-        source: 'target_override',
-      };
-    }
-    return getAgentApiResolution();
+  // Antigravity installs agentapi next to itself; that copy wins over PATH.
+  binary: {
+    name: 'agentapi',
+    envVar: 'SLACK_SIDEBAR_AGENTAPI_BIN',
+    candidatesFirst: true,
+    *candidates({ homeDir }) {
+      yield { path: path.join(homeDir, '.gemini', 'antigravity', 'bin', 'agentapi'), source: 'antigravity_default' };
+    },
   },
   buildInvocation(identity, item, { bin }) {
     const target = identity?.target || {};

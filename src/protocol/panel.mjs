@@ -6,6 +6,7 @@
 // Objects the server builds are strict: a field not declared here fails the
 // check. Rows that come straight from SQLite may carry more columns.
 import { z } from 'zod';
+import { listTargetOptions } from '../hosts/index.mjs';
 
 // The JSDoc templates keep each field's type for the panel's inferred types.
 /** @template {import('zod').ZodRawShape} T @param {T} shape */
@@ -17,37 +18,58 @@ const flag = z.union([z.boolean(), z.number()]);
 export const identityKind = z.enum(['bot', 'user']);
 export const identityStage = z.enum(['unbound', 'wait_channel', 'active']);
 export const listenScope = z.enum(['all_joined', 'active_only']);
-export const hostPermissionMode = z.enum(['dontAsk', 'acceptEdits', 'plan', 'default', 'bypassPermissions']);
-export const hostSandboxMode = z.enum(['read-only', 'workspace-write', 'danger-full-access']);
+/** @param {{ type: string, values?: { value: string }[] }} spec */
+function optionSchema(spec, input = false) {
+  switch (spec.type) {
+    case 'enum': {
+      const [first, ...rest] = (spec.values || []).map((v) => v.value);
+      return z.enum([first, ...rest]);
+    }
+    case 'boolean': return z.boolean();
+    // A panel or the CLI may send a list as comma-separated text.
+    case 'list': return input ? z.union([z.array(z.string()), z.string()]) : z.array(z.string());
+    default: return z.string();
+  }
+}
 
+// The options a panel may send to change a target, all optional.
+export function targetOptionInputs() {
+  return Object.fromEntries(listTargetOptions().map(({ key, spec }) => [key, optionSchema(spec, true).optional()]));
+}
+
+// A target's own fields, then every delivery option a host profile declares
+// (src/hosts): a host's new option reaches the panel's types from there.
 export const identityTarget = strict({
   adapter: z.string(),
   sessionId: z.string(),
   cwd: z.string(),
   bin: z.string(),
-  model: z.string(),
   timeoutSec: z.number(),
   autoCreateSession: z.boolean(),
-  permissionMode: hostPermissionMode,
-  allowedTools: z.array(z.string()),
-  sandbox: hostSandboxMode,
-  approveForMe: z.boolean(),
-  trust: z.boolean(),
-  skipGitRepoCheck: z.boolean(),
   extraArgs: z.array(z.string()),
+  ...Object.fromEntries(listTargetOptions().map(({ key, spec }) => [key, optionSchema(spec)])),
 });
 
 export const hostAdapterCapabilities = row({
   livePane: z.boolean().optional(),
   autoCreateSession: z.boolean().optional(),
   customCwd: z.boolean().optional(),
-  permissionMode: z.boolean().optional(),
-  sandbox: z.boolean().optional(),
-  approveForMe: z.boolean().optional(),
-  trust: z.boolean().optional(),
-  skipGitRepoCheck: z.boolean().optional(),
-  model: z.boolean().optional(),
-  allowedTools: z.boolean().optional(),
+  backgroundWhenBound: z.boolean().optional(),
+});
+
+export const hostOptionType = z.enum(['enum', 'boolean', 'list', 'text']);
+
+export const hostOptionValue = strict({ value: z.string(), label: z.string() });
+
+// A delivery option as the settings panel draws it.
+export const hostOption = strict({
+  key: z.string(),
+  type: hostOptionType,
+  label: z.string(),
+  default: z.union([z.string(), z.boolean(), z.array(z.string())]),
+  values: z.array(hostOptionValue).optional(),
+  placeholder: z.string().optional(),
+  panel: z.boolean(),
 });
 
 export const hostAdapterInfo = strict({
@@ -58,6 +80,7 @@ export const hostAdapterInfo = strict({
   defaultTimeoutSec: z.number().optional(),
   sessionEnvVars: z.array(z.string()).optional(),
   capabilities: hostAdapterCapabilities.optional(),
+  options: z.array(hostOption),
   bin: z.string(),
   found: z.boolean(),
   source: z.string(),
@@ -210,12 +233,6 @@ export const safeAppFactory = strict({
   authNotice: authNotice.nullish(),
 });
 
-export const agentApiInfo = row({
-  bin: z.string(),
-  found: z.boolean(),
-  source: z.string(),
-});
-
 export const sidecarHealth = row({
   pid: z.number().optional(),
   status: z.string().optional(),
@@ -225,7 +242,6 @@ export const sidecarHealth = row({
   identityCount: z.number().optional(),
   activeIdentityCount: z.number().optional(),
   activeChannelCount: z.number().optional(),
-  agentApi: agentApiInfo.optional(),
   hostAdapters: z.array(hostAdapterInfo).optional(),
   lastEventAt: z.number().optional(),
   lastError: z.string().optional(),
@@ -333,7 +349,6 @@ export const panelPayload = strict({
   authNotice: authNotice.nullish(),
   appFactory: safeAppFactory.optional(),
   sidecar: sidecarHealth.optional(),
-  agentApi: agentApiInfo.optional(),
   activeHostId: z.string().optional(),
   pollMode: z.string().optional(),
   hostProfile: hostProfile.optional(),

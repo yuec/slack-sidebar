@@ -9,7 +9,6 @@ import {
   getSafeIdentitySummary,
 } from '../shared/config.mjs';
 import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
-import { getAgentApiResolution } from '../shared/paths.mjs';
 import { buildKnownMentionUsers } from '../shared/slack-api.mjs';
 import {
   ACTIVE_HOST,
@@ -61,7 +60,6 @@ export function getSidecarHealth(db) {
       identityCount: 0,
       activeIdentityCount: 0,
       activeChannelCount: 0,
-      agentApi: getAgentApiResolution(),
       lastEventAt: 0,
       lastError: '',
       updatedAt: 0,
@@ -70,7 +68,6 @@ export function getSidecarHealth(db) {
   const stale = Date.now() - Number(hb.updatedAt || 0) > 20000;
   return {
     ...hb,
-    agentApi: hb.agentApi || getAgentApiResolution(),
     running: !stale && hb.status !== 'stopped',
     stale,
   };
@@ -201,7 +198,6 @@ export function toSelfIdentity(ident) {
 
 export async function buildUiState(db, cfg, { paneId = null, identityId = null, limit = 60 } = {}) {
   const sidecar = getSidecarHealth(db);
-  const agentApi = getAgentApiResolution();
   const hostAdapters = getScopedHostAdapters(cfg);
   const appFactory = getSafeAppFactorySummary(
     cfg.appFactory,
@@ -236,7 +232,6 @@ export async function buildUiState(db, cfg, { paneId = null, identityId = null, 
       authNotice: null,
       appFactory,
       sidecar,
-      agentApi,
       activeHostId: ACTIVE_HOST,
       pollMode: ACTIVE_POLL_MODE,
       hostProfile: HOST_UI,
@@ -322,7 +317,6 @@ export async function buildUiState(db, cfg, { paneId = null, identityId = null, 
     authNotice,
     appFactory,
     sidecar,
-    agentApi,
     activeHostId: ACTIVE_HOST,
     pollMode: ACTIVE_POLL_MODE,
     hostProfile: HOST_UI,

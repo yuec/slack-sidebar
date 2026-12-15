@@ -13,13 +13,18 @@ export function getDefaultDataDir(homeDir = os.homedir()) {
   return path.join(homeDir, '.slack-sidebar');
 }
 
+// The host this process serves: the hostId given, else SLACK_SIDEBAR_HOST,
+// which every host's plugin sets. Empty when neither names one: there is no
+// default host.
 export function getActiveHostId({ hostId = undefined, env = process.env } = {}) {
   const raw = String(hostId ?? env?.SLACK_SIDEBAR_HOST ?? '')
     .trim()
     .toLowerCase();
-  if (!raw) return 'antigravity';
-  const clean = raw.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-  return clean || 'antigravity';
+  return raw.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+function missingHostError() {
+  return new Error('No host given: set SLACK_SIDEBAR_HOST (each host plugin sets it) or pass --host <id>.');
 }
 
 export function getDefaultHostDataDir(
@@ -27,6 +32,7 @@ export function getDefaultHostDataDir(
   homeDir = os.homedir()
 ) {
   const resolved = getActiveHostId({ hostId, env: {} });
+  if (!resolved) throw missingHostError();
   return path.join(getDefaultDataDir(homeDir), 'hosts', resolved);
 }
 
@@ -55,8 +61,8 @@ export function getDataDirResolution({
   env = process.env,
 } = {}) {
   const resolvedHost = getActiveHostId({ hostId, env });
-  const defaultDir = getDefaultHostDataDir(resolvedHost, homeDir);
   const custom = String(env?.SLACK_SIDEBAR_DATA_DIR || '').trim();
+  const defaultDir = resolvedHost || !custom ? getDefaultHostDataDir(resolvedHost, homeDir) : '';
   return {
     dir: custom ? path.resolve(custom) : defaultDir,
     source: custom ? 'env' : 'host_default',
@@ -165,40 +171,4 @@ export function compareSemverDesc(a, b) {
     if (na !== nb) return nb - na;
   }
   return String(b || '').localeCompare(String(a || ''));
-}
-
-export function getAgentApiResolution() {
-  const envBin = process.env.SLACK_SIDEBAR_AGENTAPI_BIN?.trim();
-  if (envBin) {
-    const isPath = envBin.includes(path.sep) || envBin.startsWith('.');
-    return {
-      bin: envBin,
-      found: isPath ? isExecutableFile(path.resolve(envBin)) : Boolean(findBinaryInPath(envBin)),
-      source: 'env',
-    };
-  }
-
-  const antigravityDefault = path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'agentapi');
-  if (isExecutableFile(antigravityDefault)) {
-    return {
-      bin: antigravityDefault,
-      found: true,
-      source: 'antigravity_default',
-    };
-  }
-
-  const inPath = findBinaryInPath('agentapi');
-  if (inPath) {
-    return {
-      bin: inPath,
-      found: true,
-      source: 'path',
-    };
-  }
-
-  return {
-    bin: 'agentapi',
-    found: false,
-    source: 'fallback',
-  };
 }

@@ -4,7 +4,7 @@
 // Plain TypeScript with no imports at run time: the native pane runs where
 // there is no Node and no DOM, and imports this file from its own package,
 // where the build copies it.
-import type { PanelPayload, PanelTool, PanelToolArgs } from './protocol';
+import type { HostAdapterInfo, PanelPayload, PanelTool, PanelToolArgs, SafeIdentity } from './protocol';
 
 export type { PanelPayload, PanelTool, PanelToolArgs } from './protocol';
 
@@ -34,4 +34,18 @@ export function classifySlackToken(text: string): SlackTokenKind {
   if (clean.startsWith('xoxe.xoxp-')) return 'access';
   if (clean.startsWith('xoxb-')) return 'bot';
   return 'invalid';
+}
+
+// A wakeup still reaches the identity's conversation with no panel open: the
+// CLI of the host it targets is installed, and it has a session or may start
+// one. The poller's dispatch asks the same.
+export function wakesInBackground(
+  identity: Pick<SafeIdentity, 'target'> | null | undefined,
+  hostAdapters: readonly HostAdapterInfo[],
+): boolean {
+  const target = identity?.target;
+  if (!target) return false;
+  const adapter = hostAdapters.find((a) => a.id === target.adapter);
+  if (!adapter?.found) return false;
+  return Boolean(target.sessionId || (target.autoCreateSession && adapter.capabilities?.autoCreateSession));
 }

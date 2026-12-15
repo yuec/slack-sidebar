@@ -34,8 +34,7 @@ import type {
   AuthNotice,
   HostAdapterInfo,
   HostCapabilities,
-  HostPermissionMode,
-  HostSandboxMode,
+  HostOption,
   InboxItem,
   ListenScope,
   OAuthStatus,
@@ -43,7 +42,22 @@ import type {
   SafeConfig,
   SafeIdentity,
 } from '@/types';
-import { classifySlackToken, isOAuthPending } from '../../client/panel-client';
+import { classifySlackToken, isOAuthPending, type PanelToolArgs } from '../../client/panel-client';
+
+type SaveSettingsPatch = Omit<PanelToolArgs['app_save_identity_settings'], 'paneId'>;
+type TargetPatch = NonNullable<SaveSettingsPatch['target']>;
+type OptionValue = string | boolean | string[];
+
+// Each host profile declares its own delivery options (src/hosts); a target
+// keeps every host's under its key.
+function optionValuesOf(target: SafeIdentity['target'] | undefined, adapters: HostAdapterInfo[]) {
+  const stored = (target ?? {}) as unknown as Record<string, OptionValue | undefined>;
+  const values: Record<string, OptionValue> = {};
+  for (const option of adapters.flatMap((a) => a.options)) {
+    values[option.key] = stored[option.key] ?? option.default;
+  }
+  return values;
+}
 
 interface SettingsSheetProps {
   open: boolean;
@@ -68,34 +82,7 @@ interface SettingsSheetProps {
     configRefreshToken?: string;
     clear?: boolean;
   }) => Promise<void>;
-  onSaveSettings: (patch: {
-    identityId?: string;
-    name?: string;
-    aliases?: string;
-    enabled?: boolean;
-    listenScope?: ListenScope;
-    pollIntervalSec: number;
-    clearBoundConversation?: boolean;
-    target?: {
-      adapter?: string;
-      sessionId?: string;
-      cwd?: string;
-      model?: string;
-      autoCreateSession?: boolean;
-      permissionMode?: HostPermissionMode;
-      sandbox?: HostSandboxMode;
-    };
-    wakeup?: {
-      enabled: boolean;
-      triggerOnMention: boolean;
-      triggerOnDirectMessage: boolean;
-      triggerOnAllMessages: boolean;
-      triggerKeywords: string;
-      maxAutomatedHops: number;
-      cooldownSec: number;
-      autoHandshake: boolean;
-    };
-  }) => Promise<string>;
+  onSaveSettings: (patch: SaveSettingsPatch) => Promise<string>;
   onClearLogs: (identityId: string) => Promise<void>;
 }
 
@@ -132,10 +119,8 @@ export function SettingsSheet({
   const [targetAdapter, setTargetAdapter] = useState('');
   const [targetSessionId, setTargetSessionId] = useState('');
   const [targetCwd, setTargetCwd] = useState('');
-  const [targetModel, setTargetModel] = useState('');
   const [targetAutoCreateSession, setTargetAutoCreateSession] = useState(false);
-  const [targetPermissionMode, setTargetPermissionMode] = useState<HostPermissionMode>('dontAsk');
-  const [targetSandbox, setTargetSandbox] = useState<HostSandboxMode>('workspace-write');
+  const [targetOptions, setTargetOptions] = useState<Record<string, OptionValue>>({});
   const [wakeEnabled, setWakeEnabled] = useState(true);
   const [wakeMention, setWakeMention] = useState(true);
   const [wakeDm, setWakeDm] = useState(true);
@@ -171,10 +156,8 @@ export function SettingsSheet({
       setTargetAdapter(curTarget?.adapter || availableAdapters[0]?.id || '');
       setTargetSessionId(curTarget?.sessionId ?? '');
       setTargetCwd(curTarget?.cwd || '');
-      setTargetModel(curTarget?.model || '');
       setTargetAutoCreateSession(Boolean(curTarget?.autoCreateSession));
-      setTargetPermissionMode(curTarget?.permissionMode || 'dontAsk');
-      setTargetSandbox(curTarget?.sandbox || 'workspace-write');
+      setTargetOptions(optionValuesOf(curTarget, availableAdapters));
       setWakeEnabled(Boolean(boundIdentity.wakeup?.enabled));
       setWakeMention(boundIdentity.wakeup?.triggerOnMention !== false);
       setWakeDm(boundIdentity.kind === 'user' && boundIdentity.wakeup?.triggerOnDirectMessage !== false);
@@ -203,6 +186,9 @@ export function SettingsSheet({
     !selectedAdapterInfo?.capabilities?.customCwd &&
     !selectedAdapterInfo?.capabilities?.autoCreateSession;
   const selectedAdapterFound = Boolean(selectedAdapterInfo?.found);
+  const panelOptions: HostOption[] = (selectedAdapterInfo?.options || []).filter((o) => o.panel);
+  const setOption = (key: string, value: OptionValue) =>
+    setTargetOptions((prev) => ({ ...prev, [key]: value }));
 
   const parsedKwList = wakeKeywords
     .split(/[,，\n]/)
@@ -237,11 +223,9 @@ export function SettingsSheet({
                 adapter: selectedAdapterInfo?.id || targetAdapter,
                 sessionId: targetSessionId.trim(),
                 cwd: targetCwd.trim(),
-                model: targetModel.trim(),
                 autoCreateSession: targetAutoCreateSession,
-                permissionMode: targetPermissionMode,
-                sandbox: targetSandbox,
-              },
+                ...Object.fromEntries(panelOptions.map((o) => [o.key, targetOptions[o.key] ?? o.default])),
+              } as TargetPatch,
             }
           : {}),
         wakeup: {
@@ -341,7 +325,7 @@ export function SettingsSheet({
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">
-                      {`${selectedAdapterInfo?.label || 'Antigravity'} 离线唤醒`}
+                      {`${selectedAdapterInfo?.label || boundIdentity.target.adapter || '宿主'} 离线唤醒`}
                     </span>
                     <span
                       className="text-foreground"
@@ -599,57 +583,14 @@ export function SettingsSheet({
                         </div>
                       ) : null}
 
-                      {selectedAdapterInfo?.capabilities?.model ? (
-                        <div className="space-y-1.5">
-                          <Label htmlFor="set-target-model">指定模型 (可选)</Label>
-                          <Input
-                            id="set-target-model"
-                            value={targetModel}
-                            onChange={(e) => setTargetModel(e.target.value)}
-                            placeholder="留空使用客户端默认模型"
-                          />
-                        </div>
-                      ) : null}
-
-                      {selectedAdapterInfo?.capabilities?.permissionMode ? (
-                        <div className="space-y-1.5">
-                          <Label htmlFor="set-target-perm">Claude 权限模式</Label>
-                          <Select
-                            value={targetPermissionMode}
-                            onValueChange={(v) => setTargetPermissionMode(v as HostPermissionMode)}
-                          >
-                            <SelectTrigger id="set-target-perm">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="dontAsk">dontAsk（无头安全拒绝需审批项，推荐）</SelectItem>
-                              <SelectItem value="acceptEdits">acceptEdits（自动放行文件编辑）</SelectItem>
-                              <SelectItem value="plan">plan（只读规划模式）</SelectItem>
-                              <SelectItem value="default">default</SelectItem>
-                              <SelectItem value="bypassPermissions">bypassPermissions（跳过权限校验）</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ) : null}
-
-                      {selectedAdapterInfo?.capabilities?.sandbox ? (
-                        <div className="space-y-1.5">
-                          <Label htmlFor="set-target-sandbox">Codex 沙箱策略</Label>
-                          <Select
-                            value={targetSandbox}
-                            onValueChange={(v) => setTargetSandbox(v as HostSandboxMode)}
-                          >
-                            <SelectTrigger id="set-target-sandbox">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="workspace-write">workspace-write（工作区可写，推荐）</SelectItem>
-                              <SelectItem value="read-only">read-only（只读分析）</SelectItem>
-                              <SelectItem value="danger-full-access">danger-full-access（完全访问）</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ) : null}
+                      {panelOptions.map((option) => (
+                        <HostOptionField
+                          key={option.key}
+                          option={option}
+                          value={targetOptions[option.key] ?? option.default}
+                          onChange={(value) => setOption(option.key, value)}
+                        />
+                      ))}
                     </div>
                   ) : null}
                 </div>
@@ -953,5 +894,60 @@ export function SettingsSheet({
         ) : null}
       </div>
     </section>
+  );
+}
+
+// One delivery option a host profile declares, drawn by its type.
+function HostOptionField({
+  option,
+  value,
+  onChange,
+}: {
+  option: HostOption;
+  value: OptionValue;
+  onChange: (value: OptionValue) => void;
+}) {
+  const id = `set-target-option-${option.key}`;
+  if (option.type === 'boolean') {
+    return (
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor={id} className="font-normal cursor-pointer">
+          {option.label}
+        </Label>
+        <Switch id={id} checked={value === true} onCheckedChange={onChange} />
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>{option.label}</Label>
+      {option.type === 'enum' ? (
+        <Select value={String(value)} onValueChange={onChange}>
+          <SelectTrigger id={id}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {(option.values || []).map((v) => (
+              <SelectItem key={v.value} value={v.value}>
+                {v.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <Input
+          id={id}
+          value={Array.isArray(value) ? value.join(', ') : String(value)}
+          onChange={(e) =>
+            onChange(
+              option.type === 'list'
+                ? e.target.value.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean)
+                : e.target.value
+            )
+          }
+          placeholder={option.placeholder}
+        />
+      )}
+    </div>
   );
 }

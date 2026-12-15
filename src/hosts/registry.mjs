@@ -1,16 +1,13 @@
 import { spawn } from 'node:child_process';
-import { getActiveHostId } from '../shared/paths.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { findBinaryInPath, getActiveHostId, isExecutableFile } from '../shared/paths.mjs';
 
 const ADAPTERS = new Map();
 
-const VALID_PERMISSION_MODES = new Set([
-  'dontAsk',
-  'acceptEdits',
-  'plan',
-  'default',
-  'bypassPermissions',
-]);
-const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+// Every target has these fields. A host's own delivery settings are options.
+const TARGET_FIELDS = new Set(['adapter', 'sessionId', 'cwd', 'bin', 'timeoutSec', 'autoCreateSession', 'extraArgs']);
+const OPTION_TYPES = new Set(['enum', 'boolean', 'list', 'text']);
 
 // A host's adapter is its profile: everything that differs between hosts is
 // declared here, so shared code asks the profile instead of naming a host.
@@ -18,6 +15,8 @@ const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-ful
 //                  { from: 'meta' } (each call's _meta.threadId),
 //                  { from: 'env', envVar } (fixed when the MCP process starts)
 //                  or { from: 'none' }
+//   sessionEnvVars environment variables the model can read to learn its
+//                  conversation; session.envVar is always one of them
 //   pollMode       who runs the poller: 'managed' (a detached process the MCP
 //                  server supervises), 'embedded' (inside the MCP server) or
 //                  'external' (the host starts it)
@@ -29,12 +28,28 @@ const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-ful
 //   manifestPath          the package manifest that carries the version
 //   handshakePrompt(identity)  optional; the message that registers a binding
 //   package        the plugin package built for the host: its folder, the
-//                  manifest that names it, the files kept in the folder and
-//                  the files the build copies in ([from, to] in the repository)
+//                  manifest that names it, the MCP config that starts the
+//                  server, the files kept in the folder and the files the
+//                  build copies in ([from, to] in the repository). check({
+//                  json, native, root, dir }) asserts what only this host's
+//                  marketplace needs; scripts/build-plugin.mjs runs it
 //   docs           what the README's host tables say about the host
 //                  (scripts/gen-docs.mjs): its name, how to open the panel,
 //                  the panel's form, sync and notify notes, and the session
 //                  note when session.from is none
+//   binary         the CLI that delivers wakeups: { name, envVar, candidates,
+//                  candidatesFirst }. The lookup takes a target's own path,
+//                  then $envVar, then name on PATH, then each executable
+//                  candidates({ homeDir, env }) yields ({ path, source }), in
+//                  order; candidatesFirst looks at the candidates before PATH.
+//                  A host with another lookup gives resolveBinary instead.
+//   options        the delivery settings the host's CLI takes, each kept on
+//                  an identity's target under its key: { key: { type, label,
+//                  default, values, placeholder, panel } }. type is enum (with
+//                  values: [{ value, label }]), boolean, list (of strings) or
+//                  text. The settings panel shows those with panel: true, and
+//                  `slack-sidebar identity bind` takes each as --<kebab-key>.
+//                  Hosts that share a key declare the same type and values.
 //   capabilities.backgroundWhenBound  a bound session always takes wakeups
 //                  in the background, never through a live panel
 const POLL_MODES = new Set(['external', 'embedded', 'managed', 'disabled']);
@@ -61,6 +76,56 @@ export const ALL_HOSTS = Object.freeze({
   capabilities: Object.freeze({}),
 });
 
+function namedBinary(bin, source, env) {
+  const isPath = bin.includes(path.sep) || bin.startsWith('.');
+  return {
+    bin,
+    found: isPath ? isExecutableFile(path.resolve(bin)) : Boolean(findBinaryInPath(bin, env)),
+    source,
+  };
+}
+
+// Where a host's CLI is, from the binary its profile declares.
+export function resolveDeclaredBinary(binary, overrideBin = '', { homeDir = os.homedir(), env = process.env } = {}) {
+  const override = String(overrideBin || '').trim();
+  if (override) return namedBinary(override, 'target_override', env);
+  const fromEnv = binary.envVar ? String(env?.[binary.envVar] || '').trim() : '';
+  if (fromEnv) return namedBinary(fromEnv, 'env', env);
+  const onPath = () => {
+    const bin = findBinaryInPath(binary.name, env);
+    return bin ? { bin, found: true, source: 'path' } : null;
+  };
+  if (!binary.candidatesFirst) {
+    const found = onPath();
+    if (found) return found;
+  }
+  for (const candidate of binary.candidates?.({ homeDir, env }) || []) {
+    if (candidate?.path && isExecutableFile(candidate.path)) {
+      return { bin: candidate.path, found: true, source: candidate.source };
+    }
+  }
+  return (binary.candidatesFirst && onPath()) || { bin: binary.name, found: false, source: 'fallback' };
+}
+
+function checkOptions(id, options) {
+  for (const [key, spec] of Object.entries(options)) {
+    const where = `Host "${id}" option "${key}"`;
+    if (TARGET_FIELDS.has(key)) throw new Error(`${where} reuses a target field`);
+    if (!OPTION_TYPES.has(spec?.type)) throw new Error(`${where} needs a type of enum, boolean, list or text`);
+    if (!spec.label) throw new Error(`${where} needs a label`);
+    if (spec.type === 'enum' && !spec.values?.some((v) => v.value === spec.default)) {
+      throw new Error(`${where} needs values that include its default`);
+    }
+    for (const other of ADAPTERS.values()) {
+      const theirs = other.id !== id && other.options[key];
+      const valuesOf = (o) => JSON.stringify((o.values || []).map((v) => v.value));
+      if (theirs && (theirs.type !== spec.type || valuesOf(theirs) !== valuesOf(spec))) {
+        throw new Error(`${where} differs from the one host "${other.id}" declares`);
+      }
+    }
+  }
+}
+
 export function registerHostAdapter(adapter) {
   if (!adapter || typeof adapter !== 'object') {
     throw new Error('Host adapter must be an object');
@@ -80,6 +145,7 @@ export function registerHostAdapter(adapter) {
     opensSystemBrowser: false,
     bindingInstruction: '',
     manifestPath: 'plugin.json',
+    options: {},
     ...adapter,
     id,
   };
@@ -92,6 +158,13 @@ export function registerHostAdapter(adapter) {
   if (!SESSION_SOURCES.has(normalized.session?.from) ||
       (normalized.session.from === 'env' && !normalized.session.envVar)) {
     throw new Error(`Host "${id}" needs session.from of meta, env (with envVar) or none`);
+  }
+  checkOptions(id, normalized.options);
+  const envVar = normalized.session.from === 'env' ? normalized.session.envVar : '';
+  normalized.sessionEnvVars = [...new Set([envVar, ...normalized.sessionEnvVars].filter(Boolean))];
+  if (typeof normalized.resolveBinary !== 'function') {
+    if (!normalized.binary?.name) throw new Error(`Host "${id}" needs binary.name or resolveBinary`);
+    normalized.resolveBinary = (overrideBin, options) => resolveDeclaredBinary(normalized.binary, overrideBin, options);
   }
   ADAPTERS.set(id, normalized);
   return normalized;
@@ -113,17 +186,12 @@ export function listHostAdapterIds() {
   return Array.from(ADAPTERS.keys());
 }
 
-export function getHostAdapter(id, { strict = false } = {}) {
+// The registered adapter with this id, or null. No id means no adapter.
+export function getHostAdapter(id) {
   const clean = String(id || '')
     .trim()
     .toLowerCase();
-  if (clean && ADAPTERS.has(clean)) {
-    return ADAPTERS.get(clean);
-  }
-  if (strict || clean) {
-    return null;
-  }
-  return ADAPTERS.get('antigravity') || listHostAdapters()[0] || null;
+  return ADAPTERS.get(clean) || null;
 }
 
 // The profile of a host the server runs as. An unknown host is an error, never
@@ -133,6 +201,9 @@ export function getHostProfile(id) {
     .trim()
     .toLowerCase();
   if (clean === ALL_HOSTS.id) return ALL_HOSTS;
+  if (!clean) {
+    throw new Error(`No host given: set SLACK_SIDEBAR_HOST to one of ${listHostAdapterIds().join(', ')}, ${ALL_HOSTS.id}`);
+  }
   const adapter = ADAPTERS.get(clean);
   if (!adapter) {
     throw new Error(`Unknown host "${id}". Valid hosts: ${listHostAdapterIds().join(', ')}, ${ALL_HOSTS.id}`);
@@ -165,7 +236,7 @@ export function threadAdapterOf(profile) {
 }
 
 export function deliversInBackgroundWhenBound(target) {
-  return Boolean(target?.sessionId && getHostAdapter(target.adapter, { strict: true })?.capabilities?.backgroundWhenBound);
+  return Boolean(target?.sessionId && getHostAdapter(target.adapter)?.capabilities?.backgroundWhenBound);
 }
 
 export function buildHandshakePrompt(identity) {
@@ -206,65 +277,90 @@ function clampTimeoutSec(val) {
   return Math.max(0, Math.min(3600, Math.round(n)));
 }
 
-export function normalizeIdentityTarget(rawTarget = {}, { defaultAdapter = '' } = {}) {
+// A target that names no adapter goes to the adapter that delivers to this
+// server's conversations. With no host given there is none.
+function defaultTargetAdapterId() {
+  const active = getActiveHostId();
+  return active ? threadAdapterOf(active === ALL_HOSTS.id ? ALL_HOSTS : ADAPTERS.get(active)) : '';
+}
+
+// Every option some host declares, with the first declaration of each key.
+function allTargetOptions() {
+  const options = new Map();
+  for (const adapter of ADAPTERS.values()) {
+    for (const [key, spec] of Object.entries(adapter.options)) {
+      if (!options.has(key)) options.set(key, spec);
+    }
+  }
+  return options;
+}
+
+function normalizeOption(spec, raw) {
+  switch (spec.type) {
+    case 'enum': {
+      const value = typeof raw === 'string' ? raw.trim() : raw;
+      return spec.values.some((v) => v.value === value) ? value : spec.default;
+    }
+    case 'boolean': return typeof raw === 'boolean' ? raw : Boolean(spec.default);
+    case 'list': return raw === undefined ? [...(spec.default || [])] : normalizeStringList(raw, 30);
+    default: return typeof raw === 'string' ? raw.trim() : String(spec.default ?? '');
+  }
+}
+
+// A target keeps every host's options, so switching its adapter loses none.
+// Each takes the target's own host's declaration when it has one.
+export function normalizeIdentityTarget(rawTarget = {}) {
   const src = rawTarget && typeof rawTarget === 'object' ? rawTarget : {};
-  const activeHost = getActiveHostId();
-  const fallbackId =
-    defaultAdapter || (activeHost && activeHost !== 'all' ? activeHost : 'antigravity');
-  const adapterObj =
-    getHostAdapter(src.adapter, { strict: true }) ||
-    getHostAdapter(fallbackId, { strict: true }) ||
-    getHostAdapter('');
-  const adapterId = adapterObj?.id || 'antigravity';
-  const defaultAutoCreate = Boolean(adapterObj?.capabilities?.autoCreateSession);
-
-  const sessionId = typeof src.sessionId === 'string' ? src.sessionId.trim() : '';
-
-  const permRaw = typeof src.permissionMode === 'string' ? src.permissionMode.trim() : '';
-  const permissionMode = VALID_PERMISSION_MODES.has(permRaw) ? permRaw : 'dontAsk';
-
-  const sandboxRaw = typeof src.sandbox === 'string' ? src.sandbox.trim() : '';
-  const sandbox = VALID_SANDBOX_MODES.has(sandboxRaw) ? sandboxRaw : 'workspace-write';
-
+  const adapterObj = getHostAdapter(src.adapter) || getHostAdapter(defaultTargetAdapterId());
   const extraArgs = Array.isArray(src.extraArgs)
     ? src.extraArgs.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 30)
     : [];
-
-  const canonical = {
-    adapter: adapterId,
-    sessionId,
+  const target = {
+    adapter: adapterObj?.id || '',
+    sessionId: typeof src.sessionId === 'string' ? src.sessionId.trim() : '',
     cwd: typeof src.cwd === 'string' ? src.cwd.trim() : '',
     bin: typeof src.bin === 'string' ? src.bin.trim() : '',
-    model: typeof src.model === 'string' ? src.model.trim() : '',
     timeoutSec: clampTimeoutSec(src.timeoutSec),
     autoCreateSession:
-      typeof src.autoCreateSession === 'boolean' ? src.autoCreateSession : defaultAutoCreate,
-    permissionMode,
-    allowedTools: normalizeStringList(src.allowedTools, 30, { deduplicate: true }),
-    sandbox,
-    approveForMe: Boolean(src.approveForMe),
-    trust: Boolean(src.trust),
-    skipGitRepoCheck: Boolean(src.skipGitRepoCheck),
+      typeof src.autoCreateSession === 'boolean' ? src.autoCreateSession : Boolean(adapterObj?.capabilities?.autoCreateSession),
     extraArgs,
   };
-
-  return canonical;
+  for (const [key, spec] of allTargetOptions()) {
+    target[key] = normalizeOption(adapterObj?.options[key] || spec, src[key]);
+  }
+  return target;
 }
 
 export function getSafeTargetSummary(target) {
-  const norm = normalizeIdentityTarget(target);
-  return {
-    ...norm,
-    allowedTools: [...norm.allowedTools],
-    extraArgs: [...norm.extraArgs],
-  };
+  return Object.fromEntries(
+    Object.entries(normalizeIdentityTarget(target)).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])
+  );
+}
+
+// The options as the panel and the CLI list them.
+export function describeHostOptions(adapter) {
+  return Object.entries(adapter.options).map(([key, spec]) => ({
+    key,
+    type: spec.type,
+    label: spec.label,
+    default: spec.type === 'list' ? [...(spec.default || [])] : spec.default ?? (spec.type === 'boolean' ? false : ''),
+    ...(spec.values ? { values: spec.values.map(({ value, label }) => ({ value, label })) } : {}),
+    ...(spec.placeholder ? { placeholder: spec.placeholder } : {}),
+    panel: Boolean(spec.panel),
+  }));
+}
+
+// Every option key any host declares, with the hosts that declare it.
+export function listTargetOptions() {
+  return Array.from(allTargetOptions(), ([key, spec]) => ({
+    key,
+    spec,
+    hosts: listHostAdapters().filter((a) => a.options[key]).map((a) => a.id),
+  }));
 }
 
 function toSafeAdapterSummary(adapter, overrideBin = '') {
-  const resolved =
-    typeof adapter.resolveBinary === 'function'
-      ? adapter.resolveBinary(overrideBin)
-      : { bin: overrideBin || adapter.id, found: false, source: 'fallback' };
+  const resolved = adapter.resolveBinary(overrideBin);
   return {
     id: adapter.id,
     label: adapter.label || adapter.id,
@@ -273,6 +369,7 @@ function toSafeAdapterSummary(adapter, overrideBin = '') {
     defaultTimeoutSec: Number(adapter.defaultTimeoutSec || 600),
     sessionEnvVars: Array.isArray(adapter.sessionEnvVars) ? [...adapter.sessionEnvVars] : [],
     capabilities: { ...(adapter.capabilities || {}) },
+    options: describeHostOptions(adapter),
     bin: String(resolved?.bin || ''),
     found: Boolean(resolved?.found),
     source: String(resolved?.source || 'fallback'),
@@ -280,7 +377,7 @@ function toSafeAdapterSummary(adapter, overrideBin = '') {
 }
 
 export function resolveHostBinaryForId(hostId, overrideBin = '') {
-  const adapter = getHostAdapter(hostId, { strict: true }) || getHostAdapter('');
+  const adapter = getHostAdapter(hostId);
   if (!adapter) return null;
   return toSafeAdapterSummary(adapter, overrideBin);
 }
@@ -316,7 +413,7 @@ export function buildHostUiToolMeta(hostId, resourceUri, title = 'Slack') {
   if (!cleanHost || cleanHost === 'all') {
     return buildMergedUiToolMeta(resourceUri, title);
   }
-  const adapter = getHostAdapter(cleanHost, { strict: true });
+  const adapter = getHostAdapter(cleanHost);
   // A host that draws its own pane is offered no MCP App.
   const meta = adapter?.panel === 'native' ? {} : { ui: { resourceUri } };
   if (adapter && typeof adapter.buildUiToolMeta === 'function') {
@@ -521,14 +618,8 @@ export async function dispatchToHostTarget(
   }
 
   const binInfo = execFn
-    ? {
-        bin: target.bin || (typeof adapter.resolveBinary === 'function' ? adapter.resolveBinary('').bin : adapter.id),
-        found: true,
-        source: 'exec_override',
-      }
-    : typeof adapter.resolveBinary === 'function'
-      ? adapter.resolveBinary(target.bin)
-      : { bin: target.bin || adapter.id, found: false, source: 'fallback' };
+    ? { bin: target.bin || adapter.resolveBinary('').bin, found: true, source: 'exec_override' }
+    : adapter.resolveBinary(target.bin);
 
   if (!binInfo.found) {
     const err = new Error(`Host CLI not found for adapter "${adapter.id}" (${binInfo.bin})`);

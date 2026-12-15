@@ -1,12 +1,8 @@
-import os from 'node:os';
+import assert from 'node:assert/strict';
 import path from 'node:path';
 import { checkCodexReceipt, queueIfCodexBusy, readCodexThreadDirectory } from './codex-thread.mjs';
 import { createCodexPollingGuard } from './codex-lifecycle.mjs';
 import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
-import {
-  findBinaryInPath,
-  isExecutableFile,
-} from '../shared/paths.mjs';
 
 function extractItemText(item) {
   if (!item || typeof item !== 'object') return '';
@@ -49,7 +45,23 @@ export const codexAdapter = {
   package: {
     dir: 'plugins/slack-sidebar',
     manifest: 'plugins/slack-sidebar/plugin.json',
+    mcpConfig: 'plugins/slack-sidebar/mcp.json',
     files: ['plugin.json', 'mcp.json'],
+    // The ChatGPT/Codex marketplace lists the package and installs it by id.
+    check({ json, root, dir }) {
+      const manifest = json('plugins/slack-sidebar/plugin.json');
+      const mcp = json('plugins/slack-sidebar/mcp.json');
+      const market = json('.agents/plugins/marketplace.json');
+      const listed = market.plugins.find((item) => item.name === manifest.name);
+      const ui = manifest.extensions['com.openai'].interface;
+      assert.equal(manifest.$schema, 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json');
+      assert.equal(mcp.$schema, 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json');
+      assert.equal(path.resolve(root, listed.source.path), dir);
+      assert.equal(listed.category, ui.category);
+      assert.ok(ui.shortDescription.trim() && [...ui.shortDescription].length <= 30);
+      assert.equal(mcp.mcpServers[manifest.name].env.SLACK_SIDEBAR_PLUGIN_ID, manifest.name + '@' + market.name);
+      return [ui.logo, ui.composerIcon];
+    },
   },
   // One poller for the desktop service; a thread's stdio process comes and goes.
   pollMode: 'managed',
@@ -62,13 +74,25 @@ export const codexAdapter = {
     livePane: true,
     autoCreateSession: true,
     customCwd: true,
-    permissionMode: false,
-    sandbox: true,
-    approveForMe: true,
-    trust: true,
-    skipGitRepoCheck: true,
-    model: true,
-    allowedTools: false,
+  },
+  // Passed to `codex exec`. A resumed thread keeps its own sandbox and
+  // approvals: only model, trust and skipGitRepoCheck apply to it.
+  options: {
+    model: { type: 'text', label: '指定模型 (可选)', placeholder: '留空使用客户端默认模型', panel: true },
+    sandbox: {
+      type: 'enum',
+      label: 'Codex 沙箱策略',
+      default: 'workspace-write',
+      values: [
+        { value: 'workspace-write', label: 'workspace-write（工作区可写，推荐）' },
+        { value: 'read-only', label: 'read-only（只读分析）' },
+        { value: 'danger-full-access', label: 'danger-full-access（完全访问）' },
+      ],
+      panel: true,
+    },
+    approveForMe: { type: 'boolean', label: '新对话自动批准（--approve-for-me）' },
+    trust: { type: 'boolean', label: '信任工作目录（--trust）' },
+    skipGitRepoCheck: { type: 'boolean', label: '跳过 Git 仓库检查（--skip-git-repo-check）' },
   },
   buildUiToolMeta() {
     return {
@@ -77,52 +101,14 @@ export const codexAdapter = {
       },
     };
   },
-  resolveBinary(overrideBin = '', { homeDir = os.homedir(), env = process.env } = {}) {
-    const clean = String(overrideBin || '').trim();
-    if (clean) {
-      const isPath = clean.includes(path.sep) || clean.startsWith('.');
-      return {
-        bin: clean,
-        found: isPath
-          ? isExecutableFile(path.resolve(clean))
-          : Boolean(findBinaryInPath(clean, env)),
-        source: 'target_override',
-      };
-    }
-
-    const envBin = String(env?.SLACK_SIDEBAR_CODEX_BIN || '').trim();
-    if (envBin) {
-      const isPath = envBin.includes(path.sep) || envBin.startsWith('.');
-      return {
-        bin: envBin,
-        found: isPath
-          ? isExecutableFile(path.resolve(envBin))
-          : Boolean(findBinaryInPath(envBin, env)),
-        source: 'env',
-      };
-    }
-
-    const inPath = findBinaryInPath('codex', env);
-    if (inPath) {
-      return { bin: inPath, found: true, source: 'path' };
-    }
-
-    const localBin = path.join(homeDir, '.local', 'bin', 'codex');
-    if (isExecutableFile(localBin)) {
-      return { bin: localBin, found: true, source: 'local_bin' };
-    }
-
-    const chatgptBundle = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
-    if (isExecutableFile(chatgptBundle)) {
-      return { bin: chatgptBundle, found: true, source: 'chatgpt_desktop_bundle' };
-    }
-
-    const codexBundle = '/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex';
-    if (isExecutableFile(codexBundle)) {
-      return { bin: codexBundle, found: true, source: 'codex_desktop_bundle' };
-    }
-
-    return { bin: 'codex', found: false, source: 'fallback' };
+  binary: {
+    name: 'codex',
+    envVar: 'SLACK_SIDEBAR_CODEX_BIN',
+    *candidates({ homeDir }) {
+      yield { path: path.join(homeDir, '.local', 'bin', 'codex'), source: 'local_bin' };
+      yield { path: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', source: 'chatgpt_desktop_bundle' };
+      yield { path: '/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex', source: 'codex_desktop_bundle' };
+    },
   },
   buildInvocation(identity, item, { bin } = {}) {
     const target = identity?.target || {};

@@ -35,6 +35,9 @@ function httpGetLocal(url) {
 }
 
 const __filename = fileURLToPath(import.meta.url);
+// Each host's plugin sets SLACK_SIDEBAR_HOST and nothing defaults it. These
+// tests run as Antigravity unless a test names another host.
+process.env.SLACK_SIDEBAR_HOST = 'antigravity';
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
@@ -2084,6 +2087,8 @@ test('Bot Manifest YAML escaping, App Factory token rotation with SQLite lock, a
     assert.ok(yaml.includes('https://yuec.github.io/slack-sidebar/oauth-callback.html'));
     assert.ok(yaml.includes('\\"Tech-Lead\\"'));
     const rootBotManifest = fs.readFileSync(path.join(PLUGIN_ROOT, 'slack-bot-manifest.yaml'), 'utf8');
+    assert.equal(rootBotManifest, formatBotManifestYaml({ includeOAuthRedirect: false }),
+      'slack-bot-manifest.yaml must match the manifest the panel creates');
     assert.ok(rootBotManifest.includes('channels:join'));
     assert.ok(rootBotManifest.includes('chat:write'));
     assert.ok(rootBotManifest.includes('socket_mode_enabled: false'));
@@ -3096,7 +3101,8 @@ test('Host Adapter session removal, and scoped exclusive binding', async () => {
 
 test('Claude Code adapter resolves the newest bundle in any desktop profile, builds flags + stdin, and parses JSON output', async () => {
   const tmpHome = makeTempDir('slack-sidebar-claude-home-');
-  const { claudeCodeAdapter, findClaudeDesktopBinary } = await import('../src/hosts/index.mjs');
+  const { getHostAdapter, findClaudeDesktopBinary } = await import('../src/hosts/index.mjs');
+  const claudeCodeAdapter = getHostAdapter('claude-code');
 
   try {
     const support = path.join(tmpHome, 'Library', 'Application Support');

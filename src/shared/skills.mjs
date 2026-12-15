@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-// The build and both Claude installers use the same explicit package allowlist.
+// The build packs these skills into every host's package, and the checks hold
+// each package to this list.
 export const skillNames = [
   'slack-diagnostics', 'slack-identity', 'slack-inbox', 'slack-reply',
   'slack-search', 'slack-settings', 'slack-sidebar',

@@ -7,13 +7,6 @@ export interface ActiveView {
   [key: string]: unknown;
 }
 
-export interface AgentApiInfo {
-  bin: string;
-  found: boolean;
-  source: string;
-  [key: string]: unknown;
-}
-
 export interface AuthNotice {
   message?: string;
   code?: string;
@@ -54,13 +47,7 @@ export interface HostAdapterCapabilities {
   livePane?: boolean;
   autoCreateSession?: boolean;
   customCwd?: boolean;
-  permissionMode?: boolean;
-  sandbox?: boolean;
-  approveForMe?: boolean;
-  trust?: boolean;
-  skipGitRepoCheck?: boolean;
-  model?: boolean;
-  allowedTools?: boolean;
+  backgroundWhenBound?: boolean;
   [key: string]: unknown;
 }
 
@@ -72,19 +59,33 @@ export interface HostAdapterInfo {
   defaultTimeoutSec?: number;
   sessionEnvVars?: string[];
   capabilities?: HostAdapterCapabilities;
+  options: HostOption[];
   bin: string;
   found: boolean;
   source: string;
 }
 
-export type HostPermissionMode = "dontAsk" | "acceptEdits" | "plan" | "default" | "bypassPermissions";
+export interface HostOption {
+  key: string;
+  type: HostOptionType;
+  label: string;
+  default: string | boolean | string[];
+  values?: HostOptionValue[];
+  placeholder?: string;
+  panel: boolean;
+}
+
+export type HostOptionType = "enum" | "boolean" | "list" | "text";
+
+export interface HostOptionValue {
+  value: string;
+  label: string;
+}
 
 export interface HostProfile {
   opensSystemBrowser: boolean;
   threadAdapter: string;
 }
-
-export type HostSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
 export type IdentityKind = "bot" | "user";
 
@@ -105,16 +106,16 @@ export interface IdentityTarget {
   sessionId: string;
   cwd: string;
   bin: string;
-  model: string;
   timeoutSec: number;
   autoCreateSession: boolean;
-  permissionMode: HostPermissionMode;
+  extraArgs: string[];
+  model: string;
+  permissionMode: "dontAsk" | "acceptEdits" | "plan" | "default" | "bypassPermissions";
   allowedTools: string[];
-  sandbox: HostSandboxMode;
+  sandbox: "workspace-write" | "read-only" | "danger-full-access";
   approveForMe: boolean;
   trust: boolean;
   skipGitRepoCheck: boolean;
-  extraArgs: string[];
 }
 
 export interface IdentityWakeupConfig {
@@ -197,7 +198,6 @@ export interface PanelPayload {
   authNotice?: AuthNotice | null;
   appFactory?: SafeAppFactory;
   sidecar?: SidecarHealth;
-  agentApi?: AgentApiInfo;
   activeHostId?: string;
   pollMode?: string;
   hostProfile?: HostProfile;
@@ -343,7 +343,6 @@ export interface SidecarHealth {
   identityCount?: number;
   activeIdentityCount?: number;
   activeChannelCount?: number;
-  agentApi?: AgentApiInfo;
   hostAdapters?: HostAdapterInfo[];
   lastEventAt?: number;
   lastError?: string;
@@ -504,16 +503,16 @@ export interface PanelToolArgs {
     sessionId?: string;
     cwd?: string;
     bin?: string;
-    model?: string;
     timeoutSec?: number;
     autoCreateSession?: boolean;
+    extraArgs?: string[];
+    model?: string;
     permissionMode?: "dontAsk" | "acceptEdits" | "plan" | "default" | "bypassPermissions";
     allowedTools?: string[] | string;
-    sandbox?: "read-only" | "workspace-write" | "danger-full-access";
+    sandbox?: "workspace-write" | "read-only" | "danger-full-access";
     approveForMe?: boolean;
     trust?: boolean;
     skipGitRepoCheck?: boolean;
-    extraArgs?: string[];
   };
     wakeup?: {
     enabled?: boolean;

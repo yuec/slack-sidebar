@@ -27,7 +27,6 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { buildQuotedPayload, buildTranscript } from '@/lib/utils';
 import type {
   ActiveView,
-  AgentApiInfo,
   AuthNotice,
   CapabilitiesCatalog,
   ConfigSchemaField,
@@ -36,7 +35,6 @@ import type {
   HostCapabilities,
   IdentityStage,
   InboxItem,
-  ListenScope,
   OAuthStatus,
   PendingWakeup,
   PublicChannelOption,
@@ -68,7 +66,6 @@ export function App() {
   const [boundIdentity, setBoundIdentity] = useState<SafeIdentity | null>(null);
   const [identities, setIdentities] = useState<SafeIdentity[]>([]);
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
-  const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
   const [hostProfile, setHostProfile] = useState<HostProfile | null>(null);
   const [currentThreadId, setCurrentThreadId] = useState('');
   // Before the first state arrives, keep links in the system browser.
@@ -166,7 +163,6 @@ export function App() {
     }
     if (Array.isArray(data.identities)) setIdentities(data.identities);
     if (data.appFactory) setAppFactory(data.appFactory);
-    if (data.agentApi) setAgentApi(data.agentApi);
     if (data.hostProfile) setHostProfile(data.hostProfile);
     if (Array.isArray(data.hostAdapters)) setHostAdapters(data.hostAdapters);
     if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
@@ -1414,7 +1410,7 @@ export function App() {
               boundIdentity={boundIdentity}
               config={config}
               sidecar={sidecar}
-              agentApi={agentApi}
+              hostAdapters={hostAdapters}
               authNotice={authNotice}
               onToggleWakeup={() => void handleToggleQuickWakeup()}
               onOpenSettings={openSettings}
@@ -1446,7 +1442,7 @@ export function App() {
             <IdentityOnboarding
               identities={identities}
               currentThreadId={currentThreadId}
-              threadAdapter={hostProfile?.threadAdapter || 'codex'}
+              threadAdapter={hostProfile?.threadAdapter ?? ''}
               useSystemBrowser={useSystemBrowser}
               appFactory={appFactory}
               oauthStatus={oauthStatus}
@@ -1478,7 +1474,7 @@ export function App() {
               identity={boundIdentity}
               authNotice={authNotice}
               sidecar={sidecar}
-              agentApi={agentApi}
+              hostAdapters={hostAdapters}
               refreshing={refreshing}
               onListPublicChannels={handleListPublicChannels}
               onJoinPublicChannel={handleJoinPublicChannel}
@@ -1702,34 +1698,7 @@ export function App() {
             }
             onRemoveIdentity={handleRemoveIdentity}
             onSaveAppFactory={handleSaveAppFactory}
-            onSaveSettings={async (patch: {
-              identityId?: string;
-              name?: string;
-              aliases?: string;
-              enabled?: boolean;
-              listenScope?: ListenScope;
-              pollIntervalSec: number;
-              clearBoundConversation?: boolean;
-              target?: {
-                adapter?: string;
-                sessionId?: string;
-                cwd?: string;
-                model?: string;
-                autoCreateSession?: boolean;
-                permissionMode?: 'dontAsk' | 'acceptEdits' | 'plan' | 'default' | 'bypassPermissions';
-                sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
-              };
-              wakeup?: {
-                enabled: boolean;
-                triggerOnMention: boolean;
-                triggerOnDirectMessage: boolean;
-                triggerOnAllMessages: boolean;
-                triggerKeywords: string;
-                maxAutomatedHops: number;
-                cooldownSec: number;
-                autoHandshake: boolean;
-              };
-            }) => {
+            onSaveSettings={async (patch) => {
               await callAppTool('app_save_identity_settings', {
                 paneId,
                 ...patch,

@@ -1,11 +1,8 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  compareSemverDesc,
-  findBinaryInPath,
-  isExecutableFile,
-} from '../shared/paths.mjs';
+import { compareSemverDesc, isExecutableFile } from '../shared/paths.mjs';
 import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
 
 function subdirectories(dir) {
@@ -86,7 +83,6 @@ export const claudeCodeAdapter = {
   description: 'Claude Code native pane and headless session dispatch (`claude -p`).',
   deliveryMode: 'claude-code',
   defaultTimeoutSec: 600,
-  sessionEnvVars: ['CLAUDE_CODE_SESSION_ID'],
   // Fixed when Claude Code starts the MCP server; /clear can make it stale.
   session: { from: 'env', envVar: 'CLAUDE_CODE_SESSION_ID' },
   // The Code tab cannot run an MCP App's tool calls: the plugin's hooks module
@@ -104,7 +100,13 @@ export const claudeCodeAdapter = {
   package: {
     dir: 'plugins/claude/slack-sidebar',
     manifest: 'plugins/claude/slack-sidebar/.claude-plugin/plugin.json',
+    mcpConfig: 'plugins/claude/slack-sidebar/.mcp.json',
     files: ['.claude-plugin/plugin.json', '.mcp.json', 'hooks/hooks.json', 'hooks/pane.tsx', 'types/index.d.ts'],
+    // The local Claude marketplace lists the package.
+    check({ json, root, dir }) {
+      const market = json('plugins/claude/.claude-plugin/marketplace.json');
+      assert.equal(path.resolve(root, 'plugins/claude', market.plugins[0].source), dir);
+    },
     // The native pane imports the panel client shared with the React panel.
     copies: [['src/client/panel-client.ts', 'client/panel-client.ts'], ['src/client/protocol.d.ts', 'client/protocol.d.ts']],
   },
@@ -116,63 +118,36 @@ export const claudeCodeAdapter = {
     livePane: true,
     autoCreateSession: true,
     customCwd: true,
-    permissionMode: true,
-    sandbox: false,
-    approveForMe: false,
-    trust: false,
-    skipGitRepoCheck: false,
-    model: true,
-    allowedTools: true,
+  },
+  // Passed to `claude -p` as --model, --permission-mode and --allowedTools.
+  options: {
+    model: { type: 'text', label: '指定模型 (可选)', placeholder: '留空使用客户端默认模型', panel: true },
+    permissionMode: {
+      type: 'enum',
+      label: 'Claude 权限模式',
+      default: 'dontAsk',
+      values: [
+        { value: 'dontAsk', label: 'dontAsk（无头安全拒绝需审批项，推荐）' },
+        { value: 'acceptEdits', label: 'acceptEdits（自动放行文件编辑）' },
+        { value: 'plan', label: 'plan（只读规划模式）' },
+        { value: 'default', label: 'default' },
+        { value: 'bypassPermissions', label: 'bypassPermissions（跳过权限校验）' },
+      ],
+      panel: true,
+    },
+    allowedTools: { type: 'list', label: '允许的工具' },
   },
   buildUiToolMeta() {
     return {};
   },
-  resolveBinary(overrideBin = '', { homeDir = os.homedir(), env = process.env } = {}) {
-    const clean = String(overrideBin || '').trim();
-    if (clean) {
-      const isPath = clean.includes(path.sep) || clean.startsWith('.');
-      return {
-        bin: clean,
-        found: isPath
-          ? isExecutableFile(path.resolve(clean))
-          : Boolean(findBinaryInPath(clean, env)),
-        source: 'target_override',
-      };
-    }
-
-    const envBin = String(env?.SLACK_SIDEBAR_CLAUDE_BIN || '').trim();
-    if (envBin) {
-      const isPath = envBin.includes(path.sep) || envBin.startsWith('.');
-      return {
-        bin: envBin,
-        found: isPath
-          ? isExecutableFile(path.resolve(envBin))
-          : Boolean(findBinaryInPath(envBin, env)),
-        source: 'env',
-      };
-    }
-
-    const inPath = findBinaryInPath('claude', env);
-    if (inPath) {
-      return { bin: inPath, found: true, source: 'path' };
-    }
-
-    const localCandidates = [
-      path.join(homeDir, '.claude', 'local', 'claude'),
-      path.join(homeDir, '.local', 'bin', 'claude'),
-    ];
-    for (const candidate of localCandidates) {
-      if (isExecutableFile(candidate)) {
-        return { bin: candidate, found: true, source: 'local_bin' };
-      }
-    }
-
-    const desktopBin = findClaudeDesktopBinary(homeDir);
-    if (desktopBin) {
-      return { bin: desktopBin, found: true, source: 'claude_desktop_bundle' };
-    }
-
-    return { bin: 'claude', found: false, source: 'fallback' };
+  binary: {
+    name: 'claude',
+    envVar: 'SLACK_SIDEBAR_CLAUDE_BIN',
+    *candidates({ homeDir }) {
+      yield { path: path.join(homeDir, '.claude', 'local', 'claude'), source: 'local_bin' };
+      yield { path: path.join(homeDir, '.local', 'bin', 'claude'), source: 'local_bin' };
+      yield { path: findClaudeDesktopBinary(homeDir), source: 'claude_desktop_bundle' };
+    },
   },
   buildInvocation(identity, item, { bin } = {}) {
     const target = identity?.target || {};

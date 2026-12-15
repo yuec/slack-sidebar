@@ -16,9 +16,10 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { avatarColor, avatarInitials, cn } from '@/lib/utils';
+import { wakesInBackground } from '../../client/panel-client';
 import type {
-  AgentApiInfo,
   AuthNotice,
+  HostAdapterInfo,
   PublicChannelOption,
   SafeIdentity,
   SidecarHealth,
@@ -28,7 +29,7 @@ interface WaitChannelViewProps {
   identity: SafeIdentity;
   authNotice: AuthNotice | null;
   sidecar: SidecarHealth | null;
-  agentApi: AgentApiInfo | null;
+  hostAdapters: HostAdapterInfo[];
   refreshing: boolean;
   onListPublicChannels: () => Promise<{ channels: PublicChannelOption[]; error: string }>;
   onJoinPublicChannel: (
@@ -45,7 +46,7 @@ export function WaitChannelView({
   identity,
   authNotice,
   sidecar,
-  agentApi,
+  hostAdapters,
   refreshing,
   onListPublicChannels,
   onJoinPublicChannel,
@@ -57,7 +58,7 @@ export function WaitChannelView({
   const handleOrName = identity.handle || identity.name || identity.id;
   const inviteCmd = `/invite @${handleOrName}`;
   const isBot = identity.kind === 'bot';
-  const bgReady = Boolean(identity.target.sessionId && agentApi?.found);
+  const bgReady = wakesInBackground(identity, hostAdapters);
 
   const [publicChannels, setPublicChannels] = useState<PublicChannelOption[]>([]);
   const [publicLoading, setPublicLoading] = useState(false);

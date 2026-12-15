@@ -120,18 +120,20 @@ export function sanitizeBotDisplayName(raw) {
   return candidate.slice(0, 80);
 }
 
+const DEFAULT_BOT_NAME = 'Sidebar Agent';
+const DEFAULT_BOT_DESCRIPTION = 'Lets an AI agent read and reply in this workspace';
+
 export function buildBotManifest({
-  name = 'Antigravity Agent',
+  name = DEFAULT_BOT_NAME,
   displayName,
-  description = 'Antigravity Slack Sidebar Agent',
+  description = DEFAULT_BOT_DESCRIPTION,
   redirectUri,
   includeOAuthRedirect = true,
 } = {}) {
-  const cleanName = String(name || 'Antigravity Agent').trim().slice(0, 35) || 'Antigravity Agent';
+  const cleanName = String(name || DEFAULT_BOT_NAME).trim().slice(0, 35) || DEFAULT_BOT_NAME;
   const cleanDisplayName = sanitizeBotDisplayName(displayName || cleanName);
   const cleanDesc =
-    String(description || 'Antigravity Slack Sidebar Agent').trim().slice(0, 175) ||
-    'Antigravity Slack Sidebar Agent';
+    String(description || DEFAULT_BOT_DESCRIPTION).trim().slice(0, 175) || DEFAULT_BOT_DESCRIPTION;
   const cleanRedirect = String(redirectUri || getOAuthClientConfig().redirectUri).trim();
 
   const oauthConfig = {

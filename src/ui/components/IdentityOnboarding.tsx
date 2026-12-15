@@ -347,9 +347,7 @@ export function IdentityOnboarding({
 
         {currentThreadId ? (
           <p className="text-[11px] text-muted-foreground">
-            {currentThreadId.startsWith('view-')
-              ? 'Claude 未提供独立的对话环境。请从本条消息重新打开侧栏，恢复绑定。'
-              : '授权后自动绑定到此对话。切走后继续监听，返回时恢复原来的频道。'}
+            授权后自动绑定到此对话。切走后继续监听，返回时恢复原来的频道。
           </p>
         ) : capabilities?.message ? (
           <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
@@ -358,7 +356,7 @@ export function IdentityOnboarding({
                 绑定时自动同步对话 ID（支持后台唤醒）
               </Label>
               <p className="text-[11px] text-muted-foreground">
-                切走标签页后仍可通过 agentapi 唤醒本对话
+                切走标签页后，后台唤醒仍能把消息送进本对话
               </p>
             </div>
             <Switch

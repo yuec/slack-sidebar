@@ -3,15 +3,13 @@
 // native pane uses too. Types of the panel's own state follow at the end.
 export type {
   ActiveView,
-  AgentApiInfo,
   AuthNotice,
   CapabilitiesCatalog,
   ConfigSchemaField,
   HostAdapterCapabilities,
   HostAdapterInfo,
-  HostPermissionMode,
+  HostOption,
   HostProfile,
-  HostSandboxMode,
   IdentityKind,
   IdentityLease,
   IdentityStage,

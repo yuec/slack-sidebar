@@ -10,6 +10,7 @@ import {
   getHostProfile,
   listHostAdapterIds,
   listHostAdapters,
+  listTargetOptions,
   resolveAllHostBinaries,
 } from '../hosts/index.mjs';
 import {
@@ -42,6 +43,34 @@ function parseBoolOption(raw, flagName) {
   if (val === 'true' || val === '1' || val === 'yes') return true;
   if (val === 'false' || val === '0' || val === 'no') return false;
   throw new Error(`Invalid boolean value for --${flagName}: "${raw}" (use true or false)`);
+}
+
+// Each host's delivery options, as --<kebab-key> flags of identity bind.
+const kebab = (key) => key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+const OPTION_FORMS = { boolean: 'true|false', list: '<csv>', text: '<value>' };
+
+function optionFlagUsage() {
+  return listTargetOptions().map(({ key, spec, hosts }) => {
+    const form = spec.type === 'enum' ? `<${spec.values.map((v) => v.value).join('|')}>` : OPTION_FORMS[spec.type];
+    return `      [--${kebab(key)} ${form}]  ${hosts.join(', ')}`;
+  });
+}
+
+function parseOptionFlags(values) {
+  const patch = {};
+  for (const { key, spec } of listTargetOptions()) {
+    const flag = kebab(key);
+    const raw = values[flag];
+    if (raw === undefined) continue;
+    if (spec.type === 'boolean') {
+      patch[key] = parseBoolOption(raw, flag);
+    } else if (spec.type === 'enum' && !spec.values.some((v) => v.value === raw)) {
+      throw new Error(`Invalid --${flag} "${raw}". Valid: ${spec.values.map((v) => v.value).join(', ')}`);
+    } else {
+      patch[key] = raw;
+    }
+  }
+  return patch;
 }
 
 function readBinaryVersionSafe(bin) {
@@ -82,16 +111,14 @@ function readIdentityCountReadOnly(dataDir) {
   }
 }
 
-function resolveCliHostId(rawHost, { allowAll = false } = {}) {
-  const clean = String(rawHost || '').trim().toLowerCase();
-  if (!clean) return getActiveHostId();
-  if (allowAll && clean === 'all') return 'all';
-  const adapter = getHostAdapter(clean, { strict: true });
-  if (!adapter) {
-    throw new Error(
-      `Unknown host "${rawHost}". Valid hosts: ${listHostAdapterIds().join(', ')}${allowAll ? ', all' : ''}`
-    );
-  }
+// --host, else SLACK_SIDEBAR_HOST. Each host keeps its own data, so a command
+// that reads it names the host: there is no default.
+function resolveCliHostId(rawHost) {
+  const clean = String(rawHost || '').trim().toLowerCase() || getActiveHostId();
+  const valid = listHostAdapterIds().join(', ');
+  if (!clean) throw new Error(`Pass --host <id>. Valid hosts: ${valid}`);
+  const adapter = getHostAdapter(clean);
+  if (!adapter) throw new Error(`Unknown host "${clean}". Valid hosts: ${valid}`);
   return adapter.id;
 }
 
@@ -128,14 +155,15 @@ function printUsage() {
       'Usage:',
       '  slack-sidebar doctor [--host <id|all>] [--json]',
       '  slack-sidebar adapters [--json]',
-      '  slack-sidebar identity list [--host <id>] [--json]',
-      '  slack-sidebar identity bind <identityId> [--host <id>] [--adapter <id>] [--session <id>] [--clear-session]',
-      '      [--cwd <dir>] [--bin <path>] [--model <m>] [--timeout <sec>]',
-      '      [--permission-mode <mode>] [--allowed-tools <csv>] [--sandbox <mode>]',
-      '      [--approve-for-me true|false] [--trust true|false] [--skip-git-repo-check true|false]',
-      '      [--auto-create-session true|false] [--json]',
-      '  slack-sidebar identity unbind <identityId> [--host <id>] [--json]',
-      '  slack-sidebar daemon <start|stop|status|logs> [--host <id>] [--lines <n>] [--force] [--json]',
+      '  slack-sidebar identity list --host <id> [--json]',
+      '  slack-sidebar identity bind <identityId> --host <id> [--adapter <id>] [--session <id>] [--clear-session]',
+      '      [--cwd <dir>] [--bin <path>] [--timeout <sec>] [--auto-create-session true|false] [--json]',
+      '    and the options of the adapter it targets:',
+      ...optionFlagUsage(),
+      '  slack-sidebar identity unbind <identityId> --host <id> [--json]',
+      '  slack-sidebar daemon <start|stop|status|logs> --host <id> [--lines <n>] [--force] [--json]',
+      '',
+      '--host may be left out when SLACK_SIDEBAR_HOST names the host.',
     ].join('\n')
   );
 }
@@ -207,10 +235,6 @@ function cmdDoctor(argv) {
   }
   console.log('Host binaries:');
   for (const a of adapters) {
-    if (a.deliveryMode === 'pane') {
-      console.log(`  - ${a.id} (${a.label}): panel delivery, no CLI required`);
-      continue;
-    }
     const verText = a.version ? ` [${a.version}]` : '';
     console.log(
       `  - ${a.id} (${a.label}): ${a.found ? `found (${a.source})` : 'missing'} -> ${a.bin}${verText}`
@@ -247,13 +271,14 @@ function cmdAdapters(argv) {
 
   for (const a of adapters) {
     console.log(
-      `- ${a.id} (${a.label}) | delivery=${a.deliveryMode} | timeout=${a.defaultTimeoutSec}s | bin=${a.deliveryMode === 'pane' ? 'n/a' : a.found ? a.bin : `missing (${a.bin})`}`
+      `- ${a.id} (${a.label}) | delivery=${a.deliveryMode} | timeout=${a.defaultTimeoutSec}s | bin=${a.found ? a.bin : `missing (${a.bin})`}`
     );
     const caps = Object.entries(a.capabilities)
       .filter(([, v]) => v)
       .map(([k]) => k)
       .join(', ');
     console.log(`  capabilities: ${caps || 'none'}`);
+    console.log(`  options: ${a.options.map((o) => o.key).join(', ') || 'none'}`);
   }
   console.log(`Merged open_slack_sidebar _meta keys: ${Object.keys(uiMeta).join(', ')}`);
 }
@@ -270,9 +295,7 @@ function cmdIdentity(argv) {
       },
       allowPositionals: true,
     });
-    if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
-    }
+    process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
     const db = getDb();
     let summaries = [];
     try {
@@ -315,22 +338,14 @@ function cmdIdentity(argv) {
         'clear-session': { type: 'boolean', default: false },
         cwd: { type: 'string' },
         bin: { type: 'string' },
-        model: { type: 'string' },
         timeout: { type: 'string' },
-        'permission-mode': { type: 'string' },
-        'allowed-tools': { type: 'string' },
-        sandbox: { type: 'string' },
-        'approve-for-me': { type: 'string' },
-        trust: { type: 'string' },
-        'skip-git-repo-check': { type: 'string' },
         'auto-create-session': { type: 'string' },
+        ...Object.fromEntries(listTargetOptions().map(({ key }) => [kebab(key), { type: 'string' }])),
         json: { type: 'boolean', default: false },
       },
       allowPositionals: true,
     });
-    if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
-    }
+    process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
 
     const identityId = String(positionals[0] || '').trim().toLowerCase();
     if (!identityId) {
@@ -343,7 +358,7 @@ function cmdIdentity(argv) {
 
     const targetPatch = {};
     if (values.adapter !== undefined) {
-      const adapterObj = getHostAdapter(values.adapter, { strict: true });
+      const adapterObj = getHostAdapter(values.adapter);
       if (!adapterObj) {
         throw new Error(
           `Unknown adapter "${values.adapter}". Valid: ${listHostAdapterIds().join(', ')}`
@@ -358,27 +373,8 @@ function cmdIdentity(argv) {
     }
     if (values.cwd !== undefined) targetPatch.cwd = values.cwd;
     if (values.bin !== undefined) targetPatch.bin = values.bin;
-    if (values.model !== undefined) targetPatch.model = values.model;
     if (values.timeout !== undefined) targetPatch.timeoutSec = Number(values.timeout);
-    if (values['permission-mode'] !== undefined) {
-      targetPatch.permissionMode = values['permission-mode'];
-    }
-    if (values['allowed-tools'] !== undefined) {
-      targetPatch.allowedTools = values['allowed-tools'];
-    }
-    if (values.sandbox !== undefined) targetPatch.sandbox = values.sandbox;
-    if (values['approve-for-me'] !== undefined) {
-      targetPatch.approveForMe = parseBoolOption(values['approve-for-me'], 'approve-for-me');
-    }
-    if (values.trust !== undefined) {
-      targetPatch.trust = parseBoolOption(values.trust, 'trust');
-    }
-    if (values['skip-git-repo-check'] !== undefined) {
-      targetPatch.skipGitRepoCheck = parseBoolOption(
-        values['skip-git-repo-check'],
-        'skip-git-repo-check'
-      );
-    }
+    Object.assign(targetPatch, parseOptionFlags(values));
     if (values['auto-create-session'] !== undefined) {
       targetPatch.autoCreateSession = parseBoolOption(
         values['auto-create-session'],
@@ -409,9 +405,7 @@ function cmdIdentity(argv) {
       },
       allowPositionals: true,
     });
-    if (values.host) {
-      process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
-    }
+    process.env.SLACK_SIDEBAR_HOST = resolveCliHostId(values.host);
     const identityId = String(positionals[0] || '').trim().toLowerCase();
     if (!identityId) {
       throw new Error('Usage: slack-sidebar identity unbind <identityId>');
@@ -447,9 +441,7 @@ async function cmdDaemon(argv) {
     allowPositionals: true,
   });
 
-  const hostId = values.host
-    ? resolveCliHostId(values.host)
-    : getActiveHostId();
+  const hostId = resolveCliHostId(values.host);
 
   if (sub === 'status') {
     const dataInfo = getDataDirResolution({ hostId });

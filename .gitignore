@@ -9,12 +9,11 @@ dist/
 .env.*
 config.json
 .agy-install.json
-/plugins/slack-sidebar/assets/
-/plugins/slack-sidebar/src/
-/plugins/slack-sidebar/LICENSE
-/plugins/claude/slack-sidebar/assets/
-/plugins/claude/slack-sidebar/src/
-/plugins/claude/slack-sidebar/LICENSE
-/plugins/claude/slack-sidebar/client/
-/plugins/antigravity/
+# Built into each host's package by scripts/build-plugin.mjs.
+/plugins/**/slack-sidebar/assets/
+/plugins/**/slack-sidebar/src/
+/plugins/**/slack-sidebar/LICENSE
 /plugins/**/slack-sidebar/skills/
+/plugins/**/slack-sidebar/client/
+# Antigravity's package is built entirely from files at the repository root.
+/plugins/antigravity/

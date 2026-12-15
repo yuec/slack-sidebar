@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getSafeTargetSummary, normalizeIdentityTarget } from '../hosts/index.mjs';
+import { getSafeTargetSummary, listHostAdapterIds, listHostAdapters, normalizeIdentityTarget } from '../hosts/index.mjs';
 import { getConfigPath, getDataDir, getDbPath } from './paths.mjs';
 
 const DEFAULT_CONFIG = {
@@ -219,12 +219,12 @@ export const CONFIG_SCHEMA_DOCS = [
   {
     key: 'identities[].target',
     type: 'HostTarget',
-    default: '{ adapter: "antigravity", sessionId: "", cwd: "", ... }',
-    env: 'SLACK_SIDEBAR_CLAUDE_BIN / SLACK_SIDEBAR_CODEX_BIN / SLACK_SIDEBAR_AGENTAPI_BIN',
+    default: '{ adapter: <the adapter of this host\'s conversations>, sessionId: "", cwd: "", ... }',
+    env: listHostAdapters().map((host) => host.binary?.envVar).filter(Boolean).join(' / '),
     secret: false,
     editableByModel: false,
     description:
-      'Per-identity offline dispatch target adapter (antigravity, claude-code, codex), sessionId, cwd, and CLI execution policy.',
+      `Per-identity offline dispatch target adapter (${listHostAdapterIds().join(', ')}), sessionId, cwd, and CLI execution policy.`,
   },
   {
     key: 'listenScope',
@@ -355,7 +355,7 @@ function upsertLocked(
   const prevTargetObj = prev?.target && typeof prev.target === 'object' ? { ...prev.target } : {};
   const adapterChanged =
     typeof srcTargetObj.adapter === 'string' &&
-    srcTargetObj.adapter.trim().toLowerCase() !== (prevTargetObj.adapter || 'antigravity');
+    srcTargetObj.adapter.trim().toLowerCase() !== (prevTargetObj.adapter || '');
   if (adapterChanged && typeof srcTargetObj.autoCreateSession !== 'boolean') {
     delete prevTargetObj.autoCreateSession;
   }

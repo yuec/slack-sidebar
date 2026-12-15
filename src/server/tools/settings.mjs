@@ -9,8 +9,8 @@ import {
   saveConfig,
   upsertIdentityConfig,
 } from '../../shared/config.mjs';
+import { targetOptionInputs } from '../../protocol/panel.mjs';
 import { getDb } from '../../shared/db.mjs';
-import { getAgentApiResolution } from '../../shared/paths.mjs';
 import {
   ACTIVE_HOST,
   ACTIVE_POLL_MODE,
@@ -33,7 +33,7 @@ registerTool(
   {
     title: 'Get Slack Sidecar Status & Inbox Logs',
     description:
-      'Inspect the Slack Realtime Sidecar heartbeat, agentapi readiness, identity pool health, and recent identity_inbox delivery logs (without exposing tokens).',
+      'Inspect the Slack Realtime Sidecar heartbeat, whether each host CLI that delivers wakeups is installed, identity pool health, and recent identity_inbox delivery logs (without exposing tokens).',
     inputSchema: {
       identityId: z.string().optional().describe('Optional identity ID filter for inbox logs.'),
     },
@@ -43,7 +43,6 @@ registerTool(
     const cfg = loadConfig();
 
     const sidecar = getSidecarHealth(db);
-    const agentApi = getAgentApiResolution();
     const hostAdapters = getScopedHostAdapters(cfg);
     const safeConfig = getSafeConfigSummary(cfg);
     const identities = buildRuntimeIdentities(db, cfg);
@@ -59,10 +58,9 @@ registerTool(
 
     const text = [
       `Sidecar status: ${sidecar.status} (running=${sidecar.running}, host=${ACTIVE_HOST}, pollMode=${ACTIVE_POLL_MODE}, poll=${safeConfig.pollIntervalSec}s)`,
-      `agentapi: found=${agentApi.found} (${agentApi.bin}, source=${agentApi.source})`,
       `Host adapters: ${hostAdapters.map((a) => `${a.id}=${a.found ? a.source : 'missing'}`).join(', ')}`,
       `App Factory configured: ${safeConfig.appFactory.configured}`,
-      `Identities (${identities.length}): ${identities.map((i) => `${i.id}[${i.kind}:@${i.name}, target=${i.target?.adapter || ACTIVE_HOST}, ch=${i.channelCount}, conv=${i.target.sessionId || 'none'}]`).join(', ') || 'none'}`,
+      `Identities (${identities.length}): ${identities.map((i) => `${i.id}[${i.kind}:@${i.name}, target=${i.target?.adapter || 'none'}, ch=${i.channelCount}, conv=${i.target.sessionId || 'none'}]`).join(', ') || 'none'}`,
       `Recent inbox (${inboxLogs.length}): ${inboxLogs.map((w) => `[${w.status}/${w.delivery_mode || '-'}] ${w.identity_id} ${w.channel_id} (${w.matched_rule})`).join('; ') || 'none'}`,
     ].join('\n');
 
@@ -70,7 +68,6 @@ registerTool(
       content: [{ type: 'text', text }],
       structuredContent: {
         sidecar,
-        agentApi,
         activeHostId: ACTIVE_HOST,
         pollMode: ACTIVE_POLL_MODE,
         hostAdapters,
@@ -99,7 +96,6 @@ registerTool(
     const configWithSchema = getConfigWithSchema(cfg);
     const identities = buildRuntimeIdentities(db, cfg);
     const sidecar = getSidecarHealth(db);
-    const agentApi = getAgentApiResolution();
     const target = args.identityId
       ? identities.find((i) => i.id === String(args.identityId).trim().toLowerCase()) || null
       : null;
@@ -121,7 +117,6 @@ registerTool(
         identities,
         selectedIdentity: target,
         sidecar,
-        agentApi,
         capabilities: CAPABILITIES_CATALOG,
       },
     };
@@ -261,18 +256,11 @@ registerTool(
           sessionId: z.string().optional(),
           cwd: z.string().optional(),
           bin: z.string().optional(),
-          model: z.string().optional(),
           timeoutSec: z.number().optional(),
           autoCreateSession: z.boolean().optional(),
-          permissionMode: z
-            .enum(['dontAsk', 'acceptEdits', 'plan', 'default', 'bypassPermissions'])
-            .optional(),
-          allowedTools: z.union([z.array(z.string()), z.string()]).optional(),
-          sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
-          approveForMe: z.boolean().optional(),
-          trust: z.boolean().optional(),
-          skipGitRepoCheck: z.boolean().optional(),
           extraArgs: z.array(z.string()).optional(),
+          // Each host profile's own delivery options (src/hosts).
+          ...targetOptionInputs(),
         })
         .optional(),
       wakeup: z

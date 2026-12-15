@@ -16,7 +16,6 @@ import { closeDb, getDb } from '../shared/db.mjs';
 import { ensureFreshConfigToken, ensureFreshIdentityToken } from '../shared/oauth.mjs';
 import {
   getActiveHostId,
-  getAgentApiResolution,
   getDaemonLockPath,
   getDataDir,
 } from '../shared/paths.mjs';
@@ -500,9 +499,7 @@ export async function dispatchOfflineInboxItems(
 
     const binInfo = execFn
       ? { found: true, bin: target.bin || adapter.id }
-      : typeof adapter.resolveBinary === 'function'
-        ? adapter.resolveBinary(target.bin)
-        : { found: false, bin: target.bin || adapter.id };
+      : adapter.resolveBinary(target.bin);
 
     if (!binInfo.found) {
       if (item.status !== 'pending_pane') {
@@ -666,7 +663,6 @@ export function startRealtimePoller({
       activeIdentityCount: activeIdentities.length,
       activeChannelCount: activeChannelIds.size,
       inFlightCount: coordinator.activeCount(),
-      agentApi: getAgentApiResolution(),
       hostAdapters: scopedAdapters,
       lastEventAt,
       lastError,

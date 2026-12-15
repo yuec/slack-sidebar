@@ -3,7 +3,6 @@ import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getConfigWithSchema, loadConfig } from '../shared/config.mjs';
 import { getJoinedChannel } from '../shared/conversations.mjs';
 import { getDb } from '../shared/db.mjs';
-import { getAgentApiResolution } from '../shared/paths.mjs';
 import { APP_MIME_TYPE, APP_URI, appHtml, CAPABILITIES_CATALOG, server } from './context.mjs';
 import {
   buildRuntimeIdentities,
@@ -163,7 +162,6 @@ server.registerResource(
               config: getConfigWithSchema(cfg),
               identities: buildRuntimeIdentities(db, cfg),
               sidecar: getSidecarHealth(db),
-              agentApi: getAgentApiResolution(),
               capabilities: CAPABILITIES_CATALOG,
             },
             null,
