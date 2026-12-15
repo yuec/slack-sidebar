@@ -223,7 +223,7 @@ test('ChatGPT desktop plugin starts with a clean profile and isolates Slack thre
     });
     assert.equal(plugin.summary.id, id);
     assert.equal(plugin.summary.enabled, true);
-    assert.equal(plugin.summary.interface.displayName, 'Slack Sidebar');
+    assert.equal(plugin.summary.interface.displayName, 'Slack Sidebar App');
     assert.ok(fs.existsSync(plugin.summary.interface.logo));
     assert.deepEqual(plugin.skills.map((skill) => skill.name.split(':').at(-1)).sort(),
       ['slack-diagnostics', 'slack-identity', 'slack-inbox', 'slack-reply', 'slack-search', 'slack-settings', 'slack-sidebar']);

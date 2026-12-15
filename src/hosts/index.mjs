@@ -3,6 +3,7 @@ import { claudeCodeAdapter, findClaudeDesktopBinary } from './claude-code.mjs';
 import { codexAdapter } from './codex.mjs';
 import {
   ALL_HOSTS,
+  APP_TITLE,
   buildHandshakePrompt,
   deliversInBackgroundWhenBound,
   describeHostOptions,
@@ -32,6 +33,7 @@ registerHostAdapter(codexAdapter);
 
 export {
   ALL_HOSTS,
+  APP_TITLE,
   buildHandshakePrompt,
   deliversInBackgroundWhenBound,
   describeHostOptions,

@@ -3547,10 +3547,11 @@ test('MCP stdio open_slack_sidebar exposes merged UI _meta and slack_bind_conver
     const openTool = listTools.tools.find((t) => t.name === 'open_slack_sidebar');
     assert.equal(openTool._meta.ui.resourceUri, 'ui://slack-sidebar/app.html');
     assert.equal(openTool._meta['openai/ui'], undefined);
+    assert.equal(openTool.title, 'Slack Sidebar App');
     assert.deepEqual(openTool._meta['com.google.antigravity/ui'], {
       entrypoints: [
-        { type: 'aux_pane', title: 'Slack' },
-        { type: 'global', title: 'Slack' },
+        { type: 'aux_pane', title: 'Slack Sidebar App' },
+        { type: 'global', title: 'Slack Sidebar App' },
       ],
     });
 

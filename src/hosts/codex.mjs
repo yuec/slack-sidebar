@@ -37,7 +37,7 @@ export const codexAdapter = {
     order: 1,
     name: 'ChatGPT 桌面版 / Codex',
     shortName: 'ChatGPT / Codex',
-    open: '对话右侧 **Show Tabs → Slack**，或让模型打开',
+    open: '对话右侧 **Show Tabs → Slack Sidebar App**，或让模型打开',
     panel: 'MCP App（React），`thread` 入口',
     sync: '桌面服务托管一个进程',
     notify: '`codex exec --json resume`，对话忙时进 Codex 队列',
@@ -58,6 +58,7 @@ export const codexAdapter = {
       assert.equal(mcp.$schema, 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json');
       assert.equal(path.resolve(root, listed.source.path), dir);
       assert.equal(listed.category, ui.category);
+      assert.ok(market.interface.displayName.startsWith(ui.displayName), 'marketplace display name');
       assert.ok(ui.shortDescription.trim() && [...ui.shortDescription].length <= 30);
       assert.equal(mcp.mcpServers[manifest.name].env.SLACK_SIDEBAR_PLUGIN_ID, manifest.name + '@' + market.name);
       return [ui.logo, ui.composerIcon];

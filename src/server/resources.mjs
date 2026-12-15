@@ -1,5 +1,6 @@
 // The UI resource and the slack:// text resources.
 import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { APP_TITLE } from '../hosts/index.mjs';
 import { getConfigWithSchema, loadConfig } from '../shared/config.mjs';
 import { getJoinedChannel } from '../shared/conversations.mjs';
 import { getDb } from '../shared/db.mjs';
@@ -16,7 +17,7 @@ server.registerResource(
   'slack-sidebar-app',
   APP_URI,
   {
-    title: 'Slack Sidebar App',
+    title: APP_TITLE,
     description: 'Interactive Slack channels, DMs, threads, and Bot onboarding sidebar.',
     mimeType: APP_MIME_TYPE,
     _meta: {

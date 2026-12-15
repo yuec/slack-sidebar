@@ -9,7 +9,7 @@
   "extensions": {
     "com.openai": {
       "interface": {
-        "displayName": "Slack Sidebar",
+        "displayName": "Slack Sidebar App",
         "shortDescription": "为每个对话绑定独立的 Slack Bot",
         "longDescription": "在对话侧栏创建或选择 Bot，在系统浏览器授权。切换对话后继续同步 Slack，回来时恢复原来的身份和频道。授权和消息缓存保存在本机。",
         "developerName": "yuec",

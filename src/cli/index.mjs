@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
+  APP_TITLE,
   buildMergedUiToolMeta,
   getActivePollMode,
   getHostAdapter,
@@ -250,7 +251,7 @@ function cmdAdapters(argv) {
   });
 
   const resolved = resolveAllHostBinaries();
-  const uiMeta = buildMergedUiToolMeta('ui://slack-sidebar/app.html', 'Slack');
+  const uiMeta = buildMergedUiToolMeta('ui://slack-sidebar/app.html', APP_TITLE);
   const adapters = listHostAdapters().map((a) => {
     const binInfo = resolved.find((r) => r.id === a.id);
     return {
@@ -258,7 +259,7 @@ function cmdAdapters(argv) {
       capabilities: a.capabilities || {},
       uiMetaFragment:
         typeof a.buildUiToolMeta === 'function'
-          ? a.buildUiToolMeta('ui://slack-sidebar/app.html', 'Slack')
+          ? a.buildUiToolMeta('ui://slack-sidebar/app.html', APP_TITLE)
           : {},
     };
   });

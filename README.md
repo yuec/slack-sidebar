@@ -6,6 +6,8 @@
 
 **Slack Sidebar** 把 Slack 放进 AI 客户端的侧栏。它支持三个客户端：ChatGPT 桌面版（Codex）、Claude Code（终端和 Claude 桌面版的 Code 标签页）、Antigravity。三端用同一套 Slack 工具、技能和同步程序。每个对话可以绑定自己的 Bot 或真人账号。关闭面板后，后台继续同步，有人 @ 这个身份时会通知绑定的对话。
 
+三端的插件列表和面板标题都显示为 **Slack Sidebar App**。插件 ID 都是 `slack-sidebar`，MCP 服务名也都是 `slack-sidebar`。
+
 各客户端分别保存自己的凭证和绑定。不再支持 Claude 桌面版的普通聊天，在 Claude 里请使用 Code 标签页。
 
 Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot 不申请一对一或多人私信的读取权限。已授权的 Bot 同样按频道范围运行，无需重新授权。真人账号仍可浏览、搜索和接收私信。
@@ -24,7 +26,7 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 
 ### Antigravity
 
-面板和 ChatGPT 一样是 React MCP App，从右侧边栏的 **`+` → Slack** 打开（`aux_pane` 入口）。Antigravity 的工具调用不带对话 ID，所以面板用租约选身份，模型再调用一次 `slack_bind_conversation` 登记对话。后台轮询器是宿主按 [`sidecar.json`](./sidecars/realtime/sidecar.json) 启动的原生 Sidecar。面板在线时，通知由面板送进对话。面板关闭后，改用 `agentapi send-message` 送入。
+面板和 ChatGPT 一样是 React MCP App，从右侧边栏的 **`+` → Slack Sidebar App** 打开（`aux_pane` 入口）。Antigravity 的工具调用不带对话 ID，所以面板用租约选身份，模型再调用一次 `slack_bind_conversation` 登记对话。后台轮询器是宿主按 [`sidecar.json`](./sidecars/realtime/sidecar.json) 启动的原生 Sidecar。面板在线时，通知由面板送进对话。面板关闭后，改用 `agentapi send-message` 送入。
 
 ### 面板功能对比
 
@@ -45,9 +47,9 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 
 | 客户端 | 插件包 | 怎么打开面板 | 面板形式 |
 | --- | --- | --- | --- |
-| ChatGPT 桌面版 / Codex | [`plugins/slack-sidebar`](./plugins/slack-sidebar/plugin.json) | 对话右侧 **Show Tabs → Slack**，或让模型打开 | MCP App（React），`thread` 入口 |
+| ChatGPT 桌面版 / Codex | [`plugins/slack-sidebar`](./plugins/slack-sidebar/plugin.json) | 对话右侧 **Show Tabs → Slack Sidebar App**，或让模型打开 | MCP App（React），`thread` 入口 |
 | Claude Code（终端和 Claude 桌面版的 Code 标签页） | [`plugins/claude/slack-sidebar`](./plugins/claude/slack-sidebar/.claude-plugin/plugin.json) | 点输入框上方 Slack 状态栏右侧的图标，或输入 `/slack-sidebar:slack-sidebar` | 原生面板（Claude Code mod） |
-| Antigravity | 构建生成 `plugins/antigravity/slack-sidebar`，源清单为 [`plugin.json`](./plugin.json) | 右侧边栏 **`+` → Slack**，或让 Agent 打开 | MCP App，`aux_pane` 入口 |
+| Antigravity | 构建生成 `plugins/antigravity/slack-sidebar`，源清单为 [`plugin.json`](./plugin.json) | 右侧边栏 **`+` → Slack Sidebar App**，或让 Agent 打开 | MCP App，`aux_pane` 入口 |
 
 ### 会话、同步和通知
 
@@ -169,11 +171,11 @@ codex plugin add slack-sidebar@slack-sidebar-local
 codex plugin list --marketplace slack-sidebar-local
 ```
 
-在 **插件 → Slack Sidebar · 本机** 中确认 **Slack Sidebar** 已启用。如果列表还没刷新，重启 ChatGPT。
+在 **插件 → Slack Sidebar App · 本机** 中确认 **Slack Sidebar App** 已启用。如果列表还没刷新，重启 ChatGPT。
 
 ### 打开面板和接入身份
 
-1. 在对话右侧点 **Show Tabs → Slack**，或在聊天里让模型打开 Slack 侧栏。
+1. 在对话右侧点 **Show Tabs → Slack Sidebar App**，或在聊天里让模型打开 Slack 侧栏。
 2. 第一次打开时，按[接入 Slack 身份](#3-接入-slack-身份各端相同)选一条路径，在系统默认浏览器里完成授权。
 3. 授权后，面板自动绑定到当前对话。
 
@@ -322,7 +324,7 @@ node src/cli/index.mjs doctor --host antigravity
 
 ### 一键登录 Slack
 
-1. 在 Antigravity 插件管理中确认启用 **Slack Sidebar**。
+1. 在 Antigravity 插件管理中确认启用 **Slack Sidebar App**。
 2. 点击 Antigravity 右侧边栏的 **`+`** 号选择 **Slack**（或让 Agent 调用 `open_slack_sidebar`）。
 3. 在引导页按 **1 一次性授权 -> 2 填英文名创建 -> 3 选群加入** 新建专用 Bot，或展开「已有 Bot 或其他接入方式」粘贴 `xoxb-` / 使用真人账号一键登录。
 4. 在打开的浏览器页面选择工作区并点击 **Allow**（如所在企业开启了应用审批，首次需工作区管理员批准一次）。
@@ -332,7 +334,7 @@ node src/cli/index.mjs doctor --host antigravity
 
 ### 停用
 
-在 Antigravity 的插件管理里停用 **Slack Sidebar**。停用后，宿主不再启动 Sidecar。`~/.slack-sidebar/hosts/antigravity/` 里的授权和绑定会保留。
+在 Antigravity 的插件管理里停用 **Slack Sidebar App**。停用后，宿主不再启动 Sidecar。`~/.slack-sidebar/hosts/antigravity/` 里的授权和绑定会保留。
 
 ---
 

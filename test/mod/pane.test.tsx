@@ -11,7 +11,7 @@ const PANE = {
   component: 'Pane',
   requestId: 'slack',
   props: {
-    title: 'Slack',
+    title: 'Slack Sidebar App',
     isFocused: false,
     bodyColumns: 60,
     placement: 'dock',

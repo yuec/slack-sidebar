@@ -1,6 +1,6 @@
 {
   "name": "slack-sidebar",
-  "displayName": "Slack Sidebar",
+  "displayName": "Slack Sidebar App",
   "version": "4.2.1",
   "description": "Peer-to-peer multi-identity Slack side panel and Sidecar for Antigravity: dedicated Slack Bots (App Factory or manual xoxb-) and PKCE human accounts per conversation, auto-discovered channels, and dual-channel event wakeup.",
   "logo": "assets/logo.svg",

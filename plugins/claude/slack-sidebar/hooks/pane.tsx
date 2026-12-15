@@ -14,7 +14,7 @@ import type { BoxProps, ElementTable, EngineInterface, Register, Space } from 'c
 
 import type { PaneChannel, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
 // Shared with the React panel: the protocol's types and the panel helpers.
-import { classifySlackToken, isOAuthPending } from '../client/panel-client'
+import { APP_TITLE, classifySlackToken, isOAuthPending } from '../client/panel-client'
 import type {
   PanelPayload,
   PanelTool,
@@ -556,7 +556,7 @@ function followEnd($: Engine) {
 }
 
 async function openPane($: Engine) {
-  await $.ui.open({ id: PANE, title: 'Slack', rows: PANE_ROWS })
+  await $.ui.open({ id: PANE, title: APP_TITLE, rows: PANE_ROWS })
   await patch($, (v) => ({ ...v, isPaneOpen: true }))
   if (pollTimer) {
     // Already live (a bound session polls with the pane closed).
@@ -1266,7 +1266,7 @@ export const register: Register = (on) => {
     const current = v.channels.find((c) => c.id === v.channelId)
     const isInChannel = Boolean(v.bound && v.stage === 'active' && current)
     const kind = v.bound ? (v.bound.kind === 'bot' ? 'Bot' : '真人账号') + (v.bound.team ? ' · ' + v.bound.team : '') : ''
-    const title = isInChannel && current ? current.label : v.bound ? v.bound.name : 'Slack'
+    const title = isInChannel && current ? current.label : v.bound ? v.bound.name : APP_TITLE
     const caption = v.bound ? (isInChannel ? v.bound.name + ' · ' + kind : kind) : s.detail
     const channelSwitch =
       isInChannel && v.channels.length > 1 ? (

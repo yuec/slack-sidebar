@@ -40,7 +40,7 @@ function fixture(t) {
 
 async function connect(dir, env, localServer) {
   const entry = localServer ?? (fs.existsSync(path.join(dir, 'mcp_config.json'))
-    ? json(path.join(dir, 'mcp_config.json')).mcpServers.slack
+    ? json(path.join(dir, 'mcp_config.json')).mcpServers['slack-sidebar']
     : json(path.join(dir, '.mcp.json'))['slack-sidebar']);
   const client = new Client({ name: 'desktop-test', version: '1' });
   await client.connect(new StdioClientTransport({
@@ -408,5 +408,5 @@ test('native Antigravity CLI validates and installs the package outside the live
   const installed = JSON.parse(run('list', '--json')).find((p) => p.name === 'slack-sidebar');
   assert.ok(installed.enabled && installed.path.startsWith(HOME));
   assert.deepEqual(installed.skills.sort(), skills);
-  assert.deepEqual(installed.mcpServers, ['slack']);
+  assert.deepEqual(installed.mcpServers, ['slack-sidebar']);
 });

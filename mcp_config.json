@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "slack": {
+    "slack-sidebar": {
       "command": "node",
       "args": ["--import", "${PLUGIN_ROOT}/src/hosts/antigravity-lifecycle.mjs", "${PLUGIN_ROOT}/src/server/mcp-server.mjs"],
       "env": {

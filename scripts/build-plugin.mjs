@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { listHostAdapters } from '../src/hosts/index.mjs';
+import { APP_TITLE, listHostAdapters } from '../src/hosts/index.mjs';
 import { checkSkills } from './check-skills.mjs';
 import { renderProtocolTypes } from './gen-protocol-types.mjs';
 import { packageEntries as entries, packageShared as shared } from './package-layout.mjs';
@@ -17,18 +17,29 @@ assert.ok(native.version);
 assert.equal(native.version, json('package.json').version);
 assert.equal(native.version, json('package-lock.json').packages[''].version);
 
-// Every package carries plugin.json's name and version, and starts the server
-// as its own host: nothing defaults SLACK_SIDEBAR_HOST.
+// Both panels show the name every host shows.
+const clientTitle = /export const APP_TITLE = '([^']+)'/.exec(
+  fs.readFileSync(path.join(root, 'src/client/panel-client.ts'), 'utf8'))?.[1];
+assert.equal(clientTitle, APP_TITLE, 'src/client/panel-client.ts APP_TITLE');
+
+// Every package carries plugin.json's name, version and display name, names
+// its MCP server after the plugin, and starts the server as its own host:
+// nothing defaults SLACK_SIDEBAR_HOST.
 const required = new Map();
 for (const host of hosts) {
   const pkg = host.package;
   const meta = json(pkg.manifest);
   assert.equal(meta.name, native.name, pkg.manifest);
   assert.equal(meta.version, native.version, pkg.manifest);
+  const shown = meta.displayName ?? Object.values(meta.extensions || {})
+    .map((ext) => ext?.interface?.displayName).find(Boolean);
+  assert.equal(shown, APP_TITLE, pkg.manifest + ' display name');
   const config = json(pkg.mcpConfig);
-  const server = Object.values(config.mcpServers || config)
-    .find((entry) => entry?.args?.some((arg) => String(arg).endsWith('src/server/mcp-server.mjs')));
+  const servers = config.mcpServers || config;
+  const [key, server] = Object.entries(servers)
+    .find(([, entry]) => entry?.args?.some((arg) => String(arg).endsWith('src/server/mcp-server.mjs'))) || [];
   assert.ok(server, pkg.mcpConfig + ' starts no MCP server');
+  assert.equal(key, native.name, pkg.mcpConfig + ' server name');
   assert.equal(server.env?.SLACK_SIDEBAR_HOST, host.id, pkg.mcpConfig);
   assert.equal(server.env?.SLACK_SIDEBAR_POLL_MODE, host.pollMode, pkg.mcpConfig);
   const extra = pkg.check?.({ json, native, root, dir: path.join(root, pkg.dir) }) || [];

@@ -1,7 +1,7 @@
 {
   "name": "slack-sidebar-local",
   "interface": {
-    "displayName": "Slack Sidebar · 本机"
+    "displayName": "Slack Sidebar App · 本机"
   },
   "plugins": [
     {

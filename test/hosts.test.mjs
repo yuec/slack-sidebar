@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { packageEntries, packageShared } from '../scripts/package-layout.mjs';
 import {
   ALL_HOSTS,
+  APP_TITLE,
   describeHostOptions,
   getActivePollMode,
   getHostAdapter,
@@ -172,4 +173,17 @@ test('shared code never compares host names', () => {
     }
   }
   assert.deepEqual(offenders, []);
+});
+
+test('every host shows one name and one MCP server name', () => {
+  const read = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const { id, package: pkg } of hosts) {
+    const meta = read(pkg.manifest);
+    const shown = meta.displayName ?? meta.extensions?.['com.openai']?.interface?.displayName;
+    assert.equal(shown, APP_TITLE, id);
+    const config = read(pkg.mcpConfig);
+    assert.deepEqual(Object.keys(config.mcpServers || config), ['slack-sidebar'], id);
+  }
+  const panelClient = fs.readFileSync(path.join(root, 'src/client/panel-client.ts'), 'utf8');
+  assert.match(panelClient, new RegExp(`export const APP_TITLE = '${APP_TITLE}'`));
 });

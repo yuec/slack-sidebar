@@ -8,6 +8,10 @@ import type { HostAdapterInfo, PanelPayload, PanelTool, PanelToolArgs, SafeIdent
 
 export type { PanelPayload, PanelTool, PanelToolArgs } from './protocol';
 
+// The name both panels show, as every host does (APP_TITLE in
+// src/hosts/registry.mjs; scripts/build-plugin.mjs checks they match).
+export const APP_TITLE = 'Slack Sidebar App';
+
 // How a panel reaches the server. Each panel brings its own transport (the
 // MCP App host, or a child MCP process); the names and arguments are checked
 // against the server's own tool list.

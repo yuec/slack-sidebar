@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { APP_TITLE } from './registry.mjs';
 
 export const antigravityAdapter = {
   id: 'antigravity',
@@ -14,7 +15,7 @@ export const antigravityAdapter = {
     order: 3,
     name: 'Antigravity',
     shortName: 'Antigravity',
-    open: '右侧边栏 **`+` → Slack**，或让 Agent 打开',
+    open: '右侧边栏 **`+` → Slack Sidebar App**，或让 Agent 打开',
     panel: 'MCP App，`aux_pane` 入口',
     session: '面板租约和 `ANTIGRAVITY_CONVERSATION_ID`',
     sync: '宿主按 `sidecar.json` 启动',
@@ -48,7 +49,7 @@ export const antigravityAdapter = {
     autoCreateSession: false,
     customCwd: false,
   },
-  buildUiToolMeta(_resourceUri, title = 'Slack') {
+  buildUiToolMeta(_resourceUri, title = APP_TITLE) {
     return {
       'com.google.antigravity/ui': {
         entrypoints: [

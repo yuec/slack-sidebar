@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  APP_TITLE,
   getActivePollMode,
   getHostProfile,
   resolveAllHostBinaries,
@@ -291,6 +292,7 @@ export const SERVER_INSTRUCTIONS = [
 export const server = new McpServer(
   {
     name: 'slack-sidebar',
+    title: APP_TITLE,
     version: pluginVersion,
   },
   {

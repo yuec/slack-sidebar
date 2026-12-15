@@ -1,6 +1,6 @@
 // Opening the panel, its bootstrap, view selection, polling and links.
 import { z } from 'zod';
-import { buildHostUiToolMeta } from '../../hosts/index.mjs';
+import { APP_TITLE, buildHostUiToolMeta } from '../../hosts/index.mjs';
 import {
   getIdentityById,
   getSafeAppFactorySummary,
@@ -40,7 +40,7 @@ import { belongsToThread, currentThread, threadIdentity } from '../thread-contex
 registerTool(
   'open_slack_sidebar',
   {
-    title: 'Slack',
+    title: APP_TITLE,
     description:
       'Open Slack Sidebar. Omit arguments to restore the current chat’s Slack identity and channel or show the identity picker.',
     inputSchema: {
@@ -52,7 +52,7 @@ registerTool(
       channelId: z.string().optional().describe('Optional Slack channel/DM ID to focus.'),
       threadTs: z.string().optional().describe('Optional thread parent timestamp to open.'),
     },
-    _meta: buildHostUiToolMeta(ACTIVE_HOST, APP_URI, 'Slack'),
+    _meta: buildHostUiToolMeta(ACTIVE_HOST, APP_URI, APP_TITLE),
   },
   async (args = {}) => {
     const db = getDb();

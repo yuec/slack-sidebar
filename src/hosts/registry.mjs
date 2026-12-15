@@ -54,6 +54,10 @@ const OPTION_TYPES = new Set(['enum', 'boolean', 'list', 'text']);
 //                  in the background, never through a live panel
 const POLL_MODES = new Set(['external', 'embedded', 'managed', 'disabled']);
 
+// The one name every host shows for the plugin and its panel. Package
+// manifests and src/client/panel-client.ts must match it (scripts/build-plugin.mjs).
+export const APP_TITLE = 'Slack Sidebar App';
+
 // Hosts that report the conversation on their own bind it through the panel.
 export const THREAD_BINDING_INSTRUCTION =
   '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.';
@@ -390,7 +394,7 @@ export function resolveAllHostBinaries(overrides = {}) {
   });
 }
 
-export function buildMergedUiToolMeta(resourceUri, title = 'Slack') {
+export function buildMergedUiToolMeta(resourceUri, title = APP_TITLE) {
   const meta = {
     ui: { resourceUri },
   };
@@ -406,7 +410,7 @@ export function buildMergedUiToolMeta(resourceUri, title = 'Slack') {
   return meta;
 }
 
-export function buildHostUiToolMeta(hostId, resourceUri, title = 'Slack') {
+export function buildHostUiToolMeta(hostId, resourceUri, title = APP_TITLE) {
   const cleanHost = String(hostId || '')
     .trim()
     .toLowerCase();
