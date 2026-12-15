@@ -43,9 +43,7 @@ export function QuickStrip({
   const kwText = kwCount ? ` / 关键词 ${kwCount}` : '';
   const deliveryText =
     boundIdentity
-      ? boundIdentity.target.adapter === 'claude-desktop'
-        ? '后台同步 / 面板接收'
-        : boundIdentity.target.sessionId && agentApi?.found
+      ? boundIdentity.target.sessionId && agentApi?.found
         ? '前台 + 后台'
         : '仅前台'
       : '未绑定';

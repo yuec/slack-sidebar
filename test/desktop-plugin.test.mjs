@@ -14,7 +14,6 @@ import { parse as parseYaml } from 'yaml';
 import { findClaudeDesktopBinary } from '../src/hosts/claude-code.mjs';
 import { findBinaryInPath } from '../src/shared/paths.mjs';
 import { readSkills, skillFiles, skillNames as skills } from '../src/shared/skills.mjs';
-import { checkCoverage } from '../scripts/check-skills.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const gpt = path.join(root, 'plugins/slack-sidebar');
@@ -105,11 +104,10 @@ async function authorize(call, name) {
 
 // Run every model operation through the real bundle, including write paths.
 // The temporary home and fetch fixture keep all credentials and messages local.
-for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['claude-desktop', claude], ['antigravity', agy]]) {
+for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['antigravity', agy]]) {
   test(host + ' executes every skill tool against isolated Slack fixtures', async (t) => {
     const env = fixture(t);
     const conversationId = 'skills-' + host;
-    const chat = host === 'claude-desktop';
     fs.writeFileSync(path.join(env.HOME, 'history-Alpha'), 'Local fixture');
     const { client, tools } = await connect(dir, env, {
       command: process.execPath, args: [path.join(dir, 'src/server/mcp-server.mjs')],
@@ -117,25 +115,20 @@ for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['claude-des
     });
     t.after(() => client.close());
     const called = new Set();
-    let slackViewId;
     const call = async (name, args = {}) => {
       const result = await client.callTool({
-        name, arguments: slackViewId ? { ...args, slackViewId } : args,
+        name, arguments: args,
         _meta: host === 'codex' ? { threadId: conversationId } : {},
       });
       assert.ok(!result.isError, name + ' ' + result.content[0]?.text);
       if (!name.startsWith('app_')) called.add(name);
       return result.structuredContent;
     };
-    const panel = await call('open_slack_sidebar');
-    if (chat) {
-      slackViewId = panel.slackViewId;
-      await call('app_get_bootstrap', { paneId: slackViewId, conversationScope: 'c'.repeat(64) });
-    }
+    await call('open_slack_sidebar');
     await authorize(call, 'Alpha');
     const [bot] = (await call('slack_list_identities')).identities;
     const identityId = bot.id;
-    if (!chat) await call('slack_bind_conversation', { identityId, conversationId, adapter: host });
+    await call('slack_bind_conversation', { identityId, conversationId, adapter: host });
     const [channel] = (await call('slack_list_channels', { identityId, refresh: true })).channels;
     assert.equal(channel.id, 'CAlpha');
     const scope = { identityId, channelId: channel.id };
@@ -158,101 +151,6 @@ for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['claude-des
     assert.deepEqual([...called].sort(), exposed.map(tool => tool.name).sort());
   });
 }
-
-test('Claude Chat loads the shared panel, isolates OAuth and restores after background sync', async (t) => {
-  const env = fixture(t);
-  const config = path.join(env.HOME, 'Library/Application Support/Claude/claude_desktop_config.json');
-  fs.mkdirSync(path.dirname(config), { recursive: true });
-  const original = { preferences: { example: true }, mcpServers: { other: { command: 'other' } } };
-  fs.writeFileSync(config, JSON.stringify(original));
-  const install = (action) => execFileSync(process.execPath, [path.join(root, 'scripts/claude-desktop.mjs'), action],
-    { env: { HOME: env.HOME, PATH: env.PATH } });
-  install('install');
-  const entry = json(config).mcpServers['slack-sidebar'];
-  assert.equal(entry.env.SLACK_SIDEBAR_HOST, 'claude-desktop');
-  assert.equal(entry.env.SLACK_SIDEBAR_POLL_MODE, 'managed');
-  const installed = path.resolve(path.dirname(entry.args[0]), '../..');
-  checkSkillPackage(installed);
-  install('install');
-  assert.deepEqual(json(config).mcpServers['slack-sidebar'], entry);
-  t.after(() => { if (fs.existsSync(config)) install('uninstall'); });
-  const start = () => connect(claude, env, entry);
-  let server = await start();
-  t.after(() => server.client.close());
-  assert.equal(server.view._meta.ui.preferredDisplayMode, 'fullscreen');
-  assert.deepEqual(Object.keys(server.meta), ['ui']);
-  assert.ok(!server.tools.some(tool => tool.name === 'slack_bind_conversation'));
-  const coverage = checkCoverage('claude-desktop', readSkills(installed), server.tools);
-  assert.equal(coverage.skills, 7);
-  assert.equal(coverage.covered, 14);
-  assert.equal((await server.client.listResources()).resources.length, 1);
-  assert.equal((await server.call('app_get_bootstrap')).awaitingView, true);
-  const open = async (letter) => {
-    const { slackViewId } = await server.call('open_slack_sidebar');
-    const conversationScope = letter?.repeat(64);
-    const call = (name, args = {}) => server.call(name, { ...args, slackViewId });
-    const bootstrap = () => call('app_get_bootstrap', { paneId: slackViewId, conversationScope, displayMode: 'fullscreen' });
-    const state = await bootstrap();
-    return { slackViewId, state, call, bootstrap };
-  };
-  const a = await open('a');
-  const b = await open('b');
-  assert.notEqual(a.state.currentThreadId, b.state.currentThreadId);
-  assert.equal(a.state.stage, 'unbound');
-  await Promise.all([authorize(a.call, 'Alpha'), authorize(b.call, 'Beta')]);
-  const alpha = (await a.bootstrap()).boundIdentity;
-  const report = JSON.parse(execFileSync(process.execPath,
-    [path.join(root, 'src/cli/index.mjs'), 'doctor', '--host', 'claude-desktop', '--json'],
-    { env: { HOME: env.HOME, PATH: env.PATH, SLACK_SIDEBAR_DATA_DIR: env.HOME }, encoding: 'utf8' }));
-  assert.equal(report.profiles[0].lastPanel.scope, 'conversation');
-  assert.equal(report.profiles[0].lastPanel.displayMode, 'fullscreen');
-  assert.equal(report.profiles[0].pollMode, 'managed');
-  assert.equal(alpha.target.adapter, 'claude-desktop');
-  assert.equal(alpha.target.sessionId, a.state.currentThreadId);
-  assert.equal((await b.bootstrap()).boundIdentity.name, 'Beta');
-  const conflict = await b.call('app_bind_pane_identity', { paneId: 'Beta', identityId: alpha.id });
-  assert.equal(conflict.bound, false, 'switching a Bot across conversations requires explicit takeover');
-  assert.deepEqual((await b.call('slack_list_identities')).identities.map(x => x.name), ['Beta']);
-  for (const [name, args] of [
-    ['app_get_bootstrap', { slackViewId: a.slackViewId, conversationScope: 'b'.repeat(64) }],
-    ['slack_update_config', { slackViewId: b.slackViewId, identityId: alpha.id, enabled: false }],
-    ['app_get_bootstrap', { slackViewId: '11111111-1111-4111-8111-111111111111' }],
-  ]) assert.ok((await server.client.callTool({ name, arguments: args })).isError, name);
-  const fallback = await open();
-  assert.equal(fallback.state.stage, 'unbound');
-  assert.match(fallback.state.currentThreadId, /^view-/);
-  const denied = await fallback.call('app_bind_pane_identity', { paneId: 'quick-panel', identityId: alpha.id });
-  assert.equal(denied.bound, false, 'an independent panel cannot silently take a chat Bot');
-  await authorize(fallback.call, 'Quick');
-  const independent = await fallback.bootstrap();
-  assert.equal(independent.boundIdentity.name, 'Quick');
-  assert.equal(independent.boundIdentity.target.sessionId, fallback.state.currentThreadId);
-  assert.equal((await a.bootstrap()).boundIdentity.name, 'Alpha');
-  assert.equal((await open()).state.stage, 'unbound', 'new views must not adopt the last Bot');
-  const initial = (await a.call('slack_sidecar_status')).sidecar;
-  await server.client.close();
-  fs.writeFileSync(path.join(env.HOME, 'history-Alpha'), 'While Alpha was away');
-  server = await start();
-  const deadline = Date.now() + 20000;
-  let live;
-  do {
-    await delay(200);
-    live = (await b.call('slack_sidecar_status')).sidecar;
-  } while ((!live.running || !live.lastEventAt) && Date.now() < deadline);
-  assert.equal(live.ownerSource, 'managed');
-  assert.equal(live.pid, initial.pid);
-  assert.deepEqual((await b.bootstrap()).messages, []);
-  const again = await open('a');
-  assert.equal(again.state.boundIdentity.name, 'Alpha');
-  assert.equal(again.state.activeChannel.id, 'CAlpha');
-  assert.deepEqual(again.state.channels.map(c => c.id), ['CAlpha']);
-  assert.equal(again.state.messages[0]?.text, 'While Alpha was away');
-  assert.equal((await fallback.bootstrap()).currentThreadId, fallback.state.currentThreadId);
-  assert.equal((await fallback.bootstrap()).boundIdentity.name, 'Quick', 'the saved view survives a connector restart');
-  install('uninstall');
-  assert.deepEqual(json(config), original);
-  await server.client.close();
-});
 
 test('Claude hands polling to the remaining session, isolates messages and restores a reopened session', async (t) => {
   const env = fixture(t);

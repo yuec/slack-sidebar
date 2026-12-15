@@ -6,13 +6,12 @@ import { createOAuthSessionManager } from '../shared/oauth.mjs';
 const requests = new AsyncLocalStorage();
 
 export function threadAdapter(host) {
-  return host === 'claude-code' || host === 'claude-desktop' ? host : 'codex';
+  return host === 'claude-code' ? host : 'codex';
 }
 
 export function withToolContext(host, args, extra, run) {
   const adapter = threadAdapter(host);
-  const id = host === 'claude-desktop' ? extra.desktopSessionId :
-    host === 'claude-code' ? process.env.CLAUDE_CODE_SESSION_ID :
+  const id = host === 'claude-code' ? process.env.CLAUDE_CODE_SESSION_ID :
     host === 'codex' || host === 'all' ? extra?._meta?.threadId : '';
   const threadId = typeof id === 'string' ? id.trim() : '';
   const key = threadId ? `${adapter}:${threadId}` : `pane:${args?.paneId || ''}`;

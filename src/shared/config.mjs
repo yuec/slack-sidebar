@@ -224,7 +224,7 @@ export const CONFIG_SCHEMA_DOCS = [
     secret: false,
     editableByModel: false,
     description:
-      'Per-identity offline dispatch target adapter (antigravity, claude-code, claude-desktop, codex), sessionId, cwd, and CLI execution policy.',
+      'Per-identity offline dispatch target adapter (antigravity, claude-code, codex), sessionId, cwd, and CLI execution policy.',
   },
   {
     key: 'listenScope',

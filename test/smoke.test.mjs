@@ -2321,7 +2321,8 @@ test('Bot skips stale DM history, unread counts, search and queued notifications
   const db = openDatabase(':memory:');
   t.after(() => db.close());
   const bot = normalizeIdentity({ id: 'bot', kind: 'bot', accessToken: 'test',
-    target: { adapter: 'claude-desktop', sessionId: 'chat-test' },
+    // No session and no auto-create: offline items wait without invoking a CLI.
+    target: { adapter: 'claude-code', sessionId: '', autoCreateSession: false },
     wakeup: { triggerOnAllMessages: true, triggerOnDirectMessage: true } });
   const user = normalizeIdentity({ id: 'user', kind: 'user' });
   const cfg = { identities: [bot] };
@@ -2613,37 +2614,6 @@ test('3-Bot + 1-Human same-channel flow, raw_json & cursor routing, and maxAutom
     assert.equal(db.listIdentityInbox('bot-coder')[0].status, 'pending');
   } finally {
     globalThis.fetch = origFetch;
-    db.close();
-    delete process.env.SLACK_SIDEBAR_DATA_DIR;
-    fs.rmSync(tmpData, { recursive: true, force: true });
-  }
-});
-
-test('Claude Desktop holds offline notifications for the panel without invoking a CLI', async () => {
-  const tmpData = makeTempDir('slack-sidebar-claude-chat-');
-  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
-  const { openDatabase } = await import('../src/shared/db.mjs');
-  const { upsertIdentityConfig } = await import('../src/shared/config.mjs');
-  const { dispatchOfflineInboxItems } = await import('../src/sidecar/realtime-sidecar.mjs');
-  const db = openDatabase();
-  try {
-    const { config } = upsertIdentityConfig({
-      id: 'bot-panel', kind: 'bot', name: 'Panel', userId: 'U_TEST', accessToken: 'xoxb-test',
-      target: { adapter: 'claude-desktop', sessionId: 'chat-test' }, wakeup: { enabled: true },
-    });
-    db.upsertChannels([{ id: 'C1', name: 'team', kind: 'private_channel' }]);
-    db.ensureIdentityChannel('bot-panel', 'C1');
-    db.enqueueIdentityInbox({
-      identityId: 'bot-panel', channelId: 'C1', ts: '2000.001', matchedRule: 'mention',
-      prompt: 'test', status: 'pending',
-    });
-    let calls = 0;
-    await dispatchOfflineInboxItems(db, config, { execFn: async () => { calls++; } });
-    const [item] = db.listIdentityInbox('bot-panel');
-    assert.equal(calls, 0);
-    assert.equal(item.status, 'pending_pane');
-    assert.equal(item.delivery_mode, 'pane');
-  } finally {
     db.close();
     delete process.env.SLACK_SIDEBAR_DATA_DIR;
     fs.rmSync(tmpData, { recursive: true, force: true });

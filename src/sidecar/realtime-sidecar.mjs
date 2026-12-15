@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createClaudeDesktopPollingGuard } from '../hosts/claude-desktop.mjs';
 import { createCodexPollingGuard } from '../hosts/codex-lifecycle.mjs';
 import {
   dispatchToHostTarget,
@@ -482,17 +481,6 @@ export async function dispatchOfflineInboxItems(
       if (item.status !== 'pending_pane') {
         db.finishInboxItem(item.id, 'pending_pane', {
           detail: `未注册宿主适配器: ${target.adapter}`,
-          nowMs,
-        });
-      }
-      continue;
-    }
-
-    if (adapter.deliveryMode === 'pane') {
-      if (item.status !== 'pending_pane') {
-        db.finishInboxItem(item.id, 'pending_pane', {
-          deliveryMode: 'pane',
-          detail: '消息已同步，等待重新打开对应对话的侧栏',
           nowMs,
         });
       }
@@ -996,8 +984,7 @@ async function runRealtimeSidecar({
   hostId = getActiveHostId(),
   ownerPid = 0,
 } = {}) {
-  const enabled = source === 'managed' && hostId === 'codex' ? createCodexPollingGuard() :
-    source === 'managed' && hostId === 'claude-desktop' ? createClaudeDesktopPollingGuard() : () => true;
+  const enabled = source === 'managed' && hostId === 'codex' ? createCodexPollingGuard() : () => true;
   if (source === 'managed' && (ownerPid <= 1 || !isProcessAlive(ownerPid) || !enabled())) return;
   const poller = startRealtimePoller({ source, hostId, closeDbOnStop: true });
 

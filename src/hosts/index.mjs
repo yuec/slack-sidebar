@@ -1,6 +1,5 @@
 import { antigravityAdapter } from './antigravity.mjs';
 import { claudeCodeAdapter, findClaudeDesktopBinary } from './claude-code.mjs';
-import { claudeDesktopAdapter } from './claude-desktop.mjs';
 import { codexAdapter } from './codex.mjs';
 import {
   buildHostUiToolMeta,
@@ -19,7 +18,6 @@ import {
 
 registerHostAdapter(antigravityAdapter);
 registerHostAdapter(claudeCodeAdapter);
-registerHostAdapter(claudeDesktopAdapter);
 registerHostAdapter(codexAdapter);
 
 export {
@@ -27,7 +25,6 @@ export {
   buildHostUiToolMeta,
   buildMergedUiToolMeta,
   claudeCodeAdapter,
-  claudeDesktopAdapter,
   codexAdapter,
   dispatchToHostTarget,
   findClaudeDesktopBinary,

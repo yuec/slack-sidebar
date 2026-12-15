@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { createClaudeDesktopPollingGuard } from '../hosts/claude-desktop.mjs';
 import { createCodexPollingGuard } from '../hosts/codex-lifecycle.mjs';
 import {
   buildHostUiToolMeta,
@@ -32,7 +31,6 @@ import { belongsToThread, createScopedOAuth, currentThread, threadAdapter, threa
 import { closeDb, getDb } from '../shared/db.mjs';
 import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
 import { openInSystemBrowser } from '../shared/system-browser.mjs';
-import { readSkills } from '../shared/skills.mjs';
 import {
   buildCreateBotAppUrl,
   createSlackBotAppFromManifest,
@@ -72,7 +70,6 @@ const APP_URI = 'ui://slack-sidebar/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const LEASE_TTL_MS = 15000;
 const ACTIVE_HOST = getActiveHostId();
-const CLAUDE_DESKTOP = ACTIVE_HOST === 'claude-desktop';
 const ACTIVE_POLL_MODE = getActivePollMode({ hostId: ACTIVE_HOST });
 const lastWorkspaceUserSyncByIdentity = new Map();
 // A marketplace upgrade can remove this version's files before the desktop
@@ -105,7 +102,7 @@ function getScopedHostAdapters(cfg = null) {
 }
 
 function readPluginVersion() {
-  const manifest = (CLAUDE_DESKTOP || ACTIVE_HOST === 'claude-code') && fs.existsSync(path.join(PLUGIN_ROOT, '.claude-plugin/plugin.json'))
+  const manifest = ACTIVE_HOST === 'claude-code' && fs.existsSync(path.join(PLUGIN_ROOT, '.claude-plugin/plugin.json'))
     ? '.claude-plugin/plugin.json' : 'plugin.json';
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, manifest), 'utf8')).version;
 }
@@ -373,11 +370,6 @@ function buildRuntimeIdentities(db, cfg) {
   });
 }
 
-function modelConfig() {
-  const cfg = loadConfig();
-  return CLAUDE_DESKTOP ? { ...cfg, identities: cfg.identities.filter((id) => belongsToThread(id)) } : cfg;
-}
-
 function resolveModelIdentity(cfg, identityId) {
   const thread = currentThread();
   const owner = threadIdentity(cfg);
@@ -621,9 +613,7 @@ function readBuiltAppHtml() {
 const SERVER_INSTRUCTIONS = [
   'Slack Sidebar supports Slack Bots and human accounts bound to individual conversations.',
   'Bots use joined public and private channels, including threads. Only human accounts can access direct and group messages.',
-  CLAUDE_DESKTOP
-    ? '1. Call open_slack_sidebar without arguments. Use the returned slackViewId from this conversation for subsequent Slack tools. The user chooses and authorizes the Bot in the panel. Never reuse another conversation’s view.'
-    : ['codex', 'claude-code'].includes(ACTIVE_HOST)
+  ['codex', 'claude-code'].includes(ACTIVE_HOST)
     ? '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.'
     : '1. When you receive `[Slack Identity Bound]`, remember the `identityId` for future Slack tool calls, read `ANTIGRAVITY_CONVERSATION_ID` if available in the environment, and call `slack_bind_conversation(identityId, conversationId)` once without posting to Slack.',
   '2. Messages starting with `[Slack -> @Name]` and ending with `ref: identity=<id> channel=<channelId> [thread=<threadTs>] ts=<ts>` are Slack notifications:',
@@ -646,62 +636,9 @@ const server = new McpServer(
   }
 );
 
-// Claude Chat has no public conversation ID. A tool result is replayed when
-// its panel remounts. Only its first UI bootstrap can associate the result
-// with the conversation-specific sandbox. Never use the last active chat.
-function viewKey(id) {
-  return 'claude-view:' + createHash('sha256').update(id).digest('hex');
-}
-
-function desktopSession(name, args) {
-  if (!args.slackViewId) return '';
-  const key = viewKey(args.slackViewId);
-  const db = getDb();
-  const view = db.getKv(key);
-  if (!view) return '';
-  if (name === 'app_get_bootstrap') {
-    const sessionId = args.conversationScope
-      ? 'chat-' + args.conversationScope : 'view-' + key.slice('claude-view:'.length);
-    if (!view.sessionId) db.setKv(key, { sessionId });
-    else if (view.sessionId !== sessionId) return '';
-    return sessionId;
-  }
-  return view.sessionId;
-}
-
-// The standalone Claude chat connector receives MCP descriptions instead of
-// the plugin skill catalog. Attach only the guidance for the registered tool.
-const chatGuides = CLAUDE_DESKTOP ? new Map(readSkills(PLUGIN_ROOT).flatMap(({ name, tools }) =>
-  tools.map(({ tool, instruction }) => [tool, '[' + name + '] ' + instruction]))) : null;
-
 // Both UI and model requests on a shared transport must use their own thread.
 function registerTool(name, definition, handler) {
-  const scoped = CLAUDE_DESKTOP && name !== 'open_slack_sidebar';
-  if (scoped) {
-    // Claude Desktop Chat has no CLI session to bind by hand.
-    if (name === 'slack_bind_conversation') return;
-    const id = z.string().uuid().describe('slackViewId returned by open_slack_sidebar in this chat.');
-    definition.inputSchema = {
-      ...definition.inputSchema,
-      ...(name === 'app_get_bootstrap'
-        ? { slackViewId: id.optional(), conversationScope: z.string().regex(/^[0-9a-f]{64}$/).optional() }
-        : { slackViewId: id }),
-    };
-  }
-  if (chatGuides?.has(name)) {
-    definition.description += '\n' + chatGuides.get(name);
-  }
   server.registerTool(name, definition, (args, extra) => {
-    if (scoped) {
-      if (name === 'app_get_bootstrap' && !args.slackViewId) {
-        return { content: [], structuredContent: { activeHostId: ACTIVE_HOST, awaitingView: true } };
-      }
-      const desktopSessionId = desktopSession(name, args);
-      if (!desktopSessionId) {
-        return { isError: true, content: [{ type: 'text', text: '请在本对话重新打开 Slack 侧栏，然后再操作。' }] };
-      }
-      extra = { ...extra, desktopSessionId };
-    }
     return withToolContext(ACTIVE_HOST, args, extra, async () => {
       const thread = currentThread();
       const identityId = args?.identityId || args?.existingIdentityId;
@@ -752,14 +689,12 @@ server.registerResource(
         uri: APP_URI,
         mimeType: APP_MIME_TYPE,
         text: appHtml,
-        ...(CLAUDE_DESKTOP ? { _meta: { ui: { preferredDisplayMode: 'fullscreen' } } } : {}),
       },
     ],
   })
 );
 
-// 2. Raw resource reads have no panel handle. Claude Chat must use scoped tools.
-if (!CLAUDE_DESKTOP) {
+// 2. Raw resource reads.
 server.registerResource(
   'slack-active-transcript',
   'slack://active',
@@ -898,8 +833,6 @@ server.registerResource(
   }
 );
 
-}
-
 // 3. Model-Visible Tools
 
 registerTool(
@@ -908,8 +841,7 @@ registerTool(
     title: 'Slack',
     description:
       'Open Slack Sidebar. Omit arguments to restore the current chat’s Slack identity and channel or show the identity picker.',
-    ...(CLAUDE_DESKTOP ? { annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } } : {}),
-    inputSchema: CLAUDE_DESKTOP ? {} : {
+    inputSchema: {
       conversationId: z
         .string()
         .optional()
@@ -922,14 +854,6 @@ registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    if (CLAUDE_DESKTOP) {
-      const slackViewId = randomUUID();
-      db.setKv(viewKey(slackViewId), { sessionId: '' });
-      return {
-        content: [{ type: 'text', text: 'Slack Sidebar slackViewId=' + slackViewId }],
-        structuredContent: { activeHostId: ACTIVE_HOST, slackViewId },
-      };
-    }
     const cfg = loadConfig();
 
     let targetIdentityId = currentThread()
@@ -981,7 +905,7 @@ registerTool(
   },
   async () => {
     const db = getDb();
-    const cfg = modelConfig();
+    const cfg = loadConfig();
     const identities = buildRuntimeIdentities(db, cfg);
     const text =
       identities.length === 0
@@ -1586,7 +1510,7 @@ registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    const cfg = modelConfig();
+    const cfg = loadConfig();
 
     const sidecar = getSidecarHealth(db);
     const agentApi = getAgentApiResolution();
@@ -1640,7 +1564,7 @@ registerTool(
   },
   async (args = {}) => {
     const db = getDb();
-    const cfg = modelConfig();
+    const cfg = loadConfig();
 
     const configWithSchema = getConfigWithSchema(cfg);
     const identities = buildRuntimeIdentities(db, cfg);
@@ -1789,7 +1713,7 @@ registerTool(
 
 // 4. App-Only Tools (hidden from model, called by the MCP App UI)
 
-if (['codex', 'claude-code', 'claude-desktop', 'all'].includes(ACTIVE_HOST)) {
+if (['codex', 'claude-code', 'all'].includes(ACTIVE_HOST)) {
   registerTool(
     'app_open_external_url',
     {
@@ -1826,11 +1750,10 @@ registerTool(
     const db = getDb();
     const cfg = loadConfig();
     const paneId = args.paneId ? String(args.paneId).trim() : '';
-    if (paneId && (CLAUDE_DESKTOP || ACTIVE_HOST === 'codex')) {
+    if (paneId && ACTIVE_HOST === 'codex') {
       db.setKv('panel_diagnostics', {
         version: pluginVersion, pid: process.pid, displayMode: args.displayMode ?? 'unknown',
-        scope: CLAUDE_DESKTOP ? (args.conversationScope ? 'conversation' : 'view') :
-          (currentThread() ? 'thread' : 'pane'),
+        scope: currentThread() ? 'thread' : 'pane',
       });
     }
 
@@ -3426,8 +3349,7 @@ let workerCheck = null;
 function superviseDesktopPoller() {
   const ownerPid = process.ppid;
   const lockPath = getDaemonLockPath({ hostId: ACTIVE_HOST });
-  const enabled = ACTIVE_HOST === 'codex' ? createCodexPollingGuard() :
-    CLAUDE_DESKTOP ? createClaudeDesktopPollingGuard() : () => true;
+  const enabled = ACTIVE_HOST === 'codex' ? createCodexPollingGuard() : () => true;
   const ensureRunning = () => {
     if (!enabled() || inspectSidecarLock(lockPath).alive) return;
     const worker = spawn(process.execPath, [

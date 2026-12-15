@@ -240,8 +240,7 @@ export function SettingsSheet({
   const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
   const selectedAdapterInfo =
     availableAdapters.find((a) => a.id === targetAdapter) || availableAdapters[0];
-  const inClaudeChat = activeHostId === 'claude-desktop';
-  const hideCliSettings = inClaudeChat ||
+  const hideCliSettings =
     singleHostMode &&
     selectedAdapterInfo?.id === 'antigravity' &&
     !selectedAdapterInfo?.capabilities?.customCwd &&
@@ -380,9 +379,7 @@ export function SettingsSheet({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">后台对话绑定</span>
                     <span className="font-mono text-foreground">
-                      {(inClaudeChat && boundIdentity.target.sessionId
-                        ? boundIdentity.target.sessionId.startsWith('view-') ? '独立面板' : '本对话'
-                        : boundIdentity.target.sessionId) ||
+                      {boundIdentity.target.sessionId ||
                         (boundIdentity.target?.autoCreateSession
                           ? '未登记 (首次唤醒自动创建)'
                           : '未登记')}
@@ -390,13 +387,13 @@ export function SettingsSheet({
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">
-                      {inClaudeChat ? 'Claude Desktop 后台监听' : `${selectedAdapterInfo?.label || 'Antigravity'} 离线唤醒`}
+                      {`${selectedAdapterInfo?.label || 'Antigravity'} 离线唤醒`}
                     </span>
                     <span
                       className="text-foreground"
                       title={selectedAdapterInfo?.bin || ''}
                     >
-                      {inClaudeChat ? '回到面板查看消息' : selectedAdapterFound ? '可用' : '未检测到可执行文件'}
+                      {selectedAdapterFound ? '可用' : '未检测到可执行文件'}
                     </span>
                   </div>
                 </div>

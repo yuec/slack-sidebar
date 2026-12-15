@@ -79,7 +79,7 @@ function parseClaudeJsonEnvelope(stdout) {
 export const claudeCodeAdapter = {
   id: 'claude-code',
   label: 'Claude Code',
-  description: 'Claude Code headless session dispatch (`claude -p`) and Claude Desktop MCP.',
+  description: 'Claude Code native pane and headless session dispatch (`claude -p`).',
   deliveryMode: 'claude-code',
   defaultTimeoutSec: 600,
   sessionEnvVars: ['CLAUDE_CODE_SESSION_ID'],

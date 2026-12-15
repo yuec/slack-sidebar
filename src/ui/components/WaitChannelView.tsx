@@ -57,7 +57,6 @@ export function WaitChannelView({
   const handleOrName = identity.handle || identity.name || identity.id;
   const inviteCmd = `/invite @${handleOrName}`;
   const isBot = identity.kind === 'bot';
-  const inClaudeChat = identity.target.adapter === 'claude-desktop';
   const bgReady = Boolean(identity.target.sessionId && agentApi?.found);
 
   const [publicChannels, setPublicChannels] = useState<PublicChannelOption[]>([]);
@@ -163,7 +162,7 @@ export function WaitChannelView({
                   <span className="truncate">{`@${identity.name}`}</span>
                 </CardTitle>
                 <p className="truncate text-[11px] text-muted-foreground">
-                  {`${identity.teamName || identity.teamId || 'Slack Workspace'} / ${inClaudeChat ? '后台同步 / 面板接收' : bgReady ? '前台 + 后台就绪' : '仅前台投递'}`}
+                  {`${identity.teamName || identity.teamId || 'Slack Workspace'} / ${bgReady ? '前台 + 后台就绪' : '仅前台投递'}`}
                 </p>
               </div>
             </div>
@@ -282,7 +281,7 @@ export function WaitChannelView({
                   <div className="text-[11px] text-muted-foreground">
                     在目标频道输入下方命令即可邀请 Bot。加入后，提及{' '}
                     <code className="msg-inline-code">{`@${handleOrName}`}</code>
-                    {inClaudeChat ? ' 时会通知此面板。' : ' 时会通知本对话。'}
+                    {' 时会通知本对话。'}
                   </div>
                   <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2">
                     <code className="truncate font-mono text-xs font-semibold text-foreground">

@@ -184,7 +184,7 @@ function cmdDoctor(argv) {
     if (p.lastPanel) {
       const { version, pid, displayMode, scope } = p.lastPanel;
       console.log(`    last panel bootstrap: v${version} pid=${pid} mode=${displayMode} scope=${scope}`);
-    } else if (p.hostId === 'claude-desktop' || p.hostId === 'codex') {
+    } else if (p.hostId === 'codex') {
       console.log('    last panel bootstrap: none');
     }
     console.log(
@@ -496,7 +496,7 @@ async function cmdDaemon(argv) {
   }
 
   if (sub === 'start') {
-    if (hostId === 'claude-code' || hostId === 'claude-desktop' || hostId === 'codex') {
+    if (hostId === 'claude-code' || hostId === 'codex') {
       console.log(
         `Note: ${hostId} starts polling automatically. Use a daemon to keep polling after closing the desktop app.`
       );

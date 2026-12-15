@@ -35,7 +35,7 @@ export function getActivePollMode({ env = process.env, hostId = undefined } = {}
   if (resolvedHost === 'antigravity' || resolvedHost === 'all') {
     return 'external';
   }
-  if (resolvedHost === 'codex' || resolvedHost === 'claude-desktop') return 'managed';
+  if (resolvedHost === 'codex') return 'managed';
   return 'embedded';
 }
 

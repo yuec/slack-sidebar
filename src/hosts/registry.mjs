@@ -88,7 +88,7 @@ export function normalizeIdentityTarget(rawTarget = {}, { defaultAdapter = '' } 
   const fallbackId =
     defaultAdapter || (activeHost && activeHost !== 'all' ? activeHost : 'antigravity');
   const adapterObj =
-    getHostAdapter(activeHost === 'claude-desktop' ? activeHost : src.adapter, { strict: true }) ||
+    getHostAdapter(src.adapter, { strict: true }) ||
     getHostAdapter(fallbackId, { strict: true }) ||
     getHostAdapter('');
   const adapterId = adapterObj?.id || 'antigravity';

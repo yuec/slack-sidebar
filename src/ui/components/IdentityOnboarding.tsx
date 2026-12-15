@@ -36,7 +36,7 @@ import type {
 interface IdentityOnboardingProps {
   identities: SafeIdentity[];
   currentThreadId: string;
-  threadAdapter: 'codex' | 'claude-code' | 'claude-desktop';
+  threadAdapter: 'codex' | 'claude-code';
   useSystemBrowser: boolean;
   appFactory: SafeAppFactory | null;
   oauthStatus: OAuthStatus | null;
@@ -354,7 +354,7 @@ export function IdentityOnboarding({
         {identities.length === 0 ? (
           <div className="rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
             新建或选择 Slack Bot，自动授权拿到 Token 后选群加入，在群里{' '}
-            <code className="msg-inline-code">@它</code> {threadAdapter === 'claude-desktop' ? '即可在此查看提醒。' : '即可唤醒本会话。'}
+            <code className="msg-inline-code">@它</code> 即可唤醒本会话。
           </div>
         ) : null}
 

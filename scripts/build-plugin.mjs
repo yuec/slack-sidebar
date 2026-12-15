@@ -94,4 +94,4 @@ for (const [dest, files] of layouts) {
   console.log('Built ' + native.name + ' ' + native.version + ' in ' + dest);
 }
 
-await checkSkills({ codex, 'claude-code': claude, 'claude-desktop': claude, antigravity: agy });
+await checkSkills({ codex, 'claude-code': claude, antigravity: agy });

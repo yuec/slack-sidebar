@@ -6,7 +6,7 @@ allowed-tools: mcp__plugin_slack-sidebar_slack-sidebar__open_slack_sidebar
 
 # Slack Sidebar
 
-- `open_slack_sidebar` — Open without arguments to restore this chat's identity and last channel or show the picker. In Claude Desktop chat, wait for the panel to load and pass its returned `slackViewId` to subsequent Slack tools in this chat only.
+- `open_slack_sidebar` — Open without arguments to restore this chat's identity and last channel or show the picker. In Claude Code the user can also open it from the Slack row above the prompt.
 
 In ChatGPT/Codex the host supplies the current thread. In Claude Code pass `${CLAUDE_SESSION_ID}` as `conversationId` only if expanded to a verified session ID. In Antigravity use the current `ANTIGRAVITY_CONVERSATION_ID` when available. Never pass a literal placeholder or a Slack timestamp as a host session ID.
 

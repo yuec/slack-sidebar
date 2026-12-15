@@ -1,11 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 632" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
   <title>Slack Sidebar 运行时架构</title>
-  <desc>四个宿主各用自己的入口启动同一份 MCP 服务。服务和后台轮询器共用本机数据。面板关闭后，轮询器经宿主适配器调用宿主 CLI，把 Slack 通知送进绑定的对话。</desc>
+  <desc>三个宿主各用自己的入口启动同一份 MCP 服务。服务和后台轮询器共用本机数据。面板关闭后，轮询器经宿主适配器调用宿主 CLI，把 Slack 通知送进绑定的对话。</desc>
   <!-- 边表
        Antigravity -> MCP 服务 : stdio 启动
        ChatGPT/Codex -> MCP 服务 : stdio 启动
        Claude Code -> MCP 服务 : stdio 启动
-       Claude Desktop 聊天 -> MCP 服务 : stdio 启动
        Antigravity -> 后台轮询器 : sidecar.json 独立启动
        MCP 服务 -> 会话识别 : 取当前对话
        MCP 服务 -> 本机数据 : 身份、租约、消息缓存
@@ -22,11 +21,10 @@
   </defs>
 
   <!-- hosts to the MCP service -->
-  <path d="M200 120 L340 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M364 120 L420 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M596 120 L540 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M780 120 L620 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="480" y="164" text-anchor="middle" font-size="14" fill="#5B6B7A">stdio 启动</text>
+  <path d="M240 120 L360 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <path d="M472 120 V196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <path d="M704 120 L600 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="560" y="164" text-anchor="middle" font-size="14" fill="#5B6B7A">stdio 启动</text>
 
   <!-- Antigravity starts the poller itself -->
   <path d="M100 120 V344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
@@ -51,21 +49,17 @@
   <path d="M252 520 H316" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
 
   <!-- boxes: hosts -->
-  <rect x="28" y="56" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="132" y="84" text-anchor="middle" font-size="16" fill="#14202B">Antigravity</text>
-  <text x="132" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">aux_pane 面板 · Sidecar</text>
+  <rect x="28" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="168" y="84" text-anchor="middle" font-size="16" fill="#14202B">Antigravity</text>
+  <text x="168" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">aux_pane 面板 · Sidecar</text>
 
-  <rect x="260" y="56" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="364" y="84" text-anchor="middle" font-size="16" fill="#14202B">ChatGPT / Codex</text>
-  <text x="364" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">thread 入口 · MCP App 面板</text>
+  <rect x="332" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="472" y="84" text-anchor="middle" font-size="16" fill="#14202B">ChatGPT / Codex</text>
+  <text x="472" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">thread 入口 · MCP App 面板</text>
 
-  <rect x="492" y="56" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="596" y="84" text-anchor="middle" font-size="16" fill="#14202B">Claude Code</text>
-  <text x="596" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">原生 mod 面板 · 技能</text>
-
-  <rect x="724" y="56" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="828" y="84" text-anchor="middle" font-size="16" fill="#14202B">Claude Desktop 聊天</text>
-  <text x="828" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">工具调用 · 全屏 MCP App</text>
+  <rect x="636" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="776" y="84" text-anchor="middle" font-size="16" fill="#14202B">Claude Code</text>
+  <text x="776" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">原生面板 · 状态栏 · 技能</text>
 
   <!-- boxes: shared program -->
   <rect x="300" y="196" width="360" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>

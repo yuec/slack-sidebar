@@ -308,8 +308,6 @@ export type HostCapabilities = {
 
 export interface UiPayload {
   currentThreadId?: string;
-  slackViewId?: string;
-  awaitingView?: boolean;
   changed?: boolean;
   stage?: IdentityStage;
   pluginVersion?: string;

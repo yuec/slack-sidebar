@@ -16,14 +16,13 @@
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
 | 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 选择适配器，具体适配器构造命令、解析结果 |
 
-MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-desktop`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。普通 Claude 聊天不注册手动指定会话的 `slack_bind_conversation` 或缺少会话上下文的 `slack://` 资源。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
+MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 
 ### 谁负责轮询
 
 | 宿主 | 默认启动方式 | 侧栏离线后的投递方式 |
 | --- | --- | --- |
 | [Antigravity](../src/hosts/antigravity.mjs) | [mcp_config.json](../mcp_config.json) 指定 `external`，由 [sidecar.json](../sidecars/realtime/sidecar.json) 启动独立进程 | `agentapi send-message`，依赖已绑定的对话 ID |
-| [Claude Desktop](../src/hosts/claude-desktop.mjs) | `managed`，本地连接器托管独立进程 | 待投递事件以 `pending_pane` 状态等候，不调用 Claude Code |
 | [Claude Code](../src/hosts/claude-code.mjs) | `embedded`，MCP Server 内启动轮询器 | 会话已绑定时由原生面板认领，作为一轮新对话送入。会话关闭后用 `claude -p --resume`，可从返回的 JSON 记录会话 ID |
 | [ChatGPT 桌面版 / Codex](../src/hosts/codex.mjs) | `managed`，桌面服务存活期间共享一个独立进程 | `codex exec --json resume` 使用绑定线程的工作目录。已有进程占用线程时通过 [Codex 队列](../src/hosts/codex-thread.mjs) 投递并核对回执 |
 
@@ -32,8 +31,6 @@ MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模�
 ## 三端插件入口
 
 [本地插件市场](../.agents/plugins/marketplace.json) 指向 [Slack Sidebar 插件包](../plugins/slack-sidebar/plugin.json)。[构建脚本](../scripts/build-plugin.mjs) 打包 MCP 服务与监听进程，复制同一份 UI 和图标。安装后由 [mcp.json](../plugins/slack-sidebar/mcp.json) 启动服务。[Claude 插件市场](../plugins/claude/.claude-plugin/marketplace.json) 从 `plugins/claude/slack-sidebar` 加载插件，通过 [.mcp.json](../plugins/claude/slack-sidebar/.mcp.json) 启动同一份服务。根目录的 `plugin.json` 与 `mcp_config.json` 连同原生 Sidecar 和规则一起打包到 `plugins/antigravity/slack-sidebar`。
-
-[Claude Desktop 安装脚本](../scripts/claude-desktop.mjs) 只登记本机 MCP。普通聊天的 `open_slack_sidebar` 只返回随机 `slackViewId`。面板首次 `app_get_bootstrap` 用默认沙箱来源的 SHA-256 摘要确定所属对话。服务端在本机保存映射，后续调用复用该标识，切换对话不会覆盖全局状态。缺少可识别的沙箱时，绑定仅跟随该条消息。诊断中的 `scope=view` 表示按视图绑定，`scope=conversation` 表示按 Claude 聊天绑定。
 
 Claude Code 的界面是插件自带的[原生面板](../plugins/claude/slack-sidebar/hooks/pane.tsx)，由 [hooks.json](../plugins/claude/slack-sidebar/hooks/hooks.json) 加载。输入框上方的状态栏显示绑定状态，右侧图标打开或收起面板。快捷入口 `/slack-sidebar:slack-sidebar` 即共享的 [slack-sidebar 技能](../skills/slack-sidebar/SKILL.md)。它的 `allowed-tools` 预先允许 Claude 插件的 `open_slack_sidebar`，面板的 `tool.call` 钩子在这个工具返回后打开面板。其他宿主不使用这个字段。面板自己起一个关闭轮询的 MCP 子进程，和模型用的 MCP 服务共用数据目录。它在 `deliverWakeups` 里依次调用 `app_claim_inbox_wakeup`、`$.prompt.submit` 和 `app_finish_inbox_wakeup`。
 
@@ -91,7 +88,7 @@ flowchart TD
     C -->|认领成功| M["app.sendMessage 通知当前 Agent"]
     M --> F["记录 sent 或 failed"]
     L -->|否| D
-    D -->|Claude 普通聊天或缺少必要会话或 CLI| W["pending_pane 等待后续投递"]
+    D -->|缺少必要会话或 CLI| W["pending_pane 等待后续投递"]
     D -->|可投递且认领成功| H["dispatchToHostTarget 调用宿主 CLI"]
     H --> F
     H -->|绑定的 Codex 对话已有写入进程| A["thread/queue/add 提交给原进程"]
@@ -111,7 +108,7 @@ flowchart TD
 
 | 操作 | 调用路径 | 关键行为 |
 | --- | --- | --- |
-| 打开授权页和消息中的网页链接 | [App.tsx](../src/ui/App.tsx) 的 `openExternalUrl` → `app_open_external_url` → [system-browser.mjs](../src/shared/system-browser.mjs) | 本机 Codex、Claude Desktop、Claude Code 和 `all` 模式调用系统默认浏览器，仅允许 HTTP 和 HTTPS。调用失败时保留手动复制入口，其他独立宿主沿用原有打开方式 |
+| 打开授权页和消息中的网页链接 | [App.tsx](../src/ui/App.tsx) 的 `openExternalUrl` → `app_open_external_url` → [system-browser.mjs](../src/shared/system-browser.mjs) | 本机 Codex、Claude Code 和 `all` 模式调用系统默认浏览器，仅允许 HTTP 和 HTTPS。调用失败时保留手动复制入口，其他独立宿主沿用原有打开方式 |
 | 打开线程 | `openThread` → `app_select_view` → 按需调用 `app_sync_thread` | 先显示缓存。回复缺失、距上次同步超过 10 秒或强制刷新时拉取远端 |
 | 搜索 | `app_search_messages` 或 `slack_search_messages` → `searchMessagesAsIdentity` | 按身份已加入的频道过滤。真人账号可选远端搜索，侧栏遇到远端错误会回退到缓存 |
 | 向 Slack 发送 | [MessageComposer.tsx](../src/ui/components/MessageComposer.tsx) → `app_send_message`，或模型调用 `slack_send_message` | 都进入 `postMessageAsIdentity`，解析提及，调用 `chat.postMessage`，写入缓存。来源分别为 `ui_sent` 和 `agent_sent` |

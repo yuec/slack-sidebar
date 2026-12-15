@@ -6,7 +6,7 @@
   "bin": {
     "slack-sidebar": "./src/cli/index.mjs"
   },
-  "description": "Shared Slack sidebar, Bot authorization and background sync for ChatGPT Desktop, Claude Desktop, Claude Code and Antigravity.",
+  "description": "Shared Slack sidebar, Bot authorization and background sync for ChatGPT Desktop, Claude Code and Antigravity.",
   "license": "MIT",
   "engines": {
     "node": ">=22.5.0"
@@ -22,8 +22,6 @@
     "build:plugin": "npm run build && node scripts/build-plugin.mjs",
     "check:skills": "node scripts/check-skills.mjs",
     "install:antigravity": "npm run build:plugin && node scripts/install-antigravity.mjs",
-    "install:claude-desktop": "npm run build:plugin && node scripts/claude-desktop.mjs install",
-    "uninstall:claude-desktop": "node scripts/claude-desktop.mjs uninstall",
     "test:plugin": "npm run build:plugin && node --test test/*-plugin.test.mjs",
     "test": "npm run check:skills && node --test test/smoke.test.mjs test/skills.test.mjs"
   },

@@ -54,17 +54,6 @@ import type {
 
 const CLIENT_UI_VERSION = __SLACK_SIDEBAR_UI_VERSION__;
 
-// Claude isolates its default sandbox by connector and conversation. Never
-// derive a shared session from an opaque origin, localhost or a fixed domain.
-async function conversationScope() {
-  const origin = globalThis.origin;
-  if (!/^https:\/\/[a-z0-9-]+\.claudemcpcontent\.com$/i.test(origin) || !globalThis.crypto?.subtle) {
-    return undefined;
-  }
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(origin));
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
 export function App() {
   const paneId = useMemo(
     () =>
@@ -79,13 +68,8 @@ export function App() {
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
   const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
   const [activeHostId, setActiveHostId] = useState('');
-  const [slackViewId, setSlackViewId] = useState('');
-  const [canExpand, setCanExpand] = useState(false);
-  const syncDisplayMode = (ctx: ReturnType<McpApp['getHostContext']>) => {
-    setCanExpand(ctx?.displayMode === 'inline' && Boolean(ctx.availableDisplayModes?.includes('fullscreen')));
-  };
   const [currentThreadId, setCurrentThreadId] = useState('');
-  const useSystemBrowser = !activeHostId || ['codex', 'claude-code', 'claude-desktop', 'all'].includes(activeHostId);
+  const useSystemBrowser = !activeHostId || ['codex', 'claude-code', 'all'].includes(activeHostId);
   const [manualUrl, setManualUrl] = useState('');
   const [hostAdapters, setHostAdapters] = useState<HostAdapterInfo[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
@@ -226,17 +210,9 @@ export function App() {
       createdApp.ontoolinput = () => {};
       createdApp.ontoolresult = (result) => {
         const data = result?.structuredContent as UiPayload | undefined;
-        const first = result?.content?.[0];
-        const view = data?.slackViewId || (first?.type === 'text' &&
-          /^Slack Sidebar slackViewId=([0-9a-f-]{36})$/.exec(first.text)?.[1]);
-        if (view) {
-          setActiveHostId('claude-desktop');
-          setSlackViewId(view);
-        }
         mergePayload(data);
       };
       createdApp.onhostcontextchanged = (ctx) => {
-        syncDisplayMode({ ...createdApp.getHostContext(), ...ctx });
         if (ctx?.theme) {
           applyDocumentTheme(ctx.theme);
           document.documentElement.classList.toggle('dark', ctx.theme === 'dark');
@@ -262,7 +238,6 @@ export function App() {
       hostCapsRef.current = caps;
       setHostCapabilities(caps);
       const ctx = app.getHostContext();
-      syncDisplayMode(ctx);
       if (ctx?.theme) {
         applyDocumentTheme(ctx.theme);
         document.documentElement.classList.toggle('dark', ctx.theme === 'dark');
@@ -289,9 +264,7 @@ export function App() {
       const currentApp = appRef.current;
       if (!currentApp) throw new Error('尚未连接到 Slack Sidebar MCP Server');
       const payload = { ...args };
-      if (slackViewId) payload.slackViewId = slackViewId;
       if (name === 'app_get_bootstrap') {
-        if (slackViewId) payload.conversationScope = await conversationScope();
         const mode = currentApp.getHostContext()?.displayMode;
         if (mode) payload.displayMode = mode;
       }
@@ -306,7 +279,7 @@ export function App() {
       }
       return sc;
     },
-    [mergePayload, slackViewId]
+    [mergePayload]
   );
 
   const copyTextSafe = useCallback(
@@ -445,8 +418,7 @@ export function App() {
 
     async function bootstrap() {
       try {
-        const state = await callAppTool('app_get_bootstrap', { paneId, refresh: false });
-        if (state?.awaitingView) return false;
+        await callAppTool('app_get_bootstrap', { paneId, refresh: false });
         return true;
       } catch (err) {
         showToast(`初始化失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1405,13 +1377,6 @@ export function App() {
         id="root-shell"
         className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
       >
-        {activeHostId === 'claude-desktop' && canExpand && (
-          <Button size="sm" variant="outline" className="m-2 shrink-0" onClick={() => {
-            void app?.requestDisplayMode({ mode: 'fullscreen' }).then(({ mode }) => {
-              if (mode !== 'fullscreen') showToast('当前窗口暂时只能在对话内显示');
-            }).catch(() => showToast('Claude 未能展开侧栏，可继续在对话中使用'));
-          }}>在侧栏中打开 Slack</Button>
-        )}
         {stage === 'active' ? (
           <>
             <TopBar
@@ -1481,7 +1446,7 @@ export function App() {
             <IdentityOnboarding
               identities={identities}
               currentThreadId={currentThreadId}
-              threadAdapter={activeHostId === 'claude-code' || activeHostId === 'claude-desktop' ? activeHostId : 'codex'}
+              threadAdapter={activeHostId === 'claude-code' ? activeHostId : 'codex'}
               useSystemBrowser={useSystemBrowser}
               appFactory={appFactory}
               oauthStatus={oauthStatus}

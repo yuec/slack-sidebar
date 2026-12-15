@@ -9,7 +9,7 @@ import { parse as parseYaml } from 'yaml';
 import { readSkills, skillFiles, skillNames } from '../src/shared/skills.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const hosts = ['codex', 'claude-code', 'antigravity', 'claude-desktop'];
+const hosts = ['codex', 'claude-code', 'antigravity'];
 
 function checkFiles(dir) {
   const folders = fs.readdirSync(path.join(dir, 'skills'), { withFileTypes: true })
@@ -35,12 +35,10 @@ function checkFiles(dir) {
 export function checkCoverage(host, skills, tools) {
   const model = tools.filter((tool) => (tool._meta?.ui?.visibility ?? ['model']).includes('model'));
   const names = new Set(model.map(({ name }) => name));
-  const chat = host === 'claude-desktop';
-  const available = (name) => !(chat && name === 'slack_bind_conversation');
   const owners = new Map();
   assert.ok(model.length, host + ' returned no model tools');
   for (const skill of skills) {
-    const primary = skill.tools.filter(({ tool }) => available(tool));
+    const primary = skill.tools;
     assert.ok(primary.length, host + ' has no tool guidance in ' + skill.name);
     for (const { tool, instruction } of primary) {
       assert.ok(names.has(tool), host + ' unknown or private tool in ' + skill.name + ': ' + tool);
@@ -48,20 +46,13 @@ export function checkCoverage(host, skills, tools) {
       owners.set(tool, { skill: skill.name, instruction });
     }
     for (const [, ref] of skill.body.matchAll(/\b((?:app_|slack_|open_slack_)[a-zA-Z0-9_]+)\b/g)) {
-      assert.ok(!ref.startsWith('app_') && (!available(ref) || names.has(ref)),
+      assert.ok(!ref.startsWith('app_') && names.has(ref),
         host + ' unknown or private reference in ' + skill.name + ': ' + ref);
     }
   }
   const missing = model.filter(({ name }) => !owners.has(name)).map(({ name }) => name);
   assert.ok(!missing.length, host + ' missing skill guidance for ' + missing.join(', '));
   assert.equal(owners.size, model.length, host + ' duplicate MCP tools');
-  if (chat) {
-    for (const { name, description } of model) {
-      const { skill, instruction } = owners.get(name);
-      assert.ok(description.includes('[' + skill + '] ' + instruction), 'Missing Claude chat guidance for ' + name);
-      assert.ok(!description.includes('slack_bind_conversation'), 'Unsupported binding in ' + name);
-    }
-  }
   return { skills: skills.length, covered: owners.size, model: model.length, appOnly: tools.length - model.length };
 }
 

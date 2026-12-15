@@ -51,11 +51,3 @@ test('a private action, a typo, duplicate ownership or a skill with no workflow 
   empty[0].tools = [];
   assert.throws(() => checkCoverage('codex', empty, tools), /no tool guidance/);
 });
-
-test('Claude chat checks the actual guidance attached to every available operation', () => {
-  const chat = skills.flatMap(({ name, tools }) => tools.filter(({ tool }) => tool !== 'slack_bind_conversation')
-    .map(({ tool, instruction }) => ({ name: tool, description: '[' + name + '] ' + instruction })));
-  assert.equal(checkCoverage('claude-desktop', skills, chat).model, 14);
-  chat[0].description = '';
-  assert.throws(() => checkCoverage('claude-desktop', skills, chat), /Missing Claude chat guidance/);
-});
