@@ -80,7 +80,8 @@ test('A busy Codex thread consumes a single queued mention after completion and 
   const originalHome = process.env.CODEX_HOME;
   // The fixture only listens on loopback. macOS can otherwise send the
   // simulated Responses requests to a system HTTP proxy.
-  const env = { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
+  const env = { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+    SLACK_SIDEBAR_CHECK_PROTOCOL: process.env.SLACK_SIDEBAR_CHECK_PROTOCOL || '' };
   const db = openDatabase(':memory:');
   let desktop;
   let release;

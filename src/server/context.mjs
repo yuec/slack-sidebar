@@ -23,6 +23,7 @@ import {
   syncIdentityWorkspaceUsers,
   verifyIdentityToken,
 } from '../shared/slack-api.mjs';
+import { checkPanelPayload, isPanelResult } from '../protocol/panel.mjs';
 import { resolveModelIdentity } from './state.mjs';
 import { belongsToThread, createScopedOAuth, currentThread, withToolContext } from './thread-context.mjs';
 
@@ -305,6 +306,8 @@ export const server = new McpServer(
 );
 
 // Both UI and model requests on a shared transport must use their own thread.
+const CHECK_PROTOCOL = process.env.SLACK_SIDEBAR_CHECK_PROTOCOL === '1';
+
 export function registerTool(name, definition, handler) {
   server.registerTool(name, definition, (args, extra) => {
     return withToolContext(ACTIVE_HOST, args, extra, async () => {
@@ -327,10 +330,14 @@ export function registerTool(name, definition, handler) {
         }
       }
       const result = await handler(args, extra);
-      if (thread && result.structuredContent && (name.startsWith('app_') || name === 'open_slack_sidebar')) {
+      if (thread && result.structuredContent && isPanelResult(name)) {
         result.structuredContent.currentThreadId = thread;
         // The server has already persisted the binding. No synthetic chat message is needed.
         if (name !== 'app_get_handshake_prompt') delete result.structuredContent.handshakePrompt;
+      }
+      // The test suites check every panel result against the panel protocol.
+      if (CHECK_PROTOCOL && result.structuredContent && isPanelResult(name)) {
+        checkPanelPayload(name, result.structuredContent);
       }
       return result;
     });

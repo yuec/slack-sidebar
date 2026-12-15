@@ -33,6 +33,8 @@ function fixture(t) {
     HOME: home, PATH: process.env.PATH,
     NODE_OPTIONS: '--import=' + new URL('./fixtures/thread-slack.mjs', import.meta.url).href,
     SLACK_SIDEBAR_DATA_DIR: home,
+    // Every panel result is checked against src/protocol/panel.mjs.
+    SLACK_SIDEBAR_CHECK_PROTOCOL: process.env.SLACK_SIDEBAR_CHECK_PROTOCOL || '',
   };
 }
 

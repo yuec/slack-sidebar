@@ -56,7 +56,6 @@ registerTool(
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
-        name: botName,
         yaml,
         createAppUrl,
       },
@@ -323,7 +322,6 @@ registerTool(
       content: [{ type: 'text', text: 'oauth_waiting' }],
       structuredContent: {
         oauthStatus,
-        appId: created.appId,
         seq: db.getSyncSeq(),
       },
     };

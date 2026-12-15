@@ -22,8 +22,8 @@
     "build:plugin": "npm run build && node scripts/build-plugin.mjs",
     "check:skills": "node scripts/check-skills.mjs",
     "install:antigravity": "npm run build:plugin && node scripts/install-antigravity.mjs",
-    "test:plugin": "npm run build:plugin && node --test test/*-plugin.test.mjs",
-    "test": "npm run check:skills && node --test test/smoke.test.mjs test/skills.test.mjs test/hosts.test.mjs"
+    "test:plugin": "npm run build:plugin && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/*-plugin.test.mjs",
+    "test": "npm run check:skills && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/smoke.test.mjs test/skills.test.mjs test/hosts.test.mjs test/protocol.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",

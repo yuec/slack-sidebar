@@ -146,7 +146,7 @@ registerTool(
     return {
       content: [{ type: 'text', text: `dismissed:${changed}` }],
       structuredContent: {
-        changed,
+        dismissed: changed,
         inboxItems: visibleInbox(db, identity, { limit: 20 }),
         blockedThreads: visibleInbox(db, identity, { statuses: ['blocked_hop_limit'], limit: 10 }),
         seq: db.getSyncSeq(),

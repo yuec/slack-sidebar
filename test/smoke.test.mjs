@@ -1033,7 +1033,7 @@ test('Identity inbox dismissal clears history and preserves zero cooldown', asyn
       name: 'app_dismiss_inbox',
       arguments: { identityId: 'bot-clear', clearAll: true },
     });
-    assert.equal(clearRes.structuredContent.changed, 1);
+    assert.equal(clearRes.structuredContent.dismissed, 1);
     assert.deepEqual(clearRes.structuredContent.inboxItems, []);
 
     const afterStatus = await rpc.request('tools/call', {

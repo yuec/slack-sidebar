@@ -368,8 +368,13 @@ slack-sidebar/
 ├── scripts/build-plugin.mjs         # 打包两个 Node 入口、侧栏、图标和许可文件
 ├── src/
 │   ├── hosts/                       # 宿主适配器和插件启停检查
+│   ├── server/mcp-server.mjs        # MCP Server 入口：加载资源和工具，启动 stdio 与轮询器
+│   ├── server/context.mjs           # 宿主档案、OAuth 会话、registerTool
+│   ├── server/state.mjs             # 身份与频道解析、面板初始状态
+│   ├── server/resources.mjs         # UI 资源与 slack:// 资源
+│   ├── server/tools/                # 按领域划分的模型工具和面板工具
 │   ├── server/thread-context.mjs    # 对话身份和 OAuth 会话
-│   ├── server/mcp-server.mjs        # MCP Server（模型工具 / 资源 / App 内部工具）
+│   ├── protocol/panel.mjs           # 面板协议（zod），React 面板类型由此推导
 │   ├── sidecar/realtime-sidecar.mjs # 后台 Sidecar（Token 自动续期 / 轮询 / 唤醒分发）
 │   ├── shared/                      # config / db / oauth / slack-api / wakeup-matcher
 │   └── ui/                          # React 19 + TypeScript + shadcn/ui + AI Elements 前端源码（MessageScroller / Message / Bubble / Marker / InputGroup / Attachment / Item / Empty）

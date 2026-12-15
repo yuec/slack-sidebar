@@ -533,7 +533,6 @@ registerTool(
         content: [{ type: 'text', text: 'empty' }],
         structuredContent: {
           query: '',
-          channelId: args.channelId || null,
           usedSlackApi: false,
           results: [],
         },
@@ -551,7 +550,6 @@ registerTool(
           content: [{ type: 'text', text: `api:${apiRes.results.length}` }],
           structuredContent: {
             query: cleanQuery,
-            channelId: args.channelId || null,
             usedSlackApi: Boolean(apiRes.usedSlackApi),
             results: apiRes.results || [],
           },
@@ -566,7 +564,6 @@ registerTool(
           content: [{ type: 'text', text: `fallback:${fallback.results.length}` }],
           structuredContent: {
             query: cleanQuery,
-            channelId: args.channelId || null,
             usedSlackApi: false,
             apiError: err instanceof Error ? err.message : String(err),
             results: fallback.results,
@@ -584,7 +581,6 @@ registerTool(
       content: [{ type: 'text', text: `cached:${res.results.length}` }],
       structuredContent: {
         query: cleanQuery,
-        channelId: args.channelId || null,
         usedSlackApi: false,
         results: res.results,
       },
