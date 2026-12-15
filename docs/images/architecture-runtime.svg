@@ -1,100 +1,91 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 632" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 608" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
   <title>Slack Sidebar 运行时架构</title>
-  <desc>三个宿主各用自己的入口启动同一份 MCP 服务。服务和后台轮询器共用本机数据。面板关闭后，轮询器经宿主适配器调用宿主 CLI，把 Slack 通知送进绑定的对话。</desc>
+  <desc>三个宿主各自启动同一份 MCP 服务，服务按宿主档案运行。后台轮询器和服务共用每个宿主的本机数据。面板不在线时，轮询器按宿主档案调用宿主 CLI，把通知送进绑定的对话。</desc>
   <!-- 边表
        Antigravity -> MCP 服务 : stdio 启动
        ChatGPT/Codex -> MCP 服务 : stdio 启动
        Claude Code -> MCP 服务 : stdio 启动
-       Antigravity -> 后台轮询器 : sidecar.json 独立启动
-       MCP 服务 -> 会话识别 : 取当前对话
-       MCP 服务 -> 本机数据 : 身份、租约、消息缓存
+       Antigravity -> 后台轮询器 : 按 sidecar.json 启动
+       MCP 服务 -> 宿主档案 : 取档案
+       MCP 服务 -> 后台轮询器 : 托管或内嵌启动
+       MCP 服务 -> 本机数据 : 身份、租约、缓存
        MCP 服务 -> Slack Web API : 发消息、读线程
-       MCP 服务 -> 后台轮询器 : 内嵌或托管启动
        后台轮询器 -> 本机数据 : 写缓存、入队
        后台轮询器 -> Slack Web API : 拉取新消息
-       后台轮询器 -> 宿主适配器注册表 : 离线唤醒
-       宿主适配器注册表 -> 宿主 CLI : 构造并执行命令
+       后台轮询器 -> 宿主 CLI : 后台唤醒
   -->
-  <rect x="0" y="0" width="960" height="632" fill="#F3F5F7"/>
+  <rect x="0" y="0" width="960" height="608" fill="#F3F5F7"/>
   <defs>
     <marker id="rt-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5B6B7A"/></marker>
   </defs>
 
-  <!-- hosts to the MCP service -->
-  <path d="M240 120 L360 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M472 120 V196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M704 120 L600 196" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="560" y="164" text-anchor="middle" font-size="14" fill="#5B6B7A">stdio 启动</text>
+  <!-- hosts start the MCP service -->
+  <path d="M240 96 L360 176" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <path d="M480 96 V176" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <path d="M720 96 L600 176" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="492" y="140" font-size="14" fill="#5B6B7A">stdio 启动</text>
 
   <!-- Antigravity starts the poller itself -->
-  <path d="M100 120 V344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="108" y="240" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">sidecar.json</text>
-  <text x="108" y="260" font-size="14" fill="#5B6B7A">独立启动</text>
+  <path d="M80 96 V336" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="92" y="200" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">sidecar.json</text>
+  <text x="92" y="220" font-size="14" fill="#5B6B7A">由宿主启动</text>
 
-  <!-- MCP service -->
-  <path d="M660 228 H708" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M480 260 V344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="488" y="308" font-size="14" fill="#5B6B7A">身份、租约、消息缓存</text>
-  <path d="M620 260 L760 344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="712" y="296" font-size="14" fill="#5B6B7A">发消息、读线程</text>
-  <path d="M340 260 L220 344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="300" y="320" font-size="14" fill="#5B6B7A">内嵌或托管启动</text>
+  <!-- the MCP service -->
+  <path d="M680 208 H744" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="712" y="200" text-anchor="middle" font-size="14" fill="#5B6B7A">取档案</text>
+  <path d="M320 240 L200 336" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="248" y="284" text-anchor="end" font-size="14" fill="#5B6B7A">托管或内嵌启动</text>
+  <path d="M480 240 V336" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="492" y="292" font-size="14" fill="#5B6B7A">身份、租约、缓存</text>
+  <path d="M640 240 L780 336" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="720" y="280" font-size="14" fill="#5B6B7A">发消息、读线程</text>
 
-  <!-- poller -->
-  <path d="M252 376 H316" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <path d="M196 408 V444 H820 V408" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="560" y="436" text-anchor="middle" font-size="14" fill="#5B6B7A">拉取新消息</text>
-  <path d="M100 408 V488" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
-  <text x="108" y="472" font-size="14" fill="#5B6B7A">离线唤醒</text>
-  <path d="M252 520 H316" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <!-- the poller -->
+  <path d="M240 368 H352" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="296" y="360" text-anchor="middle" font-size="14" fill="#5B6B7A">写缓存、入队</text>
+  <path d="M200 400 V440 H820 V400" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="480" y="432" text-anchor="middle" font-size="14" fill="#5B6B7A">拉取新消息</text>
+  <path d="M80 400 V512" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#rt-arrow)"/>
+  <text x="92" y="476" font-size="14" fill="#5B6B7A">后台唤醒</text>
 
-  <!-- boxes: hosts -->
-  <rect x="28" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="168" y="84" text-anchor="middle" font-size="16" fill="#14202B">Antigravity</text>
-  <text x="168" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">aux_pane 面板 · Sidecar</text>
+  <!-- hosts -->
+  <rect x="24" y="32" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="164" y="60" text-anchor="middle" font-size="18" fill="#14202B">Antigravity</text>
+  <text x="164" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">aux_pane 入口 · React 面板</text>
+  <rect x="340" y="32" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="480" y="60" text-anchor="middle" font-size="18" fill="#14202B">ChatGPT / Codex</text>
+  <text x="480" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">thread 入口 · React 面板</text>
+  <rect x="656" y="32" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="796" y="60" text-anchor="middle" font-size="18" fill="#14202B">Claude Code</text>
+  <text x="796" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">原生面板 · 输入框上方状态栏</text>
 
-  <rect x="332" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="472" y="84" text-anchor="middle" font-size="16" fill="#14202B">ChatGPT / Codex</text>
-  <text x="472" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">thread 入口 · MCP App 面板</text>
+  <!-- shared programs -->
+  <rect x="280" y="176" width="400" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="480" y="204" text-anchor="middle" font-size="18" fill="#14202B">共享 MCP 服务</text>
+  <text x="480" y="228" text-anchor="middle" font-size="14" fill="#5B6B7A">15 个模型工具 · app_* 面板接口</text>
+  <rect x="744" y="176" width="192" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="840" y="204" text-anchor="middle" font-size="18" fill="#14202B">宿主档案</text>
+  <text x="840" y="228" text-anchor="middle" font-size="14" fill="#5B6B7A">会话 · 轮询 · 面板 · 投递</text>
+  <rect x="24" y="336" width="216" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="132" y="364" text-anchor="middle" font-size="18" fill="#14202B">后台轮询器</text>
+  <text x="132" y="388" text-anchor="middle" font-size="14" fill="#5B6B7A">拉取 · 匹配规则 · 投递</text>
+  <rect x="352" y="336" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="480" y="364" text-anchor="middle" font-size="18" fill="#14202B">每个宿主的本机数据</text>
+  <text x="480" y="388" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">config.json / slack-cache.db</text>
 
-  <rect x="636" y="56" width="280" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="776" y="84" text-anchor="middle" font-size="16" fill="#14202B">Claude Code</text>
-  <text x="776" y="106" text-anchor="middle" font-size="14" fill="#5B6B7A">原生面板 · 状态栏 · 技能</text>
-
-  <!-- boxes: shared program -->
-  <rect x="300" y="196" width="360" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="480" y="224" text-anchor="middle" font-size="16" fill="#14202B">共享 MCP 服务</text>
-  <text x="480" y="246" text-anchor="middle" font-size="14" fill="#5B6B7A">模型工具 · app_* 面板接口 · 按宿主运行</text>
-
-  <rect x="708" y="196" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="820" y="224" text-anchor="middle" font-size="16" fill="#14202B">会话识别</text>
-  <text x="820" y="246" text-anchor="middle" font-size="14" fill="#5B6B7A">按宿主取当前对话 ID</text>
-
-  <rect x="28" y="344" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="140" y="372" text-anchor="middle" font-size="16" fill="#14202B">后台轮询器</text>
-  <text x="140" y="394" text-anchor="middle" font-size="14" fill="#5B6B7A">拉取 · 匹配规则 · 入队</text>
-
-  <rect x="316" y="344" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="480" y="372" text-anchor="middle" font-size="16" fill="#14202B">本机数据（每个宿主一个目录）</text>
-  <text x="480" y="394" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">config.json / slack-cache.db</text>
-
-  <rect x="708" y="344" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
-  <text x="820" y="372" text-anchor="middle" font-size="16" fill="#14202B">Slack Web API</text>
-  <text x="820" y="394" text-anchor="middle" font-size="14" fill="#5B6B7A">OAuth · 收发消息</text>
-
-  <rect x="28" y="488" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="140" y="516" text-anchor="middle" font-size="16" fill="#14202B">宿主适配器注册表</text>
-  <text x="140" y="538" text-anchor="middle" font-size="14" fill="#5B6B7A">构造命令 · 解析结果</text>
-
-  <rect x="316" y="488" width="328" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
-  <text x="480" y="516" text-anchor="middle" font-size="16" fill="#14202B">宿主 CLI：送进绑定的对话</text>
-  <text x="480" y="538" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">codex exec / claude -p / agentapi</text>
+  <!-- outside programs -->
+  <rect x="704" y="336" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="820" y="364" text-anchor="middle" font-size="18" fill="#14202B">Slack Web API</text>
+  <text x="820" y="388" text-anchor="middle" font-size="14" fill="#5B6B7A">OAuth · 收发消息</text>
+  <rect x="24" y="512" width="416" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="232" y="540" text-anchor="middle" font-size="18" fill="#14202B">宿主 CLI：送进绑定的对话</text>
+  <text x="232" y="564" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">codex exec / claude -p / agentapi</text>
 
   <!-- legend -->
-  <rect x="28" y="588" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
-  <text x="60" y="601" font-size="14" fill="#5B6B7A">宿主和入口</text>
-  <rect x="188" y="588" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
-  <text x="220" y="601" font-size="14" fill="#5B6B7A">本仓库的共享程序和本机数据</text>
-  <rect x="452" y="588" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
-  <text x="484" y="601" font-size="14" fill="#5B6B7A">本仓库之外的程序</text>
+  <rect x="512" y="512" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="548" y="524" font-size="14" fill="#5B6B7A">宿主和入口</text>
+  <rect x="512" y="536" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="548" y="548" font-size="14" fill="#5B6B7A">本仓库的程序和本机数据</text>
+  <rect x="512" y="560" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="548" y="572" font-size="14" fill="#5B6B7A">本仓库之外的程序</text>
 </svg>

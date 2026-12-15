@@ -15,7 +15,7 @@
 | Claude Code 原生面板 | [pane.tsx](../plugins/claude/slack-sidebar/hooks/pane.tsx) 的 `register` | `session.start` 读绑定，`callTool` 经子进程调用 `app_*`，`applyPayload` 写入 `view` 状态，`ui.render` 画状态栏（`AbovePrompt`）和面板（`Pane`） |
 | 同步消息、唤醒 Agent | [realtime-sidecar.mjs](../src/sidecar/realtime-sidecar.mjs) 的 `startRealtimePoller` | `pollTick` → `evaluateAndEnqueueIdentityInbox` → `dispatchOfflineInboxItems` |
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
-| 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 的 `getHostProfile` 取宿主档案。档案声明会话来源、轮询方式、系统浏览器、绑定说明和投递命令 |
+| 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 的 `getHostProfile` 取宿主档案。档案声明会话来源、轮询方式、系统浏览器、绑定说明、CLI 位置、投递选项和投递命令 |
 
 MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 

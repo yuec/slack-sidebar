@@ -10,7 +10,33 @@
 
 Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot 不申请一对一或多人私信的读取权限。已授权的 Bot 同样按频道范围运行，无需重新授权。真人账号仍可浏览、搜索和接收私信。
 
-## 三端一览
+## 三端介绍
+
+三端共用同一份 MCP 服务、15 个模型工具、7 个技能和同一套 Slack 授权流程。各端的差别有四点：面板怎么画，怎么认出当前对话，后台轮询器由谁启动，面板关闭后怎么把通知送进对话。这些差别都写在各自的宿主档案里（[`src/hosts/`](./src/hosts/)），共用代码不判断宿主名。
+
+### ChatGPT 桌面版 / Codex
+
+面板是 React 写的 MCP App，在对话右侧的 **Show Tabs** 里打开。每次工具调用都带 `_meta.threadId`，所以插件知道当前是哪个对话，打开面板就自动绑定。桌面服务托管一个后台轮询进程，所有对话共用它。有人 @ 绑定的身份时，后台用 `codex exec --json resume` 把通知送进那个对话。如果对话正忙，通知进 Codex 的队列，等当前回合结束再处理。
+
+### Claude Code
+
+适用于终端里的 Claude Code，也适用于 Claude 桌面版的 Code 标签页。Code 标签页里的 MCP App 小组件不能调用插件工具，所以这一端用 Claude Code mod 画的原生面板代替 React 面板。输入框上方有一行 Slack 状态栏，点右侧图标打开面板。插件从启动 MCP 时的 `CLAUDE_CODE_SESSION_ID` 认出当前会话，轮询器内嵌在 MCP 进程里。会话开着时，通知直接作为一轮新对话送入。会话关闭后，改用 `claude -p --resume` 送入。原生面板需要 Claude Code 2.1.345 或更高版本。
+
+### Antigravity
+
+面板和 ChatGPT 一样是 React MCP App，从右侧边栏的 **`+` → Slack** 打开（`aux_pane` 入口）。Antigravity 的工具调用不带对话 ID，所以面板用租约选身份，模型再调用一次 `slack_bind_conversation` 登记对话。后台轮询器是宿主按 [`sidecar.json`](./sidecars/realtime/sidecar.json) 启动的原生 Sidecar。面板在线时，通知由面板送进对话。面板关闭后，改用 `agentapi send-message` 送入。
+
+### 面板功能对比
+
+| 功能 | React 面板（ChatGPT、Antigravity） | 原生面板（Claude Code） |
+| --- | --- | --- |
+| 频道、私信和 Thread | 有 | 有 |
+| 发消息、在 Thread 里回复 | 有 | 有 |
+| 星标、静音、唤醒规则、解除绑定 | 有 | 有 |
+| 消息搜索 | 有 | 没有。可以让 Claude 调用 `slack_search_messages` |
+| 引用和撤回 | 有 | 没有。撤回可以让 Claude 调用 `slack_delete_message` |
+| `@` 成员补全 | 有 | 没有 |
+| 把频道或消息附带到下次提问 | 有 | 没有。可以让 Claude 调用 `slack_read_messages` |
 
 <!-- hosts:begin -->
 <!-- 由 scripts/gen-docs.mjs 根据宿主档案（src/hosts/*.mjs）生成。改档案后运行 npm run gen:docs。 -->
@@ -32,27 +58,45 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 | Antigravity | 面板租约和 `ANTIGRAVITY_CONVERSATION_ID` | `external`：宿主按 `sidecar.json` 启动 | `agentapi send-message` | `~/.slack-sidebar/hosts/antigravity/` |
 <!-- hosts:end -->
 
-### 架构图
+## 架构图
 
-三端各自启动同一份 MCP 服务。服务和后台轮询器共用本机数据。面板关闭时，轮询器通过宿主适配器调用宿主 CLI，把通知送进绑定的对话。
+**运行时**　三端各自启动同一份 MCP 服务，服务按宿主档案运行。后台轮询器由各宿主用自己的方式启动，和服务共用每个宿主的本机数据。
 
 ![运行时架构](./docs/images/architecture-runtime.svg)
 
-一份源码由 `build-plugin.mjs` 打成三个插件包。
+**唤醒投递**　轮询器把命中唤醒规则的消息写进 `identity_inbox`。面板在线并且宿主允许面板接收时，由面板认领并送进对话。否则由宿主适配器构造命令，调用宿主 CLI 送进绑定的对话。
+
+![唤醒投递路径](./docs/images/architecture-wakeup.svg)
+
+**代码分层**　两个面板引用同一个共用客户端，它的类型由面板协议生成。MCP 服务和后台轮询器通过宿主注册表读取宿主档案，宿主之间的差异集中在档案里。
+
+![代码分层](./docs/images/architecture-modules.svg)
+
+**打包**　`build-plugin.mjs` 按宿主档案声明的目录和文件，把同一份程序打成三个插件包。`gen-docs.mjs` 读同一份档案，生成上面的三端表格。
 
 ![打包与分发](./docs/images/architecture-packaging.svg)
 
-更多细节见[三端架构](./docs/plugin-architecture.md)和[代码导读](./docs/code-map.md)。
+更多细节见[三端架构](./docs/plugin-architecture.md)和[代码导读](./docs/code-map.md)。要接入新的 Agent 产品，见[接入新的宿主](./docs/plugin-architecture.md#接入新的宿主)。
 
 ## 快速开始
 
 ### 1. 准备
 
-- Node.js 22.5 或更高版本。程序使用 Node.js 内置的 `node:sqlite`。
+- macOS，Node.js 22.5 或更高版本。程序使用 Node.js 内置的 `node:sqlite`。
 - 一个 Slack 工作区。创建 Bot 需要工作区允许安装应用。企业工作区首次可能要管理员批准。
-- 在仓库根目录构建插件：
+- 至少一个客户端：
+
+| 客户端 | 需要 |
+| --- | --- |
+| ChatGPT 桌面版 / Codex | 支持本地插件的 ChatGPT 桌面版，和 `codex` 命令 |
+| Claude Code | Claude Code 2.1.345 或更高版本，终端版或 Claude 桌面版的 Code 标签页都可以 |
+| Antigravity | Google Antigravity，和 `agy` 命令 |
+
+取得代码并构建插件。插件运行时直接读取这个目录，所以装好后不要移动或删除它：
 
 ```sh
+git clone https://github.com/yuec/slack-sidebar.git
+cd slack-sidebar
 npm ci
 npm run build:plugin
 ```
@@ -109,7 +153,15 @@ npm run build:plugin
 
 ## 在 ChatGPT 桌面版安装
 
-使用支持本地插件的 ChatGPT 桌面版和配套的 `codex` 命令。
+### 前置条件
+
+- 支持本地插件的 ChatGPT 桌面版。
+- `codex` 命令。终端里没有这个命令时，可以用 ChatGPT 桌面版自带的 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` 代替下面命令里的 `codex`。
+- 已按[准备](#1-准备)构建插件。
+
+### 安装
+
+在仓库根目录执行：
 
 ```sh
 codex plugin marketplace add "$PWD"
@@ -117,7 +169,23 @@ codex plugin add slack-sidebar@slack-sidebar-local
 codex plugin list --marketplace slack-sidebar-local
 ```
 
-在 **插件 → Slack Sidebar · 本机** 中管理 **Slack Sidebar**。如果列表尚未刷新，重启客户端。在对话右侧 **Show Tabs → Slack** 打开面板，或在聊天中请求打开 Slack 侧栏。该插件在本机运行，目录路径指向本仓库。更新代码后重新构建并执行上面的 `codex plugin add` 命令，重开面板即可。
+在 **插件 → Slack Sidebar · 本机** 中确认 **Slack Sidebar** 已启用。如果列表还没刷新，重启 ChatGPT。
+
+### 打开面板和接入身份
+
+1. 在对话右侧点 **Show Tabs → Slack**，或在聊天里让模型打开 Slack 侧栏。
+2. 第一次打开时，按[接入 Slack 身份](#3-接入-slack-身份各端相同)选一条路径，在系统默认浏览器里完成授权。
+3. 授权后，面板自动绑定到当前对话。
+
+### 验证
+
+```sh
+node src/cli/index.mjs doctor --host codex
+```
+
+`lock` 和 `heartbeat` 显示后台轮询进程是否在运行。`Host binaries` 一节显示后台唤醒要用的 `codex` 在哪里。
+
+### 运行方式
 
 - **首次授权**　选择已有身份，或在侧栏配置 App Factory 后创建 Bot。本人在系统默认浏览器中完成授权。中断后可在原对话用相同名称重试。启动浏览器失败时可手动复制链接。
 - **对话绑定**　使用宿主传入的 thread ID 保存身份和投递目标。其他对话可单独创建和授权 Bot。转移已绑定的身份需要确认接管。只有宿主提供 thread ID 时才会自动绑定。
@@ -126,26 +194,44 @@ codex plugin list --marketplace slack-sidebar-local
 - **已有对话正在运行**　如果 Codex 在开始新回合前报告该对话已有写入进程，后台会通过本机 Codex 的 `thread/queue/add` 排队。对话空闲时会自动处理，忙碌时会等当前回合结束。无需重复发送。该路径依赖本机 Codex 支持实验性队列接口。
 - **投递记录**　`queued` 表示队列已接收，`started` 表示已在绑定对话中找到对应回合，`sent` 表示已确认回合完成。超过等待时间仍未确认会显示 `unconfirmed` 并保留原记录。唤醒不会自动向 Slack 发回执。
 - **配置**　插件管理本地 `slack-sidebar` MCP，ChatGPT 独立使用 `~/.slack-sidebar/hosts/codex/`。无需另外添加 MCP 服务。
-- **卸载**　使用插件管理或 `codex plugin remove slack-sidebar@slack-sidebar-local`。卸载保留本机配置和 Slack 工作区里的应用。
 
-[插件清单](./plugins/slack-sidebar/plugin.json) · [本机插件市场](./.agents/plugins/marketplace.json)
+### 升级和卸载
 
-检查面板和监听状态：
-
-```sh
-node src/cli/index.mjs doctor --host codex
-```
-
-`last panel bootstrap` 记录最近一次面板请求的版本、服务进程、显示模式和会话范围。它不能证明面板仍然可见。`lock` 和 `heartbeat` 用来确认监听进程是否运行。未授权时显示 `idle_no_identity`。
-
-如果 Show Tabs 提示 `unknown MCP server 'slack-sidebar'`，先在同一项目的新工作对话中打开 Slack。已经运行的旧对话可能仍使用安装前的工具列表。保存工作后完全退出并重新打开 ChatGPT 可让旧对话重新加载配置。无需添加第二份 MCP。
-
-## 在 Claude Code 安装
-
-适用于终端里的 Claude Code，也适用于 Claude 桌面版的 Code 标签页。在仓库根目录执行以下命令。终端里没有 `claude` 命令时，可以用 Claude 桌面版附带的可执行文件路径代替，或在 Code 标签页里让 Claude 执行。
+更新代码后重新构建，再执行一次安装命令，然后重开面板：
 
 ```sh
 npm run build:plugin
+codex plugin add slack-sidebar@slack-sidebar-local
+```
+
+卸载用插件管理，或执行下面的命令。卸载会保留本机配置和 Slack 工作区里的应用。
+
+```sh
+codex plugin remove slack-sidebar@slack-sidebar-local
+```
+
+### 常见问题
+
+- **Show Tabs 提示 `unknown MCP server 'slack-sidebar'`**　先在同一项目的新工作对话中打开 Slack。已经运行的旧对话可能还在用安装前的工具列表。保存工作后完全退出并重新打开 ChatGPT，旧对话就会重新加载配置。不需要添加第二份 MCP。
+- **`doctor` 里的 `last panel bootstrap`**　它记录最近一次面板请求的版本、服务进程、显示模式和会话范围，但不能证明面板仍然可见。未授权时显示 `idle_no_identity`。
+
+[插件清单](./plugins/slack-sidebar/plugin.json) · [本机插件市场](./.agents/plugins/marketplace.json)
+
+## 在 Claude Code 安装
+
+适用于终端里的 Claude Code，也适用于 Claude 桌面版的 Code 标签页。
+
+### 前置条件
+
+- Claude Code 2.1.345 或更高版本。原生面板在 2.1.345 上验证过。2.1.330 缺少面板用到的进程接口（`$.process.open`），面板无法正常工作。用 `claude --version` 查看版本。
+- `claude` 命令。终端里没有这个命令时，有两个办法：在 Code 标签页里让 Claude 执行下面的命令，或者用 Claude 桌面版自带的可执行文件。桌面版的每个配置目录（`Claude`、`Claude-2` 等）各下载一份，路径是 `~/Library/Application Support/<配置目录>/claude-code/<版本>/<构建>/claude.app/Contents/MacOS/claude`，选版本号最大的那一份。
+- 已按[准备](#1-准备)构建插件。
+
+### 安装
+
+在仓库根目录执行：
+
+```sh
 claude plugin marketplace add "$PWD/plugins/claude" --scope user
 claude plugin install slack-sidebar@slack-sidebar-local --scope user
 claude plugin details slack-sidebar@slack-sidebar-local
@@ -153,7 +239,13 @@ claude plugin details slack-sidebar@slack-sidebar-local
 
 安装后重启 Claude Code。Claude 桌面版要用 `Cmd+Q` 完全退出再打开。插件包含 MCP 服务、7 个技能和一个原生面板。
 
-> **版本要求**　原生面板在 Claude Code 2.1.345 上验证过。2.1.330 缺少面板用到的进程接口（`$.process.open`），面板无法正常工作。可以用 `claude --version` 查看版本。
+### 验证
+
+```sh
+node src/cli/index.mjs doctor --host claude-code
+```
+
+至少一个 Claude Code 会话开着时，`lock` 显示 `source=embedded`。`Host binaries` 一节显示会话关闭后唤醒要用的 `claude` 在哪里和它的版本。
 
 ### 打开面板
 
@@ -191,29 +283,44 @@ claude plugin uninstall slack-sidebar@slack-sidebar-local --scope user
 
 卸载会保留 `~/.slack-sidebar/hosts/claude-code/` 里的授权和绑定。
 
+### 常见问题
+
+- **输入框上方没有 Slack 状态栏**　先用 `claude --version` 确认版本不低于 2.1.345，再确认 `claude plugin details slack-sidebar@slack-sidebar-local` 显示插件已启用。新装的插件要重启 Claude Code 后才加载。
+- **改了代码，面板还是旧的**　先运行 `npm run build:plugin`，再在输入框发送 `/reload-plugins`。
+- **提示 Claude 会话已变更**　`/clear` 后会话 ID 变了，而 MCP 进程还记着启动时的 ID。重新连接这个插件的 MCP，或新开一个会话。
+
 [Claude 插件清单](./plugins/claude/slack-sidebar/.claude-plugin/plugin.json) · [Claude 本地插件市场](./plugins/claude/.claude-plugin/marketplace.json) · [原生面板源码](./plugins/claude/slack-sidebar/hooks/pane.tsx)
 
 ## 在 Antigravity 安装和使用
 
-### 1. 环境要求
+### 前置条件
 
-- **Google Antigravity**
-- **Node.js >= 22.5.0**（使用 Node.js 内置的 `node:sqlite` 模块）
+- Google Antigravity。
+- `agy` 命令。没有加入 PATH 时，安装脚本会查找 `~/.gemini/bin/agy`。
+- 后台唤醒要用的 `agentapi`。程序先看 `SLACK_SIDEBAR_AGENTAPI_BIN`，再找 `~/.gemini/antigravity/bin/agentapi`，最后找 PATH。
+- Node.js 22.5 或更高版本。
 
-### 2. 安装原生插件
+### 安装和升级
 
-在仓库根目录执行以下命令，首次安装和后续升级使用相同入口。若 `agy` 未加入 PATH，安装脚本会查找 `~/.gemini/bin/agy`。
+在仓库根目录执行下面的命令。首次安装和以后升级用同一个命令，它会先构建插件包：
 
 ```sh
 npm run install:antigravity
-node src/cli/index.mjs doctor --host antigravity
 ```
 
-升级会先严格校验安装包，再用 Antigravity 的插件命令重新加载 Slack Sidebar 并保留原有启用状态。覆盖相同版本时也会重新建立 MCP 连接。宿主退出或安装目录被替换时，旧 MCP、监听进程和等待锁的进程会自行退出。关闭单个面板不影响监听。
+安装脚本先严格校验安装包，再用 Antigravity 的插件命令重新加载 Slack Sidebar，并保留原来的启用状态。覆盖相同版本时也会重新建立 MCP 连接。宿主退出或安装目录被替换时，旧的 MCP、监听进程和等待锁的进程会自行退出。关闭单个面板不影响监听。
 
 原生 Sidecar 负责轮询，MCP 使用 `external` 模式。授权、会话绑定和消息存放在 `~/.slack-sidebar/hosts/antigravity/`，独立于安装目录。项目源码应放在插件安装目录之外。
 
-### 3. 一键登录 Slack
+### 验证
+
+```sh
+node src/cli/index.mjs doctor --host antigravity
+```
+
+`lock` 显示 `source=sidecar` 时，后台轮询器在运行。`Host binaries` 一节显示 `agentapi` 是否找到。
+
+### 一键登录 Slack
 
 1. 在 Antigravity 插件管理中确认启用 **Slack Sidebar**。
 2. 点击 Antigravity 右侧边栏的 **`+`** 号选择 **Slack**（或让 Agent 调用 `open_slack_sidebar`）。
@@ -222,6 +329,10 @@ node src/cli/index.mjs doctor --host antigravity
 5. 授权成功后，侧栏自动绑定身份并同步已加入的频道。Bot 还没有加入频道时，按面板提示选择公开频道或从 Slack 中邀请它加入私有频道。
 
 > **关于 Refresh Token 生命周期**：Slack 对开启 PKCE 的公开应用默认启用 Token Rotation（Access Token 约 12 小时自动无感刷新，Refresh Token 最长 30 天有效）。若连续超过 30 天未使用导致凭证失效，侧边栏账号卡片会弹出提示，点击一次 **「切换 / 重新登录」** 即可恢复。
+
+### 停用
+
+在 Antigravity 的插件管理里停用 **Slack Sidebar**。停用后，宿主不再启动 Sidecar。`~/.slack-sidebar/hosts/antigravity/` 里的授权和绑定会保留。
 
 ---
 
@@ -233,16 +344,16 @@ node src/cli/index.mjs doctor --host antigravity
 - **令牌静默续期和 3 秒同步**
   - 内置跨进程 SQLite 事务锁（`oauth_refresh_lock`），Sidecar 与 MCP Server 并发请求时安全完成单次 Refresh Token 轮换（Access Token 约 12 小时过期前自动静默刷新；Refresh Token 有效期 30 天，到期后侧边栏直接提示一键重新登录）。
   - 轮询默认每 **3 秒** 一轮，可设为 3 到 60 秒。Bot 默认监听所有已加入且未静音的频道，真人账号默认只监听当前频道和星标频道。私信只对真人账号开放。
-- **完整侧边栏 Slack 交互体验**
+- **React 面板的交互体验（ChatGPT、Antigravity）**　Claude Code 的原生面板只有其中一部分，见[面板功能对比](#面板功能对比)。
   - **频道与私信列表**：支持关键词筛选、未读数角标与星标置顶（Watched）。
   - **Thread 线程面板**：点击回复计数即可打开 Thread 面板独立加载与回复讨论串。
   - **`@` 智能补全与原生通知**：输入 `@` 弹出工作区成员与 `@here` / `@channel` 候选，发送时自动解析为 Slack 原生 `<@USER_ID>` / `<!here>` / `<!channel>`，同时保护代码块与邮箱地址不被误替换。
   - **消息引用（主消息 & Thread）**：悬停消息点击 **「引用」**，会在输入框上方显示引用预览条，发送时自动格式化为 Slack 引用块（`> *作者*：...`）。
   - **本人消息撤回**：悬停自己发送的消息点击 **「撤回」** -> 内联 **「确认撤回?」**（3.5 秒自动复位），确认后调用 Slack `chat.delete` 删除并同步清理本地缓存。
   - **输入法组合态防误触**：内置 `compositionstart` / `compositionend` 与 `isComposing` / `keyCode === 229` 防护，修复切换中英文或输入法候选上屏时按 `Enter` 误发送的问题。
-- **与 Antigravity Agent 深度协同**
-  - **一键上下文传递**：工具栏 **「附带」** 与 **「问 Agent」** 可快速将当前频道或 Thread 会话送入左侧对话。
-  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线时使用 `app.sendMessage`，离线时由 Sidecar 调用 `agentapi send-message` 通知绑定的对话。收到通知后是否向 Slack 发消息由用户决定。
+- **与对话协同**
+  - **附带上下文**：React 面板的 **「附带」** 把当前频道、Thread 或单条消息附到下次提问里。
+  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线并且宿主允许时，由面板把通知送进对话。否则由后台调用宿主 CLI：ChatGPT 用 `codex exec --json resume`，Claude Code 用 `claude -p --resume`，Antigravity 用 `agentapi send-message`。见[唤醒投递路径](#架构图)。收到通知后是否向 Slack 发消息由用户决定。
 
 ---
 
@@ -341,6 +452,7 @@ node src/cli/index.mjs doctor --host antigravity
 ## 数据存储与安全说明
 
 - **客户端独立隔离**　每个宿主使用独立数据目录 `~/.slack-sidebar/hosts/<host>/` 和运行锁。Claude Code 内嵌轮询，ChatGPT 使用托管进程，Antigravity 由宿主启动 Sidecar。可通过 `SLACK_SIDEBAR_DATA_DIR` 和 `SLACK_SIDEBAR_RUNTIME_DIR` 自定义目录。目录权限为 `0700`，凭证文件权限为 `0600`。
+- **宿主必须写明**　各端插件的启动配置用 `SLACK_SIDEBAR_HOST` 指定宿主，程序没有默认宿主。在终端运行 `node src/cli/index.mjs identity …` 或 `daemon …` 时，要加 `--host <宿主>`，因为每个宿主的数据是分开的。
 - **零 Client Secret 设计**：公开 PKCE App 无 Client Secret；GitHub Pages 静态回调页 `docs/oauth-callback.html` 不接触任何 Token，仅将一次性 `code` 与 `state` 转发回本机 `127.0.0.1`。
 - **零明文泄漏给模型**：`accessToken` 与 `refreshToken` 永远不会暴露给任何模型工具；`slack_get_config`、`slack_sidecar_status` 与 `slack://config` 仅返回掩码与状态标识。
 
@@ -364,14 +476,19 @@ slack-sidebar/
 ├── vite.config.ts                   # Vite + Tailwind CSS v4 IIFE 构建配置
 ├── tsconfig.json                    # 前端 TypeScript 严格类型检查配置
 ├── docs/oauth-callback.html         # GitHub Pages 静态 HTTPS OAuth 回调转发页
-├── docs/images/                     # 架构图（运行时、打包与分发）
+├── docs/images/                     # 架构图（运行时、唤醒投递、代码分层、打包）
 ├── slack-app-manifest.yaml          # 参考 Public PKCE Slack App Manifest 模板
 ├── assets/logo.svg                  # 插件图标
 ├── rules/AGENTS.md                  # 常驻唤醒处理规范（避免在聊天中重复灌水提示词）
 ├── scripts/build-ui.mjs             # Vite 构建并内联生成单文件 dist/app.html
-├── scripts/build-plugin.mjs         # 打包两个 Node 入口、侧栏、图标和许可文件
+├── scripts/build-plugin.mjs         # 按宿主档案打包三个插件，并核对协议类型和技能
+├── scripts/check-skills.mjs         # 按每个宿主核对技能和模型工具
+├── scripts/gen-protocol-types.mjs   # 从面板协议生成 src/client/protocol.d.ts
+├── scripts/gen-docs.mjs             # 从宿主档案生成 README 的三端表格
+├── scripts/install-antigravity.mjs  # 安装或升级 Antigravity 插件
+├── scripts/test-mod.mjs             # 在 Claude Code 的 mod 测试器里跑原生面板测试
 ├── src/
-│   ├── hosts/                       # 宿主适配器和插件启停检查
+│   ├── hosts/                       # 宿主档案（每个宿主一个文件）、注册表和插件启停检查
 │   ├── server/mcp-server.mjs        # MCP Server 入口：加载资源和工具，启动 stdio 与轮询器
 │   ├── server/context.mjs           # 宿主档案、OAuth 会话、registerTool
 │   ├── server/state.mjs             # 身份与频道解析、面板初始状态

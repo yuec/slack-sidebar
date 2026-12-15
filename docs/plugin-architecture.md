@@ -4,6 +4,10 @@
 
 ![运行时架构](./images/architecture-runtime.svg)
 
+![唤醒投递路径](./images/architecture-wakeup.svg)
+
+![代码分层](./images/architecture-modules.svg)
+
 ![打包与分发](./images/architecture-packaging.svg)
 
 安装与升级步骤见 [README](../README.md)。OpenAI 的原始规范见[插件架构](https://developers.openai.com/plugins/concepts/plugins)和[插件打包指南](https://developers.openai.com/plugins/build/plugins)。
@@ -42,6 +46,35 @@
 - **ChatGPT**　[会话上下文](../src/server/thread-context.mjs) 从每次调用的 `_meta.threadId` 选择身份。同一个桌面服务下的多个对话共享一个监听进程。短暂关闭所有面板后仍能同步，禁用插件或退出服务后停止。
 - **Claude Code**　从 MCP 进程启动时的 [`CLAUDE_CODE_SESSION_ID`](https://code.claude.com/docs/en/env-vars) 读取会话。若 `/clear` 后 ID 已变化，重新连接插件以取得新 ID。关闭最后一个 MCP 进程会停止内嵌轮询。Code 标签页里的 MCP App 小组件不能调用工具，所以界面是[原生面板](../plugins/claude/slack-sidebar/hooks/pane.tsx)：输入框上方一行状态栏，加一个侧边面板。面板在会话开始时另起一个 MCP 服务子进程（`SLACK_SIDEBAR_POLL_MODE=disabled`），通过同一组 `app_*` 接口读写。会话已绑定时，面板关闭后子进程继续续租，唤醒以一轮新对话送入当前会话。插件从文件夹市场读取，改完代码后在会话里运行 `/reload-plugins` 即可加载。
 - **Antigravity**　原生面板继续用租约选择身份。持久绑定保存在身份配置里，原生 Sidecar 独立运行。安装包不包含本机身份数据。所有身份从各自客户端的授权流程创建。
+
+## 接入新的宿主
+
+一个宿主就是一份宿主档案。档案的字段说明写在 [registry.mjs](../src/hosts/registry.mjs) 顶部的注释里。宿主没有默认值：插件的 MCP 启动定义必须设 `SLACK_SIDEBAR_HOST`，没设时服务直接报错退出。
+
+1. 新建 `src/hosts/<id>.mjs`。声明 `id`、`session`、`pollMode`、`panel`、`binary`、`options`、`package`、`docs` 和 `capabilities`，并实现 `buildInvocation`、`parseOutput` 和 `buildUiToolMeta`。
+   - `binary` 写宿主 CLI 的命令名、覆盖用的环境变量和候选路径。注册表按同一顺序查找：身份里填的路径、环境变量、PATH、候选路径。
+   - `options` 写这个 CLI 自己的投递选项，例如模型、权限模式、沙箱策略。设置页、`slack-sidebar identity bind` 的参数和面板协议都从这里生成。
+   - `buildInvocation` 返回后台唤醒要执行的命令、参数、工作目录和标准输入。
+2. 在 [src/hosts/index.mjs](../src/hosts/index.mjs) 里注册这个档案。
+3. 在档案的 `package.dir` 下放宿主要的插件清单和 MCP 启动定义，并用 `package.mcpConfig` 指向启动定义。启动定义的环境变量里设 `SLACK_SIDEBAR_HOST=<id>`，`SLACK_SIDEBAR_POLL_MODE` 和档案的 `pollMode` 一致。宿主的插件市场另有要求时，写在 `package.check` 里。
+4. 运行 `npm run gen:docs`、`npm run gen:protocol`、`npm run build:plugin` 和 `npm test`。
+
+`build:plugin` 会核对每个包的名称、版本和启动定义里的宿主。[宿主一致性测试](../test/hosts.test.mjs)会对新宿主跑同一组检查，包括 CLI 查找顺序和构建产物是否都被 `.gitignore` 忽略。包目录沿用 `plugins/<宿主>/slack-sidebar` 时，现有的忽略规则已经覆盖构建产物。
+
+我们用一个虚构的宿主试过这条路。它的会话来自环境变量，轮询器内嵌，面板是 MCP App，后台用 `demo-agent resume <会话> --effort <强度>` 唤醒，并声明了一个“推理强度”选项。改动只有档案文件、`index.mjs` 里的 2 行、插件清单和 MCP 启动定义，三端一览表和面板协议类型由脚本生成。结果如下：
+
+- `build:plugin` 打出第 4 个包，7 个技能和 15 个模型工具都通过核对。`npm test` 的 72 项全部通过。
+- 用这个宿主启动的 MCP 服务从环境变量读出会话，提供 MCP App 面板。`slack_bind_conversation` 的说明里自动列出了它的会话环境变量。
+- 面板拿到的宿主信息里有它的 CLI 位置和“推理强度”选项。设置页切到这个宿主时，只显示它自己的选项，保存时也只提交这一项。
+- 面板按绑定宿主的 CLI 判断能否后台唤醒，不再看 Antigravity 的 `agentapi`。
+- `identity bind` 多出 `--effort <low|medium|high>` 参数。后台投递执行了 `demo-agent resume sess-42 --effort high --prompt -`，并把通知从标准输入送进去。
+
+目前还有这些地方不会自动适配：
+
+- 后台唤醒只有“执行一个命令”这一种方式。宿主只能通过 HTTP 接口唤醒时，要先给注册表加一种投递方式。
+- 设置页的选项只支持四种类型：枚举、开关、文本列表和文本。
+- 技能写着各宿主的打开方式和会话来源，这是写给模型看的操作差异。新宿主的做法不同时，要在技能里补一句。
+- 原生面板只有 Claude Code 一种。别的宿主要画原生面板，可以复用 `src/client/` 里的协议类型和辅助函数，但面板本身要另写。
 
 ## 维护共用技能
 
