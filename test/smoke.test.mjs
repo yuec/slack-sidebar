@@ -3094,49 +3094,40 @@ test('Host Adapter session removal, and scoped exclusive binding', async () => {
   }
 });
 
-test('Claude Code adapter resolves highest semver bundle, builds flags + stdin, and parses JSON output', async () => {
+test('Claude Code adapter resolves the newest bundle in any desktop profile, builds flags + stdin, and parses JSON output', async () => {
   const tmpHome = makeTempDir('slack-sidebar-claude-home-');
   const { claudeCodeAdapter, findClaudeDesktopBinary } = await import('../src/hosts/index.mjs');
 
   try {
-    const ver40 = path.join(
-      tmpHome,
-      'Library',
-      'Application Support',
-      'Claude',
-      'claude-code',
-      '2.1.40',
-      'hash1',
-      'claude.app',
-      'Contents',
-      'MacOS',
-      'claude'
-    );
-    const ver330 = path.join(
-      tmpHome,
-      'Library',
-      'Application Support',
-      'Claude',
-      'claude-code',
-      '2.1.330',
-      'hash2',
-      'claude.app',
-      'Contents',
-      'MacOS',
-      'claude'
-    );
-    fs.mkdirSync(path.dirname(ver40), { recursive: true });
-    fs.mkdirSync(path.dirname(ver330), { recursive: true });
-    fs.writeFileSync(ver40, '#!/bin/sh\necho old\n', { mode: 0o755 });
-    fs.writeFileSync(ver330, '#!/bin/sh\necho new\n', { mode: 0o755 });
+    const support = path.join(tmpHome, 'Library', 'Application Support');
+    const bundle = (profile, version) => {
+      const bin = path.join(support, profile, 'claude-code', version, 'hash', 'claude.app', 'Contents', 'MacOS', 'claude');
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      fs.writeFileSync(bin, '#!/bin/sh\necho claude\n', { mode: 0o755 });
+      return bin;
+    };
+    bundle('Claude', '2.1.40');
+    const ver330 = bundle('Claude', '2.1.330');
+    assert.equal(findClaudeDesktopBinary(tmpHome), ver330);
 
-    const picked = findClaudeDesktopBinary(tmpHome);
-    assert.equal(picked, ver330);
+    // Every desktop profile downloads its own Claude Code: the newest wins.
+    bundle('Claude-7', '2.1.345');
+    const profile5 = bundle('Claude-5', '2.1.345');
+    bundle('Claude-3', '2.1.334');
+    assert.equal(findClaudeDesktopBinary(tmpHome), profile5);
+
+    // A version folder without a binary is an unfinished download.
+    fs.mkdirSync(path.join(support, 'Claude-8', 'claude-code', '2.1.400', 'hash'), { recursive: true });
+    assert.equal(findClaudeDesktopBinary(tmpHome), profile5);
+
+    // On a tie the default profile wins.
+    const newest = bundle('Claude', '2.1.345');
+    assert.equal(findClaudeDesktopBinary(tmpHome), newest);
 
     const resolved = claudeCodeAdapter.resolveBinary('', { homeDir: tmpHome, env: { PATH: '' } });
     assert.equal(resolved.found, true);
     assert.equal(resolved.source, 'claude_desktop_bundle');
-    assert.equal(resolved.bin, ver330);
+    assert.equal(resolved.bin, newest);
 
     const invNew = claudeCodeAdapter.buildInvocation(
       {

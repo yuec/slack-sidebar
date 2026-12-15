@@ -8,52 +8,55 @@ import {
 } from '../shared/paths.mjs';
 import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
 
-export function findClaudeDesktopBinary(homeDir = os.homedir()) {
-  const baseDir = path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude-code');
-  if (!fs.existsSync(baseDir)) return '';
-
-  let versions = [];
+function subdirectories(dir) {
   try {
-    versions = fs
-      .readdirSync(baseDir, { withFileTypes: true })
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name)
-      .sort(compareSemverDesc);
+      .sort();
   } catch {
-    return '';
+    return [];
   }
+}
 
-  for (const ver of versions) {
-    const verDir = path.join(baseDir, ver);
-    const directCandidate = path.join(verDir, 'claude');
-    let subdirs = [];
-    try {
-      subdirs = fs
-        .readdirSync(verDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name)
-        .sort();
-    } catch {
-      subdirs = [];
-    }
+// One version folder holds a build folder with claude.app or a bare binary,
+// or the binary itself.
+function binaryInVersionDir(verDir) {
+  for (const sub of subdirectories(verDir)) {
+    const appCandidate = path.join(verDir, sub, 'claude.app', 'Contents', 'MacOS', 'claude');
+    if (isExecutableFile(appCandidate)) return appCandidate;
+    const binCandidate = path.join(verDir, sub, 'claude');
+    if (isExecutableFile(binCandidate)) return binCandidate;
+  }
+  const directCandidate = path.join(verDir, 'claude');
+  return isExecutableFile(directCandidate) ? directCandidate : '';
+}
 
-    for (const sub of subdirs) {
-      const appCandidate = path.join(verDir, sub, 'claude.app', 'Contents', 'MacOS', 'claude');
-      if (isExecutableFile(appCandidate)) {
-        return appCandidate;
+// The Claude desktop app downloads Claude Code into each of its profiles, as
+// <profile>/claude-code/<version>/<build>/claude.app. Every profile (Claude,
+// Claude-2, ...) updates on its own, so the newest version can be in any of
+// them: look in all of them and take the highest version. On a tie the
+// default profile wins, then the others by name.
+export function findClaudeDesktopBinary(homeDir = os.homedir()) {
+  const support = path.join(homeDir, 'Library', 'Application Support');
+  const profiles = subdirectories(support)
+    .filter((name) => name.startsWith('Claude'))
+    .sort((a, b) => Number(b === 'Claude') - Number(a === 'Claude'));
+
+  let best = null;
+  for (const profile of profiles) {
+    const baseDir = path.join(support, profile, 'claude-code');
+    for (const version of subdirectories(baseDir).sort(compareSemverDesc)) {
+      if (best && compareSemverDesc(version, best.version) >= 0) break;
+      const bin = binaryInVersionDir(path.join(baseDir, version));
+      if (bin) {
+        best = { version, bin };
+        break;
       }
-      const binCandidate = path.join(verDir, sub, 'claude');
-      if (isExecutableFile(binCandidate)) {
-        return binCandidate;
-      }
-    }
-
-    if (isExecutableFile(directCandidate)) {
-      return directCandidate;
     }
   }
-
-  return '';
+  return best?.bin || '';
 }
 
 function parseClaudeJsonEnvelope(stdout) {

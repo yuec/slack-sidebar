@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findClaudeDesktopBinary } from '../src/hosts/claude-code.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pkg = path.join(root, 'plugins/claude/slack-sidebar');
@@ -35,19 +36,9 @@ function candidates() {
     const bin = path.join(dir, 'claude');
     if (fs.existsSync(bin)) found.push(bin);
   }
-  // The desktop app keeps Claude Code under each of its profiles.
-  const support = path.join(os.homedir(), 'Library', 'Application Support');
-  if (fs.existsSync(support)) {
-    for (const profile of fs.readdirSync(support).filter((name) => name.startsWith('Claude'))) {
-      for (const sub of ['claude-code', 'claude-code-fixed']) {
-        const base = path.join(support, profile, sub);
-        if (!fs.existsSync(base)) continue;
-        for (const entry of fs.readdirSync(base, { recursive: true })) {
-          if (String(entry).endsWith(path.join('claude.app', 'Contents', 'MacOS', 'claude'))) found.push(path.join(base, String(entry)));
-        }
-      }
-    }
-  }
+  // The newest Claude Code the desktop app has downloaded, in any profile.
+  const desktop = findClaudeDesktopBinary();
+  if (desktop) found.push(desktop);
   return [...new Set(found)];
 }
 
