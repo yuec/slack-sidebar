@@ -14,11 +14,13 @@
 | Claude Code 原生面板 | [pane.tsx](../plugins/claude/slack-sidebar/hooks/pane.tsx) 的 `register` | `session.start` 读绑定，`callTool` 经子进程调用 `app_*`，`applyPayload` 写入 `view` 状态，`ui.render` 画状态栏（`AbovePrompt`）和面板（`Pane`） |
 | 同步消息、唤醒 Agent | [realtime-sidecar.mjs](../src/sidecar/realtime-sidecar.mjs) 的 `startRealtimePoller` | `pollTick` → `evaluateAndEnqueueIdentityInbox` → `dispatchOfflineInboxItems` |
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
-| 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 选择适配器，具体适配器构造命令、解析结果 |
+| 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 的 `getHostProfile` 取宿主档案。档案声明会话来源、轮询方式、系统浏览器、绑定说明和投递命令 |
 
 MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 
 ### 谁负责轮询
+
+每个宿主在自己的档案里用 `pollMode` 声明轮询方式，`SLACK_SIDEBAR_POLL_MODE` 可以覆盖它。
 
 | 宿主 | 默认启动方式 | 侧栏离线后的投递方式 |
 | --- | --- | --- |
@@ -131,7 +133,7 @@ npm test
 | 侧栏正常，消息不更新 | `node src/cli/index.mjs doctor --host all` 对照宿主、数据目录、锁持有者和 `sidecar_heartbeat`，再看 `messages` 有无新记录 |
 | 消息已缓存，Agent 没收到 | 查该身份的 `identity_channels` 游标、静音和星标，再看 `identity_inbox.status`、`detail` 和租约。按身份匹配的入口为 `evaluateAndEnqueueIdentityInbox` |
 | 改设置后行为不符 | 从 [SettingsSheet.tsx](../src/ui/components/SettingsSheet.tsx) 跟到 `app_save_identity_settings`、`normalizeIdentity` 及实际使用该选项的函数 |
-| 新增宿主 | 参考 [Codex 适配器](../src/hosts/codex.mjs) 的能力声明、`buildInvocation` 和 `parseOutput`，在 [hosts/index.mjs](../src/hosts/index.mjs) 注册，再补充模拟 CLI 测试 |
+| 新增宿主 | 参照 [Codex 适配器](../src/hosts/codex.mjs) 写一个档案：`session`、`pollMode`、`opensSystemBrowser`、`bindingInstruction` 和投递相关的 `buildInvocation`、`parseOutput`。在 [hosts/index.mjs](../src/hosts/index.mjs) 注册后，[宿主一致性测试](../test/hosts.test.mjs) 会自动覆盖它。共享代码不需要改，测试也禁止在共享代码里比较宿主名 |
 
 ### 插件回归检查
 

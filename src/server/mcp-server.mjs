@@ -6,13 +6,17 @@ import { fileURLToPath } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { createCodexPollingGuard } from '../hosts/codex-lifecycle.mjs';
 import {
+  buildHandshakePrompt,
   buildHostUiToolMeta,
+  deliversInBackgroundWhenBound,
+  getActivePollMode,
   getHostAdapter,
+  getHostProfile,
   listHostAdapterIds,
   resolveAllHostBinaries,
   resolveHostBinaryForId,
+  threadAdapterOf,
 } from '../hosts/index.mjs';
 import {
   CONFIG_SCHEMA_DOCS,
@@ -27,7 +31,7 @@ import {
   saveConfig,
   upsertIdentityConfig,
 } from '../shared/config.mjs';
-import { belongsToThread, createScopedOAuth, currentThread, threadAdapter, threadIdentity, withToolContext } from './thread-context.mjs';
+import { belongsToThread, createScopedOAuth, currentThread, threadIdentity, withToolContext } from './thread-context.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
 import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
 import { openInSystemBrowser } from '../shared/system-browser.mjs';
@@ -40,7 +44,6 @@ import {
 } from '../shared/oauth.mjs';
 import {
   getActiveHostId,
-  getActivePollMode,
   getAgentApiResolution,
   getDaemonLockPath,
   getDataDir,
@@ -59,7 +62,6 @@ import {
   syncIdentityWorkspaceUsers,
   verifyIdentityToken,
 } from '../shared/slack-api.mjs';
-import { buildIdentityHandshakePrompt } from '../shared/wakeup-matcher.mjs';
 import { inspectSidecarLock, startRealtimePoller } from '../sidecar/realtime-sidecar.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -70,7 +72,11 @@ const APP_URI = 'ui://slack-sidebar/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const LEASE_TTL_MS = 15000;
 const ACTIVE_HOST = getActiveHostId();
+// What differs between hosts comes from here. An unknown host stops the server.
+const HOST = getHostProfile(ACTIVE_HOST);
 const ACTIVE_POLL_MODE = getActivePollMode({ hostId: ACTIVE_HOST });
+// What the panel needs to know about its host.
+const HOST_UI = { opensSystemBrowser: HOST.opensSystemBrowser, threadAdapter: threadAdapterOf(HOST) };
 const lastWorkspaceUserSyncByIdentity = new Map();
 // A marketplace upgrade can remove this version's files before the desktop
 // reconnects its stdio transport. Serve a consistent snapshot for its lifetime.
@@ -78,7 +84,7 @@ const pluginVersion = readPluginVersion();
 const appHtml = readBuiltAppHtml();
 
 function getScopedHostAdapters(cfg = null) {
-  if (ACTIVE_HOST === 'all') {
+  if (HOST.servesAllHosts) {
     return resolveAllHostBinaries();
   }
   const list = [];
@@ -102,14 +108,13 @@ function getScopedHostAdapters(cfg = null) {
 }
 
 function readPluginVersion() {
-  const manifest = ACTIVE_HOST === 'claude-code' && fs.existsSync(path.join(PLUGIN_ROOT, '.claude-plugin/plugin.json'))
-    ? '.claude-plugin/plugin.json' : 'plugin.json';
+  const manifest = fs.existsSync(path.join(PLUGIN_ROOT, HOST.manifestPath)) ? HOST.manifestPath : 'plugin.json';
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, manifest), 'utf8')).version;
 }
 
 // OAuth callbacks may run outside the original request's async context.
 function threadTarget(sessionId = currentThread()) {
-  return sessionId ? { adapter: threadAdapter(ACTIVE_HOST), sessionId, autoCreateSession: false } : null;
+  return sessionId ? { adapter: threadAdapterOf(HOST), sessionId, autoCreateSession: false } : null;
 }
 
 function saveBoundIdentity(input, threadId, force = false) {
@@ -425,7 +430,7 @@ function resolveIdentityChannel(db, identity, { channelId, channelName } = {}) {
 
 function listDeliverablePaneWakeups(db, identity) {
   if (!identity || !identity.enabled || !identity.wakeup?.enabled) return [];
-  if (identity.target?.adapter === 'codex' && identity.target.sessionId) return [];
+  if (deliversInBackgroundWhenBound(identity.target)) return [];
   const items = db.listPendingInboxItems(identity.id, {
     channelKinds: inboxKinds(identity),
     statuses: ['pending', 'pending_pane'],
@@ -509,6 +514,7 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
       agentApi,
       activeHostId: ACTIVE_HOST,
       pollMode: ACTIVE_POLL_MODE,
+      hostProfile: HOST_UI,
       hostAdapters,
       oauthStatus,
       config: safeConfig,
@@ -594,6 +600,7 @@ async function buildUiState(db, cfg, { paneId = null, identityId = null, limit =
     agentApi,
     activeHostId: ACTIVE_HOST,
     pollMode: ACTIVE_POLL_MODE,
+    hostProfile: HOST_UI,
     hostAdapters,
     oauthStatus,
     config: safeConfig,
@@ -613,9 +620,7 @@ function readBuiltAppHtml() {
 const SERVER_INSTRUCTIONS = [
   'Slack Sidebar supports Slack Bots and human accounts bound to individual conversations.',
   'Bots use joined public and private channels, including threads. Only human accounts can access direct and group messages.',
-  ['codex', 'claude-code'].includes(ACTIVE_HOST)
-    ? '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.'
-    : '1. When you receive `[Slack Identity Bound]`, remember the `identityId` for future Slack tool calls, read `ANTIGRAVITY_CONVERSATION_ID` if available in the environment, and call `slack_bind_conversation(identityId, conversationId)` once without posting to Slack.',
+  HOST.bindingInstruction,
   '2. Messages starting with `[Slack -> @Name]` and ending with `ref: identity=<id> channel=<channelId> [thread=<threadTs>] ts=<ts>` are Slack notifications:',
   '   - When full context is needed, call `slack_read_messages(identityId, channelId, refresh=true)` and, if `thread=` is present, `slack_read_thread(identityId, channelId, threadTs, refresh=true)`.',
   '   - The plugin never sends automatic replies to Slack. Decide whether, when, and what to reply based on context and user instructions, and confirm before posting to shared channels when unsure.',
@@ -866,7 +871,8 @@ registerTool(
       if (matched) targetIdentityId = matched.id;
     }
 
-    if (ACTIVE_HOST === 'claude-code' && currentThread() && args.conversationId &&
+    // A session read from the environment is fixed at start; /clear can leave it behind.
+    if (HOST.session.from === 'env' && currentThread() && args.conversationId &&
         args.conversationId.trim() !== currentThread()) {
       return { isError: true, content: [{ type: 'text', text: 'Claude 会话已变更，请重新连接插件后再打开侧栏。' }] };
     }
@@ -975,7 +981,7 @@ registerTool(
 
     const cleanConvId = String(args.conversationId).trim();
     if (currentThread()) {
-      if (currentThread() !== cleanConvId || (requestedAdapter && requestedAdapter !== threadAdapter(ACTIVE_HOST)) ||
+      if (currentThread() !== cleanConvId || (requestedAdapter && requestedAdapter !== threadAdapterOf(HOST)) ||
           (target.target.sessionId && !belongsToThread(target))) {
         return { isError: true, content: [{ type: 'text', text: '会话不匹配，请在目标对话中确认绑定或接管。' }] };
       }
@@ -1713,7 +1719,7 @@ registerTool(
 
 // 4. App-Only Tools (hidden from model, called by the MCP App UI)
 
-if (['codex', 'claude-code', 'all'].includes(ACTIVE_HOST)) {
+if (HOST.opensSystemBrowser) {
   registerTool(
     'app_open_external_url',
     {
@@ -1750,7 +1756,7 @@ registerTool(
     const db = getDb();
     const cfg = loadConfig();
     const paneId = args.paneId ? String(args.paneId).trim() : '';
-    if (paneId && ACTIVE_HOST === 'codex') {
+    if (paneId) {
       db.setKv('panel_diagnostics', {
         version: pluginVersion, pid: process.pid, displayMode: args.displayMode ?? 'unknown',
         scope: currentThread() ? 'thread' : 'pane',
@@ -1859,7 +1865,7 @@ registerTool(
       limit: 60,
     });
     const handshakePrompt =
-      identity.wakeup?.autoHandshake !== false ? buildIdentityHandshakePrompt(identity) : '';
+      identity.wakeup?.autoHandshake !== false ? buildHandshakePrompt(identity) : '';
 
     return {
       content: [{ type: 'text', text: 'bound' }],
@@ -2036,7 +2042,7 @@ registerTool(
       limit: 60,
     });
     const handshakePrompt =
-      identity.wakeup?.autoHandshake !== false ? buildIdentityHandshakePrompt(identity) : '';
+      identity.wakeup?.autoHandshake !== false ? buildHandshakePrompt(identity) : '';
 
     return {
       content: [{ type: 'text', text: `added:${identity.id}` }],
@@ -2306,7 +2312,7 @@ registerTool(
       });
       const handshakePrompt =
         ident && ident.wakeup?.autoHandshake !== false
-          ? buildIdentityHandshakePrompt(ident)
+          ? buildHandshakePrompt(ident)
           : '';
       return {
         content: [{ type: 'text', text: 'succeeded' }],
@@ -2861,7 +2867,7 @@ registerTool(
       };
     }
 
-    if (identity.target?.adapter === 'codex' && identity.target.sessionId) {
+    if (deliversInBackgroundWhenBound(identity.target)) {
       return {
         content: [{ type: 'text', text: 'managed_by_sidecar' }],
         structuredContent: { claimed: false, reason: 'managed_by_sidecar' },
@@ -3241,7 +3247,7 @@ registerTool(
     if (!identity) {
       return { isError: true, content: [{ type: 'text', text: `未找到身份 ${args.identityId}` }] };
     }
-    const prompt = buildIdentityHandshakePrompt(identity);
+    const prompt = buildHandshakePrompt(identity);
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: { identityId: identity.id, prompt },
@@ -3349,7 +3355,7 @@ let workerCheck = null;
 function superviseDesktopPoller() {
   const ownerPid = process.ppid;
   const lockPath = getDaemonLockPath({ hostId: ACTIVE_HOST });
-  const enabled = ACTIVE_HOST === 'codex' ? createCodexPollingGuard() : () => true;
+  const enabled = HOST.createPollingGuard ? HOST.createPollingGuard() : () => true;
   const ensureRunning = () => {
     if (!enabled() || inspectSidecarLock(lockPath).alive) return;
     const worker = spawn(process.execPath, [

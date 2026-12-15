@@ -12,6 +12,44 @@ const VALID_PERMISSION_MODES = new Set([
 ]);
 const VALID_SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 
+// A host's adapter is its profile: everything that differs between hosts is
+// declared here, so shared code asks the profile instead of naming a host.
+//   session        where a call says which conversation it belongs to:
+//                  { from: 'meta' } (each call's _meta.threadId),
+//                  { from: 'env', envVar } (fixed when the MCP process starts)
+//                  or { from: 'none' }
+//   pollMode       who runs the poller: 'managed' (a detached process the MCP
+//                  server supervises), 'embedded' (inside the MCP server) or
+//                  'external' (the host starts it)
+//   createPollingGuard()  optional; a managed poller stops when it says false
+//   opensSystemBrowser    links open in the system browser through the server
+//   bindingInstruction    how the model learns which identity is bound
+//   manifestPath          the package manifest that carries the version
+//   handshakePrompt(identity)  optional; the message that registers a binding
+//   capabilities.backgroundWhenBound  a bound session always takes wakeups
+//                  in the background, never through a live panel
+const POLL_MODES = new Set(['external', 'embedded', 'managed', 'disabled']);
+
+// Hosts that report the conversation on their own bind it through the panel.
+export const THREAD_BINDING_INSTRUCTION =
+  '1. Open Slack Sidebar with no arguments. Use the identity bound to the current session. Leave OAuth and explicit takeovers to the user. If session context is unavailable, ask the user to choose an identity.';
+const SESSION_SOURCES = new Set(['meta', 'env', 'none']);
+
+// Not a host: one MCP server for every host at once, used by diagnostics and
+// tests. Calls carry the thread in _meta, as Codex's do.
+export const ALL_HOSTS = Object.freeze({
+  id: 'all',
+  label: 'All hosts',
+  servesAllHosts: true,
+  session: Object.freeze({ from: 'meta' }),
+  threadAdapterId: 'codex',
+  pollMode: 'external',
+  opensSystemBrowser: true,
+  bindingInstruction: THREAD_BINDING_INSTRUCTION,
+  manifestPath: 'plugin.json',
+  capabilities: Object.freeze({}),
+});
+
 export function registerHostAdapter(adapter) {
   if (!adapter || typeof adapter !== 'object') {
     throw new Error('Host adapter must be an object');
@@ -26,9 +64,20 @@ export function registerHostAdapter(adapter) {
     defaultTimeoutSec: 600,
     sessionEnvVars: [],
     capabilities: {},
+    session: { from: 'none' },
+    opensSystemBrowser: false,
+    bindingInstruction: '',
+    manifestPath: 'plugin.json',
     ...adapter,
     id,
   };
+  if (!POLL_MODES.has(normalized.pollMode) || normalized.pollMode === 'disabled') {
+    throw new Error(`Host "${id}" needs a pollMode of managed, embedded or external`);
+  }
+  if (!SESSION_SOURCES.has(normalized.session?.from) ||
+      (normalized.session.from === 'env' && !normalized.session.envVar)) {
+    throw new Error(`Host "${id}" needs session.from of meta, env (with envVar) or none`);
+  }
   ADAPTERS.set(id, normalized);
   return normalized;
 }
@@ -60,6 +109,66 @@ export function getHostAdapter(id, { strict = false } = {}) {
     return null;
   }
   return ADAPTERS.get('antigravity') || listHostAdapters()[0] || null;
+}
+
+// The profile of a host the server runs as. An unknown host is an error, never
+// a silent default.
+export function getHostProfile(id) {
+  const clean = String(id || '')
+    .trim()
+    .toLowerCase();
+  if (clean === ALL_HOSTS.id) return ALL_HOSTS;
+  const adapter = ADAPTERS.get(clean);
+  if (!adapter) {
+    throw new Error(`Unknown host "${id}". Valid hosts: ${listHostAdapterIds().join(', ')}, ${ALL_HOSTS.id}`);
+  }
+  return adapter;
+}
+
+// A child the poller starts to deliver a wakeup never polls. An explicit mode
+// wins; otherwise the host's own.
+export function getActivePollMode({ env = process.env, hostId = undefined } = {}) {
+  if (env?.SLACK_SIDEBAR_DISPATCH === '1') return 'disabled';
+  const explicit = String(env?.SLACK_SIDEBAR_POLL_MODE || '')
+    .trim()
+    .toLowerCase();
+  if (POLL_MODES.has(explicit)) return explicit;
+  return getHostProfile(getActiveHostId({ hostId, env })).pollMode;
+}
+
+// The conversation a call belongs to, as the host reports it.
+export function sessionIdFrom(profile, extra, env = process.env) {
+  const source = profile?.session || {};
+  const raw = source.from === 'meta' ? extra?._meta?.threadId
+    : source.from === 'env' ? env?.[source.envVar] : '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+// The adapter a conversation-bound identity targets for background wakeups.
+export function threadAdapterOf(profile) {
+  return profile?.threadAdapterId || profile?.id || '';
+}
+
+export function deliversInBackgroundWhenBound(target) {
+  return Boolean(target?.sessionId && getHostAdapter(target.adapter, { strict: true })?.capabilities?.backgroundWhenBound);
+}
+
+export function buildHandshakePrompt(identity) {
+  const adapter = getHostAdapter(identity?.target?.adapter);
+  if (typeof adapter?.handshakePrompt === 'function') return adapter.handshakePrompt(identity);
+  const name = identity?.name || identity?.handle || identity?.id || 'Slack Agent';
+  const team = identity?.teamName || identity?.teamId || 'unknown';
+  const adapterId = adapter?.id || '';
+  const envHint =
+    (Array.isArray(adapter?.sessionEnvVars) && adapter.sessionEnvVars.length > 0
+      ? adapter.sessionEnvVars.join(' / ')
+      : '当前会话 ID');
+  return [
+    `[Slack Identity Bound] 本对话已绑定 Slack 身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team}, adapter=${adapterId})。`,
+    `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
+    `若当前环境可读取会话 ID（${envHint}），可调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>", adapter="${adapterId}") 登记后台唤醒目标；在 ${adapter?.label || adapterId} 无头模式下 Sidecar 也会自动记录并复用返回的会话 ID。`,
+    '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
+  ].join('\n');
 }
 
 function normalizeStringList(raw, max = 30, { deduplicate = true } = {}) {

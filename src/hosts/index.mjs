@@ -2,6 +2,13 @@ import { antigravityAdapter } from './antigravity.mjs';
 import { claudeCodeAdapter, findClaudeDesktopBinary } from './claude-code.mjs';
 import { codexAdapter } from './codex.mjs';
 import {
+  ALL_HOSTS,
+  buildHandshakePrompt,
+  deliversInBackgroundWhenBound,
+  getActivePollMode,
+  getHostProfile,
+  sessionIdFrom,
+  threadAdapterOf,
   buildHostUiToolMeta,
   buildMergedUiToolMeta,
   dispatchToHostTarget,
@@ -21,6 +28,13 @@ registerHostAdapter(claudeCodeAdapter);
 registerHostAdapter(codexAdapter);
 
 export {
+  ALL_HOSTS,
+  buildHandshakePrompt,
+  deliversInBackgroundWhenBound,
+  getActivePollMode,
+  getHostProfile,
+  sessionIdFrom,
+  threadAdapterOf,
   antigravityAdapter,
   buildHostUiToolMeta,
   buildMergedUiToolMeta,

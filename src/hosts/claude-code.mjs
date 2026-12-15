@@ -6,6 +6,7 @@ import {
   findBinaryInPath,
   isExecutableFile,
 } from '../shared/paths.mjs';
+import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
 
 export function findClaudeDesktopBinary(homeDir = os.homedir()) {
   const baseDir = path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude-code');
@@ -83,6 +84,12 @@ export const claudeCodeAdapter = {
   deliveryMode: 'claude-code',
   defaultTimeoutSec: 600,
   sessionEnvVars: ['CLAUDE_CODE_SESSION_ID'],
+  // Fixed when Claude Code starts the MCP server; /clear can make it stale.
+  session: { from: 'env', envVar: 'CLAUDE_CODE_SESSION_ID' },
+  pollMode: 'embedded',
+  opensSystemBrowser: true,
+  bindingInstruction: THREAD_BINDING_INSTRUCTION,
+  manifestPath: '.claude-plugin/plugin.json',
   capabilities: {
     livePane: true,
     autoCreateSession: true,

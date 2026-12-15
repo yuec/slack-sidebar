@@ -5,7 +5,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   buildMergedUiToolMeta,
+  getActivePollMode,
   getHostAdapter,
+  getHostProfile,
   listHostAdapterIds,
   listHostAdapters,
   resolveAllHostBinaries,
@@ -20,7 +22,6 @@ import { closeDb, getDb, readKvStateReadOnly } from '../shared/db.mjs';
 import { inboxKinds, listJoinedChannels } from '../shared/conversations.mjs';
 import {
   getActiveHostId,
-  getActivePollMode,
   getDaemonLockPath,
   getDaemonLogPath,
   getDaemonPidPath,
@@ -184,7 +185,7 @@ function cmdDoctor(argv) {
     if (p.lastPanel) {
       const { version, pid, displayMode, scope } = p.lastPanel;
       console.log(`    last panel bootstrap: v${version} pid=${pid} mode=${displayMode} scope=${scope}`);
-    } else if (p.hostId === 'codex') {
+    } else {
       console.log('    last panel bootstrap: none');
     }
     console.log(
@@ -496,7 +497,8 @@ async function cmdDaemon(argv) {
   }
 
   if (sub === 'start') {
-    if (hostId === 'claude-code' || hostId === 'codex') {
+    // A host whose MCP server runs the poller itself needs no daemon while it runs.
+    if (['embedded', 'managed'].includes(getHostProfile(hostId).pollMode)) {
       console.log(
         `Note: ${hostId} starts polling automatically. Use a daemon to keep polling after closing the desktop app.`
       );

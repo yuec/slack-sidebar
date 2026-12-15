@@ -32,6 +32,7 @@ import type {
   CapabilitiesCatalog,
   ConfigSchemaField,
   HostAdapterInfo,
+  HostProfile,
   HostCapabilities,
   IdentityStage,
   InboxItem,
@@ -68,8 +69,10 @@ export function App() {
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
   const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
   const [activeHostId, setActiveHostId] = useState('');
+  const [hostProfile, setHostProfile] = useState<HostProfile | null>(null);
   const [currentThreadId, setCurrentThreadId] = useState('');
-  const useSystemBrowser = !activeHostId || ['codex', 'claude-code', 'all'].includes(activeHostId);
+  // Before the first state arrives, keep links in the system browser.
+  const useSystemBrowser = hostProfile?.opensSystemBrowser ?? true;
   const [manualUrl, setManualUrl] = useState('');
   const [hostAdapters, setHostAdapters] = useState<HostAdapterInfo[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
@@ -167,6 +170,7 @@ export function App() {
     if (typeof data.activeHostId === 'string' && data.activeHostId) {
       setActiveHostId(data.activeHostId);
     }
+    if (data.hostProfile) setHostProfile(data.hostProfile);
     if (Array.isArray(data.hostAdapters)) setHostAdapters(data.hostAdapters);
     if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
     if (Array.isArray(data.blockedThreads)) setBlockedThreads(data.blockedThreads);
@@ -1446,7 +1450,7 @@ export function App() {
             <IdentityOnboarding
               identities={identities}
               currentThreadId={currentThreadId}
-              threadAdapter={activeHostId === 'claude-code' ? activeHostId : 'codex'}
+              threadAdapter={hostProfile?.threadAdapter || 'codex'}
               useSystemBrowser={useSystemBrowser}
               appFactory={appFactory}
               oauthStatus={oauthStatus}

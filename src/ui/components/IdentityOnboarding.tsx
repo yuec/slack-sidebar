@@ -36,7 +36,7 @@ import type {
 interface IdentityOnboardingProps {
   identities: SafeIdentity[];
   currentThreadId: string;
-  threadAdapter: 'codex' | 'claude-code';
+  threadAdapter: string;
   useSystemBrowser: boolean;
   appFactory: SafeAppFactory | null;
   oauthStatus: OAuthStatus | null;

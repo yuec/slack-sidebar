@@ -22,23 +22,6 @@ export function getActiveHostId({ hostId = undefined, env = process.env } = {}) 
   return clean || 'antigravity';
 }
 
-export function getActivePollMode({ env = process.env, hostId = undefined } = {}) {
-  const resolvedHost = getActiveHostId({ hostId, env });
-  // Plugin manifests set a default poll mode even in an agent child process.
-  if (env?.SLACK_SIDEBAR_DISPATCH === '1') return 'disabled';
-  const explicit = String(env?.SLACK_SIDEBAR_POLL_MODE || '')
-    .trim()
-    .toLowerCase();
-  if (['external', 'embedded', 'disabled', 'managed'].includes(explicit)) {
-    return explicit;
-  }
-  if (resolvedHost === 'antigravity' || resolvedHost === 'all') {
-    return 'external';
-  }
-  if (resolvedHost === 'codex') return 'managed';
-  return 'embedded';
-}
-
 export function getDefaultHostDataDir(
   hostId = getActiveHostId(),
   homeDir = os.homedir()

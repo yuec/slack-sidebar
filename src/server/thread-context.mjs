@@ -1,19 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { getHostProfile, sessionIdFrom, threadAdapterOf } from '../hosts/index.mjs';
 import { createOAuthSessionManager } from '../shared/oauth.mjs';
 
 // Codex multiplexes requests. Claude Code starts a stdio server with a session
 // ID in its environment. These identifiers belong to different namespaces.
 const requests = new AsyncLocalStorage();
 
-export function threadAdapter(host) {
-  return host === 'claude-code' ? host : 'codex';
-}
-
 export function withToolContext(host, args, extra, run) {
-  const adapter = threadAdapter(host);
-  const id = host === 'claude-code' ? process.env.CLAUDE_CODE_SESSION_ID :
-    host === 'codex' || host === 'all' ? extra?._meta?.threadId : '';
-  const threadId = typeof id === 'string' ? id.trim() : '';
+  const profile = getHostProfile(host);
+  const adapter = threadAdapterOf(profile);
+  const threadId = sessionIdFrom(profile, extra);
   const key = threadId ? `${adapter}:${threadId}` : `pane:${args?.paneId || ''}`;
   return requests.run({ threadId, adapter, key }, run);
 }

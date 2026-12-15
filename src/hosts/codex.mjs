@@ -1,6 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
 import { checkCodexReceipt, queueIfCodexBusy, readCodexThreadDirectory } from './codex-thread.mjs';
+import { createCodexPollingGuard } from './codex-lifecycle.mjs';
+import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
 import {
   findBinaryInPath,
   isExecutableFile,
@@ -34,7 +36,15 @@ export const codexAdapter = {
   recoverDispatch: queueIfCodexBusy,
   checkReceipt: checkCodexReceipt,
   sessionEnvVars: ['CODEX_THREAD_ID'],
+  session: { from: 'meta' },
+  // One poller for the desktop service; a thread's stdio process comes and goes.
+  pollMode: 'managed',
+  createPollingGuard: createCodexPollingGuard,
+  opensSystemBrowser: true,
+  bindingInstruction: THREAD_BINDING_INSTRUCTION,
   capabilities: {
+    // A hidden Codex pane may stay alive and reject unsolicited UI messages.
+    backgroundWhenBound: true,
     livePane: true,
     autoCreateSession: true,
     customCwd: true,

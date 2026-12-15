@@ -330,6 +330,7 @@ export interface UiPayload {
   agentApi?: AgentApiInfo;
   activeHostId?: string;
   pollMode?: string;
+  hostProfile?: HostProfile;
   hostAdapters?: HostAdapterInfo[];
   oauthStatus?: OAuthStatus;
   config?: SafeConfig;
@@ -360,4 +361,11 @@ export interface UiPayload {
   usedSlackApi?: boolean;
   apiError?: string;
   query?: string;
+}
+
+// What the panel needs to know about the host it runs in.
+export interface HostProfile {
+  opensSystemBrowser: boolean;
+  // The adapter that a conversation-bound identity targets.
+  threadAdapter: string;
 }

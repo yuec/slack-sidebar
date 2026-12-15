@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createCodexPollingGuard } from '../hosts/codex-lifecycle.mjs';
 import {
+  deliversInBackgroundWhenBound,
+  getHostProfile,
   dispatchToHostTarget,
   getHostAdapter,
   normalizeIdentityTarget,
@@ -463,9 +464,9 @@ export async function dispatchOfflineInboxItems(
 
     const target = normalizeIdentityTarget(identity.target);
     const lease = db.getIdentityLease(identity.id, { ttlMs: leaseTtlMs, nowMs });
-    // Codex can keep a hidden pane alive and reject unsolicited UI messages.
-    // A bound Codex thread always has one delivery route, even with a live pane.
-    if (lease?.active && !(target.adapter === 'codex' && target.sessionId)) {
+    // Some hosts keep a hidden pane alive that rejects unsolicited UI messages:
+    // a session bound there always has one delivery route, even with a live pane.
+    if (lease?.active && !deliversInBackgroundWhenBound(target)) {
       if (item.status === 'pending') {
         db.finishInboxItem(item.id, 'pending_pane', {
           deliveryMode: 'pane',
@@ -648,7 +649,7 @@ export function startRealtimePoller({
       for (const channel of listJoinedChannels(activeDb, identity)) activeChannelIds.add(channel.id);
     }
     const scopedAdapters =
-      resolvedHost === 'all'
+      getHostProfile(resolvedHost).servesAllHosts
         ? resolveAllHostBinaries()
         : [resolveHostBinaryForId(resolvedHost)].filter(Boolean);
     activeDb.setKv('sidecar_heartbeat', {
@@ -984,7 +985,8 @@ async function runRealtimeSidecar({
   hostId = getActiveHostId(),
   ownerPid = 0,
 } = {}) {
-  const enabled = source === 'managed' && hostId === 'codex' ? createCodexPollingGuard() : () => true;
+  const guard = source === 'managed' ? getHostProfile(hostId).createPollingGuard : null;
+  const enabled = guard ? guard() : () => true;
   if (source === 'managed' && (ownerPid <= 1 || !isProcessAlive(ownerPid) || !enabled())) return;
   const poller = startRealtimePoller({ source, hostId, closeDbOnStop: true });
 

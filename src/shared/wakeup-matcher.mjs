@@ -1,4 +1,3 @@
-import { getHostAdapter } from '../hosts/index.mjs';
 import { supportsConversation } from './conversations.mjs';
 
 function escapeRegExp(str) {
@@ -250,29 +249,4 @@ export function buildIdentityWakeupPrompt(
   }
 
   return `${header}\n${body}\n\nref: ${refParts.join(' ')}`;
-}
-
-export function buildIdentityHandshakePrompt(identity) {
-  const name = identity?.name || identity?.handle || identity?.id || 'Slack Agent';
-  const team = identity?.teamName || identity?.teamId || 'unknown';
-  const adapter = getHostAdapter(identity?.target?.adapter);
-  const adapterId = adapter?.id || 'antigravity';
-  if (adapterId === 'antigravity') {
-    return [
-      `[Slack Identity Bound] 本对话右侧 Slack 侧边栏已绑定身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team})。`,
-      `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
-      `请立即检查当前运行环境中的 ANTIGRAVITY_CONVERSATION_ID（若在 shell 环境变量中可用），并调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>") 登记本会话 ID，以便切走标签页后仍可通过后台唤醒收到消息。`,
-      '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
-    ].join('\n');
-  }
-  const envHint =
-    (Array.isArray(adapter?.sessionEnvVars) && adapter.sessionEnvVars.length > 0
-      ? adapter.sessionEnvVars.join(' / ')
-      : '当前会话 ID');
-  return [
-    `[Slack Identity Bound] 本对话已绑定 Slack 身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team}, adapter=${adapterId})。`,
-    `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
-    `若当前环境可读取会话 ID（${envHint}），可调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>", adapter="${adapterId}") 登记后台唤醒目标；在 ${adapter?.label || adapterId} 无头模式下 Sidecar 也会自动记录并复用返回的会话 ID。`,
-    '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
-  ].join('\n');
 }

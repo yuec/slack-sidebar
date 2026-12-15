@@ -2983,6 +2983,7 @@ test('Host Adapter UI metadata merging & custom adapter extensibility', async ()
   registerHostAdapter({
     id: 'custom-agent',
     label: 'Custom Agent',
+    pollMode: 'embedded',
     deliveryMode: 'custom-agent',
     capabilities: { autoCreateSession: true },
     buildUiToolMeta: (_uri, title) => ({
@@ -3653,12 +3654,12 @@ test('Sidecar single-instance lock rejects live duplicate holders and recovers s
 test('Per-host dataDir and runtimeDir isolation, no automatic data import, and pollMode defaults', async () => {
   const tmpHome = makeTempDir('slack-sidebar-home-');
   const {
-    getActivePollMode,
     getDataDirResolution,
     getDefaultDataDir,
     getDefaultHostDataDir,
     getRuntimeDirResolution,
   } = await import('../src/shared/paths.mjs');
+  const { getActivePollMode } = await import('../src/hosts/index.mjs');
 
   try {
     const agyHostDir = getDefaultHostDataDir('antigravity', tmpHome);
@@ -3980,7 +3981,7 @@ test('Anti-recursion env injection disables nested polling on headless claude-co
     assert.equal(calls[0].opts.env.SLACK_SIDEBAR_HOST, 'claude-code');
     assert.equal(calls[0].opts.env.SLACK_SIDEBAR_POLL_MODE, 'disabled');
     assert.ok(calls.every((call) => call.opts.env.SLACK_SIDEBAR_DISPATCH === '1'));
-    const { getActivePollMode } = await import('../src/shared/paths.mjs');
+    const { getActivePollMode } = await import('../src/hosts/index.mjs');
     assert.equal(getActivePollMode({ env: {
       ...calls[0].opts.env, SLACK_SIDEBAR_POLL_MODE: 'embedded',
     } }), 'disabled');
