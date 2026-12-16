@@ -8,6 +8,7 @@ import {
   loadConfig,
   saveAppFactoryConfig,
 } from '../../shared/config.mjs';
+import { checkBotScopes, isTokenBot, prepareBotScopes, recordBotScopes } from '../../shared/bot-scopes.mjs';
 import { getDb } from '../../shared/db.mjs';
 import {
   buildCreateBotAppUrl,
@@ -24,7 +25,7 @@ import {
 } from '../../shared/slack-api.mjs';
 import { LEASE_TTL_MS, oauthManager, prepareBot, saveBoundIdentity } from '../context.mjs';
 import { registerTool } from '../register-tool.mjs';
-import { buildRuntimeIdentities, buildUiState } from '../state.mjs';
+import { buildRuntimeIdentities, buildUiState, resolveModelIdentity } from '../state.mjs';
 import { belongsToThread, currentThread } from '../thread-context.mjs';
 
 registerTool(
@@ -85,6 +86,14 @@ registerTool(
     }
 
     const verified = await verifyIdentityToken(cleanToken);
+    // A new token for a saved Bot has to be that Bot's own.
+    const replaced = args.existingIdentityId ? getIdentityById(loadConfig(), args.existingIdentityId) : null;
+    if (replaced?.userId && (replaced.userId !== verified.userId || replaced.teamId !== verified.teamId)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `这个 Token 属于 @${verified.userName || verified.userId}，不是 @${replaced.name}。` }],
+      };
+    }
     const cleanName = String(args.name || '').trim();
     const resolvedName = cleanName || verified.userName || 'Slack Bot';
 
@@ -105,6 +114,7 @@ registerTool(
     oauthManager.cancel();
 
     db.setKv(`identity_auth_notice:${identity.id}`, null);
+    recordBotScopes(db, identity, verified.scopes);
     db.claimIdentityLease(identity.id, args.paneId, {
       force: true,
       ttlMs: LEASE_TTL_MS,
@@ -114,7 +124,9 @@ registerTool(
     db.reconcileAllCachedUserNames();
     const syncRes = await syncIdentityChannels(db, identity).catch(() => ({ channels: [] }));
     const channels = syncRes.channels || [];
-    const initialChannel = channels[0] || null;
+    // A new token for a saved Bot keeps the channel that was open.
+    const lastChannelId = db.getLastIdentityView(identity.id)?.channelId;
+    const initialChannel = channels.find((c) => c.id === lastChannelId) || channels[0] || null;
     if (initialChannel) {
       db.setLastIdentityView(identity.id, initialChannel.id, null);
       db.touchIdentityLease(identity.id, args.paneId, {
@@ -350,20 +362,22 @@ registerTool(
         content: [
           {
             type: 'text',
-            text: '该 Bot 是通过手动粘贴 xoxb- 接入的，请在「设置」中直接粘贴新的 xoxb- Token 更新。',
+            text: '该 Bot 是粘贴 xoxb- Token 接入的，请在「设置」里点「补上权限」，或粘贴新的 Token。',
           },
         ],
       };
     }
 
+    const app = identity.kind === 'bot' ? await ensureBotAppScopes(db, identity.appId) : null;
     const oauthStatus = await oauthManager.start({
       kind: identity.kind,
-      ...(identity.kind === 'bot'
+      ...(app
         ? {
             clientId: identity.clientId,
             clientSecret: identity.clientSecret,
             appId: identity.appId,
-            botScopes: await ensureBotAppScopes(db, identity.appId),
+            botScopes: app.scopes,
+            note: app.problem ? `但是新权限没有加上：${app.problem}` : '',
           }
         : {}),
       paneId: args.paneId || '',
@@ -379,6 +393,58 @@ registerTool(
       },
     };
   }
+);
+
+// Both scope tools answer with the bound Bot alone: its scopeGap says what is
+// missing and what to do next, and is null once the token holds everything.
+function scopeTool(work) {
+  return async (args) => {
+    const db = getDb();
+    const { identity, error } = resolveModelIdentity(loadConfig(), args.identityId);
+    if (error || !isTokenBot(identity)) {
+      return { isError: true, content: [{ type: 'text', text: error || '这个身份请用「重新授权」更新权限。' }] };
+    }
+    await work(db, identity, args);
+    // Read again: the Bot may have got a new token.
+    const current = getIdentityById(loadConfig(), identity.id) || identity;
+    const boundIdentity = buildRuntimeIdentities(db, { identities: [current] })[0];
+    return {
+      content: [{ type: 'text', text: boundIdentity.scopeGap?.step || 'complete' }],
+      structuredContent: { boundIdentity },
+    };
+  };
+}
+
+registerTool(
+  'app_check_bot_scopes',
+  {
+    title: 'App Check Bot Scopes',
+    description: 'Read which Slack scopes the token of a Bot added by xoxb- token lacks.',
+    inputSchema: {
+      identityId: z.string(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  scopeTool(checkBotScopes)
+);
+
+registerTool(
+  'app_prepare_bot_scopes',
+  {
+    title: 'App Prepare Bot Scopes',
+    description:
+      'Give a Bot added by xoxb- token its missing scopes: the manager app installs its Slack app again. Returns the page to allow the manager on, or, byHand, the page where the user installs the app.',
+    inputSchema: {
+      identityId: z.string(),
+      byHand: z.boolean().optional(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  scopeTool(prepareBotScopes)
 );
 
 registerTool(

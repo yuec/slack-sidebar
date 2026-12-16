@@ -1530,9 +1530,10 @@ function wrapDb(db) {
       db.prepare('DELETE FROM identity_channels WHERE identity_id = ?').run(cleanId);
       db.prepare('DELETE FROM identity_leases WHERE identity_id = ?').run(cleanId);
       db.prepare('DELETE FROM identity_inbox WHERE identity_id = ?').run(cleanId);
-      db.prepare('DELETE FROM kv_state WHERE key IN (?, ?)').run(
+      db.prepare('DELETE FROM kv_state WHERE key IN (?, ?, ?)').run(
         `identity_view:${cleanId}`,
-        `identity_auth_notice:${cleanId}`
+        `identity_auth_notice:${cleanId}`,
+        `bot_scope_gap:${cleanId}`
       );
       db.exec('COMMIT');
     } catch (err) {

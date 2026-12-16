@@ -156,6 +156,24 @@ function normalizeAppFactory(raw = {}) {
   };
 }
 
+// The manager app of each workspace, by team ID (src/shared/app-manager.mjs).
+function normalizeAppManagers(raw) {
+  const out = {};
+  for (const [teamId, src] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+    const text = (key) => (typeof src?.[key] === 'string' ? src[key].trim() : '');
+    if (!teamId || !text('appId')) continue;
+    out[teamId] = {
+      appId: text('appId'),
+      clientId: text('clientId'),
+      clientSecret: text('clientSecret'),
+      accessToken: text('accessToken'),
+      refreshToken: text('refreshToken'),
+      tokenExpiresAt: clampNonNegInt(src.tokenExpiresAt),
+    };
+  }
+  return out;
+}
+
 function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawIdentities = Array.isArray(src.identities) ? src.identities : [];
@@ -174,6 +192,7 @@ function normalizeConfig(raw) {
     pollIntervalSec: clampPollInterval(src.pollIntervalSec),
     identities,
     appFactory: normalizeAppFactory(src.appFactory),
+    appManagers: normalizeAppManagers(src.appManagers),
   };
 }
 
@@ -255,6 +274,16 @@ export const CONFIG_SCHEMA_DOCS = [
     editableByModel: false,
     description:
       'Slack App Configuration Token & auto-rotating refresh token (xoxe-1-) used to create Slack Bot Apps on demand via apps.manifest.create.',
+  },
+  {
+    key: 'appManagers',
+    type: 'secret(AppManager by team ID)',
+    default: {},
+    env: '',
+    secret: true,
+    editableByModel: false,
+    description:
+      'The Slack app of each workspace that installs token-added Bots again when they need new scopes. Slack ties a Bot app to its manager for good, so keep it.',
   },
   ...[
     ['enabled', 'boolean', true, 'Notify the bound session when a Slack event matches.'],
@@ -473,18 +502,19 @@ function saveAppFactoryLocked(patch) {
       userId: '',
     };
   } else {
+    const configToken = typeof p.configToken === 'string' ? p.configToken.trim() : '';
+    // What was saved about another token does not hold for a new one.
+    const kept =
+      !configToken || configToken === current.appFactory.configToken ? current.appFactory : normalizeAppFactory();
     nextFactory = {
-      configToken:
-        typeof p.configToken === 'string' && p.configToken.trim()
-          ? p.configToken.trim()
-          : current.appFactory.configToken,
+      configToken: configToken || kept.configToken,
       configRefreshToken:
         typeof p.configRefreshToken === 'string' && p.configRefreshToken.trim()
           ? p.configRefreshToken.trim()
-          : current.appFactory.configRefreshToken,
-      expiresAt: p.expiresAt !== undefined ? clampNonNegInt(p.expiresAt) : current.appFactory.expiresAt,
-      teamId: typeof p.teamId === 'string' ? p.teamId.trim() : current.appFactory.teamId,
-      userId: typeof p.userId === 'string' ? p.userId.trim() : current.appFactory.userId,
+          : kept.configRefreshToken,
+      expiresAt: p.expiresAt !== undefined ? clampNonNegInt(p.expiresAt) : kept.expiresAt,
+      teamId: typeof p.teamId === 'string' ? p.teamId.trim() : kept.teamId,
+      userId: typeof p.userId === 'string' ? p.userId.trim() : kept.userId,
     };
   }
 
@@ -494,6 +524,16 @@ function saveAppFactoryLocked(patch) {
   });
   writeConfigAtomic(next);
   return loadConfig();
+}
+
+// Saves the manager app of a workspace, or forgets it when patch is null.
+export function saveAppManager(teamId, patch) {
+  return withConfigWriteLock(() => {
+    const current = loadStoredConfig();
+    const appManagers = { ...current.appManagers, [teamId]: patch && { ...current.appManagers[teamId], ...patch } };
+    writeConfigAtomic(normalizeConfig({ ...current, appManagers }));
+    return loadConfig().appManagers[teamId] || null;
+  });
 }
 
 export function saveConfig({ pollIntervalSec } = {}) {

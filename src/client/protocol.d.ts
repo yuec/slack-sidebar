@@ -177,6 +177,7 @@ export interface OAuthStatus {
   localCallbackUrl?: string;
   port?: number;
   error?: string;
+  note?: string;
   account?: OAuthAccountSummary | null;
   expiresAt?: number;
   updatedAt?: number;
@@ -238,6 +239,8 @@ export interface PanelPayload {
   joined?: boolean;
   left?: boolean;
   missingScope?: boolean;
+  sent?: SlackMessage | null;
+  filesKept?: string[];
   filePreview?: FilePreview | null;
   inviteCommand?: string;
   usedSlackApi?: boolean;
@@ -312,9 +315,18 @@ export interface SafeIdentity {
   updatedAt: number;
   lease?: IdentityLease | null;
   authNotice?: AuthNotice | null;
+  scopeGap?: ScopeGap | null;
   channelCount?: number;
   unmutedChannelCount?: number;
   pendingInboxCount?: number;
+}
+
+export interface ScopeGap {
+  missing: string[];
+  uses: string[];
+  step: "found" | "allow" | "token" | "reinstall" | "manual";
+  note: string;
+  pageUrl: string;
 }
 
 export interface SearchResultMessage {
@@ -437,6 +449,9 @@ export interface PanelToolArgs {
   app_cancel_oauth: {
     paneId?: string;
   };
+  app_check_bot_scopes: {
+    identityId: string;
+  };
   app_claim_inbox_wakeup: {
     paneId: string;
     identityId: string;
@@ -505,6 +520,10 @@ export interface PanelToolArgs {
     lastSeq?: number;
     channelId?: string;
     threadTs?: string | null;
+  };
+  app_prepare_bot_scopes: {
+    identityId: string;
+    byHand?: boolean;
   };
   app_reauth_identity_oauth: {
     paneId?: string;
@@ -579,6 +598,10 @@ export interface PanelToolArgs {
     channelId: string;
     text: string;
     threadTs?: string | null;
+    files?: Array<{
+    name: string;
+    data: string;
+  }>;
   };
   app_start_user_oauth: {
     paneId?: string;

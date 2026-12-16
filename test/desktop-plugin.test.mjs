@@ -126,7 +126,7 @@ for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['antigravit
       });
       assert.ok(!result.isError, name + ' ' + result.content[0]?.text);
       if (!name.startsWith('app_')) called.add(name);
-      return result.structuredContent;
+      return result.structuredContent ?? result.content.map((c) => c.text).join('\n');
     };
     await call('open_slack_sidebar');
     await authorize(call, 'Alpha');
@@ -140,8 +140,9 @@ for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['antigravit
     assert.equal(parent.text, 'Local fixture');
     const [file] = parent.files;
     const read = await call('slack_read_file', { identityId, fileId: file.id });
-    assert.equal(read.file.name, 'notes.txt');
-    assert.equal(fs.readFileSync(read.path, 'utf8'), 'Local file');
+    assert.match(read, /notes\.txt/);
+    assert.match(read, /\nLocal file$/);
+    assert.equal(fs.readFileSync(read.match(/^saved to: (.+)$/m)[1], 'utf8'), 'Local file');
     await call('slack_get_active_context', { identityId });
     const found = await call('slack_search_messages', { ...scope, query: 'fixture' });
     assert.equal(found.results[0].ts, parent.ts);

@@ -13,7 +13,7 @@ import {
 } from '@/components/ui/message-scroller';
 import { scrollMessageIntoCenter } from '@/lib/utils';
 import type { HostCapabilities, QuoteItem, SelfIdentity, SlackMessage, SlackUser } from '@/types';
-import { MessageComposer } from './MessageComposer';
+import { MessageComposer, type SendResult } from './MessageComposer';
 import { groupConsecutiveMessages, MessageTurn } from './MessageItem';
 
 interface ThreadSheetProps {
@@ -37,7 +37,7 @@ interface ThreadSheetProps {
   onAttachMessage: (msg: SlackMessage) => void;
   onAskAboutMessage: (msg: SlackMessage) => void;
   onDeleteMessage: (msg: SlackMessage) => Promise<void>;
-  onSendReply: (text: string) => Promise<void>;
+  onSendReply: (text: string, files: File[]) => Promise<SendResult>;
   onOpenLink: (href: string) => void;
 }
 

@@ -34,6 +34,7 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 | --- | --- | --- |
 | 频道、私信和 Thread | 有 | 有 |
 | 发消息、在 Thread 里回复 | 有 | 有 |
+| 发附件 | 点回形针选择文件，或者粘贴图片，合计不超过 10 MB | 没有。可以让 Claude 调用 `slack_send_message`，给出文件路径 |
 | 星标、静音、唤醒规则、解除绑定 | 有 | 有 |
 | 消息搜索 | 有 | 没有。可以让 Claude 调用 `slack_search_messages` |
 | 引用和撤回 | 有 | 没有。撤回可以让 Claude 调用 `slack_delete_message` |
@@ -194,6 +195,13 @@ node src/cli/index.mjs doctor --host codex
 - **对话绑定**　使用宿主传入的 thread ID 保存身份和投递目标。其他对话可单独创建和授权 Bot。转移已绑定的身份需要确认接管。只有宿主提供 thread ID 时才会自动绑定。
 - **切换对话**　桌面服务运行期间，多个面板共享一个后台监听进程。关闭面板仍可同步。禁用本机插件或退出桌面服务会停止托管监听。另行启动的独立守护进程由启动者管理。
 - **后台唤醒**　已绑定的 Codex 对话由后台统一投递，关闭侧栏或切走对话也会继续监听。Sidecar 在绑定项目的目录中执行 `codex exec --json resume`。设置中指定的工作目录优先，否则通过 `thread/read` 获取。`codex exec` 默认只在 Git 仓库里运行。目录已在 Codex 里设为受信任（`~/.codex/config.toml` 的 `trust_level = "trusted"`）时自动加 `--skip-git-repo-check`，其他目录仍要求 Git 仓库，或在设置里打开「跳过 Git 仓库检查」。
+- **后台唤醒时发消息不询问**　`codex exec` 没有人能点确认，会直接取消需要确认的调用。所以插件只为这一次运行放行 `slack_send_message`，文字和附件都能直接发出。撤回消息、改设置等其他工具仍按你自己的审批规则处理。对话忙时，通知进入 Codex 队列，由桌面版按那个对话的审批设置处理。不想放行时，在 `~/.codex/config.toml` 里写上下面两行，插件就不再覆盖：
+
+  ```toml
+  [plugins."slack-sidebar@slack-sidebar-local".mcp_servers.slack-sidebar.tools.slack_send_message]
+  approval_mode = "prompt"
+  ```
+
 - **已有对话正在运行**　如果 Codex 在开始新回合前报告该对话已有写入进程，后台会通过本机 Codex 的 `thread/queue/add` 排队。对话空闲时会自动处理，忙碌时会等当前回合结束。无需重复发送。该路径依赖本机 Codex 支持实验性队列接口。
 - **投递记录**　`queued` 表示队列已接收，`started` 表示已在绑定对话中找到对应回合，`sent` 表示已确认回合完成。超过等待时间仍未确认会显示 `unconfirmed` 并保留原记录。唤醒不会自动向 Slack 发回执。
 - **配置**　插件管理本地 `slack-sidebar` MCP，ChatGPT 独立使用 `~/.slack-sidebar/hosts/codex/`。无需另外添加 MCP 服务。
@@ -269,6 +277,8 @@ node src/cli/index.mjs doctor --host claude-code
 - 绑定跟随 Claude Code 启动 MCP 时提供的 `CLAUDE_CODE_SESSION_ID`。若 `/clear` 后出现会话变更提示，重新连接该 MCP。
 - 会话已绑定身份时，关闭面板后仍在后台同步。有人 @ 这个身份时，通知作为一轮新对话送进当前会话。
 - 至少一个该插件的 MCP 服务在运行时，内嵌轮询器持续同步。此客户端单独使用 `~/.slack-sidebar/hosts/claude-code/`，不复制其他客户端的授权。
+- 会话关闭后，插件用 `claude -p --resume` 唤醒它。这个命令行要自己登录过，只在 Claude 桌面版里登录不一定够。没有登录时，后台唤醒会失败，原因是 `Not logged in · Please run /login`。
+- 后台唤醒的默认权限模式是 `dontAsk`。这时没有人能点确认，所以插件用 `--allowedTools` 放行五个工具：读取用的 `slack_read_messages`、`slack_read_thread`、`slack_read_file`、`slack_search_messages`，以及发送用的 `slack_send_message`，文字和附件都能直接发出。其他需要确认的工具仍会被拒绝。不想放行时，把权限模式改成 `plan`，后台唤醒就只读不发。如果想让所有会话都不能发，在 Claude Code 的 `permissions.deny` 里加上 `mcp__plugin_slack-sidebar_slack-sidebar__slack_send_message`。
 
 ### 升级和卸载
 
@@ -278,7 +288,7 @@ node src/cli/index.mjs doctor --host claude-code
 npm run build:plugin
 ```
 
-然后在 Claude Code 的输入框里发送 `/reload-plugins`，不需要重启。卸载：
+然后在 Claude Code 的输入框里发送 `/reload-plugins`，面板会换成新版。这条命令不会重启已经在运行的 MCP 服务，所以发消息的工具和后台唤醒要等你重启 Claude Code 后才换成新版。卸载：
 
 ```sh
 claude plugin uninstall slack-sidebar@slack-sidebar-local --scope user
@@ -360,7 +370,8 @@ node src/cli/index.mjs doctor --host antigravity
 - **与对话协同**
   - **附带上下文**：React 面板的 **「附带」** 把当前频道、Thread 或单条消息附到下次提问里。
   - **消息附件**　消息、读取结果和通知都列出附件的名称、类型、大小和 `file_id`。模型用 `slack_read_file` 读取内容，做法和 Slack 官方 MCP 服务一致。读取和缩略图需要 `files:read` 权限，见[附件权限](#附件权限)。
-  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线并且宿主允许时，由面板把通知送进对话。否则由后台调用宿主 CLI：ChatGPT 用 `codex exec --json resume`，Claude Code 用 `claude -p --resume`，Antigravity 用 `agentapi send-message`。见[唤醒投递路径](#架构图)。收到通知后是否向 Slack 发消息由用户决定。
+  - **发送附件**　一条消息可以带文字和最多 10 个文件，也能发到 Thread。React 面板由你选择或粘贴文件，合计不超过 10 MB。模型用 `slack_send_message` 的 `filePaths` 给出本机文件的绝对路径，合计不超过 50 MB。有一个文件没传上去，整条消息都不会发出。撤回消息时，随它上传的文件也从 Slack 删除，已经分享到别处的除外。发送需要 `files:write` 权限。
+  - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线并且宿主允许时，由面板把通知送进对话。否则由后台调用宿主 CLI：ChatGPT 用 `codex exec --json resume`，Claude Code 用 `claude -p --resume`，Antigravity 用 `agentapi send-message`。见[唤醒投递路径](#架构图)。后台唤醒时，ChatGPT 和 Claude Code 的模型可以直接发 Slack 消息，不再询问。Antigravity 按它自己的权限设置处理。
 
 ---
 
@@ -413,8 +424,8 @@ node src/cli/index.mjs doctor --host antigravity
 | `slack_read_thread` | 读取指定消息的完整 Thread 讨论串（支持 `refresh` 实时拉取） |
 | `slack_read_file` | 按 `file_id` 读取消息附件：图片和文本直接返回，其他文件存到本机并返回路径，超过 10 MB 的不下载 |
 | `slack_search_messages` | 搜索本地 SQLite 实时缓存，或当 `useSlackApi=true` 时调用 Slack `search.messages` API |
-| `slack_send_message` | 以本人身份发送频道消息或 Thread 回复（支持 `@` 提及自动解析与可选 `quoteTs` 引用消息） |
-| `slack_delete_message` | 撤回或删除本人发送的 Slack 消息或 Thread 回复（调用 `chat.delete` 并同步本地缓存） |
+| `slack_send_message` | 以本人身份发送频道消息或 Thread 回复（支持 `@` 提及自动解析、可选 `quoteTs` 引用消息，以及用 `filePaths` 附带本机文件） |
+| `slack_delete_message` | 撤回或删除本人发送的 Slack 消息或 Thread 回复（调用 `chat.delete` 并同步本地缓存，随消息上传的附件一起删除） |
 | `slack_sidecar_status` | 查看 Sidecar 运行心跳、轮询同步状态、关注频道与最近唤醒日志 |
 | `slack_get_config` | 查看全部非敏感配置项、Schema 说明、环境变量覆盖、掩码 Token 状态与能力清单 |
 | `slack_update_config` | 动态修改非敏感运行参数（`pollIntervalSec`、`listenScope`）与自动唤醒规则 |
@@ -431,21 +442,52 @@ node src/cli/index.mjs doctor --host antigravity
 
 ### 附件权限
 
-读取附件内容和显示缩略图需要 `files:read`。新授权的身份自带这个权限。之前授权的身份要补一次：
+读取附件内容和显示缩略图需要 `files:read`，发送附件需要 `files:write`。新授权的身份自带这两个权限。之前授权的身份要补一次：
 
-- 真人账号和 App Factory 创建的 Bot：在面板里点附件下方的 **重新授权**。Bot 的 Slack App 会先由 App Factory 补上 `files:read`，Slack 再按新权限授权。
-- 手动粘贴 `xoxb-` Token 的 Bot：在它的 Slack App 后台 **OAuth & Permissions** 加上 `files:read`，重新安装后到面板设置里粘贴新 Token。
+- 真人账号和 App Factory 创建的 Bot：在面板的 **设置** 里点 **重新授权**，面板提示缺权限时也有这个按钮。Bot 的 Slack App 会先由 App Factory 补上缺的权限，Slack 再按新权限授权。
+- 粘贴 `xoxb-` Token 接入的 Bot：点 **补上权限**，见[给粘贴 Token 的 Bot 补权限](#给粘贴-token-的-bot-补权限)。
 
-没有这个权限时，附件仍然列出名称和链接，只是读不到内容。
+没有 `files:read` 时，附件仍然列出名称和链接，只是读不到内容。没有 `files:write` 时，带附件的消息整条都不会发出。
+
+模型发送附件时，文件由插件的服务进程读取，不受宿主沙箱限制。所以插件会先检查文件，拒绝发送这几类：
+
+- 名字或所在文件夹通常存放凭证的文件，例如 `.env`、`id_ed25519`、`.ssh/` 和 `.aws/` 里的文件。软链接按它指向的文件判断。
+- 内容里有 Slack Token、私钥、GitHub Token、API Key 或 AWS 密钥的文本文件。
+- 插件自己的数据，也就是 `~/.slack-sidebar/`。从 Slack 读取后存下的附件可以再发。
+
+这个检查只认常见的凭证，不能代替你确认要发的文件。你自己在面板里选的文件不做这项检查。
 
 ### 退出频道
 
 在面板顶栏点 **退出频道**（Claude Code 面板在 **设置** 的频道列表里），确认后 Bot 会离开这个频道。Bot 退出公开频道需要 `channels:manage`，退出私有频道需要 `groups:write`。新建的 Bot 自带这两个权限。之前建的 Bot 第一次退出时，面板会提示补授权：
 
 - App Factory 创建的 Bot：点提示里的 **重新授权**。App Factory 会先给它的 Slack App 补上这两个权限。
-- 手动粘贴 `xoxb-` Token 的 Bot：在它的 Slack App 后台 **OAuth & Permissions** 加上这两个权限，重新安装后到面板设置里粘贴新 Token。
+- 粘贴 `xoxb-` Token 接入的 Bot：点提示里的 **补上权限**，见[给粘贴 Token 的 Bot 补权限](#给粘贴-token-的-bot-补权限)。
 
 真人账号不在面板里退出频道，因为登录时没有申请退出所需的权限。在 Slack 的这个频道里发送 `/leave` 即可。退出后，频道会从面板里消失。
+
+### 给粘贴 Token 的 Bot 补权限
+
+Slack 在安装应用时就定下 Token 的权限，重新导入同一个 Token 不会改变它。面板在导入时和打开设置时检查 Token 缺哪些权限。缺权限不影响绑定和其他功能，面板只列出这个 Bot 还不能做什么。
+
+点 **补上权限** 后，插件用一个**管理应用**替你重新安装：
+
+1. 第一次使用时，插件用已保存的 Slack 配置令牌创建管理应用 `Slack Sidebar Manager <host>`，并在系统默认浏览器打开它的授权页。没有配置令牌，或者配置令牌已失效时，面板会请你粘贴一个。
+2. 在授权页点一次 **Allow**。
+3. 管理应用接管这个 Bot 的 Slack App，加上缺的权限，再重新安装。App 原有的配置保持不变。
+4. 面板每 5 秒检查一次，最多 10 分钟。权限生效后提示自动消失，图片重新加载。
+
+每个宿主、每个工作区只需要授权一次。以后给其他 Bot 点 **补上权限**，不用再点 Allow。
+
+授权前请了解：
+
+- **接管不能撤销。** Slack 规定一个 App 只能归属一个管理应用，解除后也不能换。
+- **归同一个管理应用管的 Bot 共用 Slack 的请求限额。** 监听的频道多时，收消息可能变慢。
+- **管理应用的凭证保存在本机的 `config.json` 里。** 它能修改和删除归它管的 App。不要删除这个文件，也不要在 Slack 里删除管理应用，否则已接管的 Bot 以后只能手动重装。
+
+不想让插件接管，就点 **不接管，自己重装**。面板用配置令牌给 App 加上权限，再打开它的 **OAuth & Permissions** 页面，由你点 **Reinstall to Workspace**。配置令牌改不了这个 App 时，提示会列出要在 **Bot Token Scopes** 里加上的权限。装完仍未检测到时，把页面上的 **Bot User OAuth Token** 粘贴到提示里。面板只接受同一个 Bot 的 Token。
+
+工作区要求管理员批准，或者 App 不属于点 Allow 的 Slack 账号时，管理应用不能重新安装它。面板会说明原因，并转到手动重装。
 
 ---
 
@@ -455,7 +497,7 @@ node src/cli/index.mjs doctor --host antigravity
 
 | 位置 | 内容 |
 | --- | --- |
-| `~/.slack-sidebar/hosts/<host>/config.json` | `schemaVersion: 4`、`pollIntervalSec`、`appFactory` 与 `identities[]`。文件权限为 `0600` |
+| `~/.slack-sidebar/hosts/<host>/config.json` | `schemaVersion: 4`、`pollIntervalSec`、`appFactory`、`appManagers` 与 `identities[]`。文件权限为 `0600` |
 | `identities[].target` | 宿主 `adapter`、会话 `sessionId` 和后台投递设置 |
 | `identities[].listenScope` | `all_joined` 或 `active_only` |
 | `identities[].wakeup` | 规则开关、触发条件、关键词、冷却时间及连续自动化消息上限 |
@@ -564,7 +606,7 @@ npm run gen:docs
 | 客户端 | 加载新版 |
 | --- | --- |
 | ChatGPT / Codex | 重新执行 `codex plugin add slack-sidebar@slack-sidebar-local`，重开面板 |
-| Claude Code | 在输入框发送 `/reload-plugins` |
+| Claude Code | 在输入框发送 `/reload-plugins` 更新面板，重启 Claude Code 更新工具和后台唤醒 |
 | Antigravity | 重新运行 `npm run install:antigravity` |
 
 若旧 MCP 进程仍在运行，刷新 MCP 或重启客户端。

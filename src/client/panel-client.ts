@@ -21,6 +21,11 @@ export type PanelCall<Options = never> = <T extends PanelTool>(
   options?: Options,
 ) => Promise<PanelPayload | undefined>;
 
+// What one message may carry from a panel, as src/shared/outgoing-files.mjs
+// checks it again.
+export const MAX_PANEL_FILES = 10;
+export const MAX_PANEL_BYTES = 10 * 1024 * 1024;
+
 // OAuth is under way: the browser page is open, or Slack's answer is being
 // exchanged for a token.
 export function isOAuthPending(status: string | undefined | null): boolean {

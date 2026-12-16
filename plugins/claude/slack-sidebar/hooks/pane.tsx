@@ -12,7 +12,7 @@
 import { atom, read, update } from 'claude-code'
 import type { BoxProps, ElementTable, EngineInterface, Register, Space } from 'claude-code'
 
-import type { PaneChannel, PaneFile, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
+import type { PaneChannel, PaneFile, PaneIdentity, PaneMessage, PanePublicChannel, PaneScopeGap, PaneSettings, PaneView } from '../types'
 // Shared with the React panel: the protocol's types and the panel helpers.
 import { APP_TITLE, classifySlackToken, isOAuthPending } from '../client/panel-client'
 import type {
@@ -36,6 +36,9 @@ const PANE = 'slack'
 const OPEN_TOOL = 'mcp__plugin_slack-sidebar_slack-sidebar__open_slack_sidebar'
 const POLL_MS = 3_000
 const OAUTH_POLL_MS = 1_500
+// How often, and how many times, to look for scopes while an app is installed again.
+const SCOPE_POLL_MS = 5_000
+const SCOPE_POLL_TRIES = 120
 const CALL_TIMEOUT_MS = 30_000
 const MESSAGE_LIMIT = 40
 const PUBLIC_CHANNEL_LIMIT = 30
@@ -103,11 +106,12 @@ const INITIAL: PaneView = {
   leavingId: null,
   leaveHint: '',
   leaveNeedsAuth: false,
+  isScopeOpen: false,
 }
 
 // Change the tag whenever PaneView changes: it declines what an earlier
 // version stored, which outlives a reload.
-const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-8' })
+const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-9' })
 // Counts the thumbnails loaded; their bytes stay in previewCache, which a
 // reload empties and the next payload fills again.
 const previews = atom({ plugin: 'slack-sidebar', key: 'previews' } as const, 0)
@@ -127,12 +131,13 @@ const pending = new Map<number, { resolve: (value: unknown) => void; reject: (er
 let lastSeq = 0
 let pollTimer: Timer | null = null
 let oauthTimer: Timer | null = null
+let scopeTimer: Timer | null = null
 let isPolling = false
 let isDelivering = false
 let shownLatestTs = ''
 const userNames = new Map<string, string>()
 const channelNames = new Map<string, string>()
-// Thumbnails by boundStamp and file ID. A new authorization changes the
+// Thumbnails by boundStamp and file ID. A new authorization or scope changes the
 // stamp, so what the old token could not read is asked for again.
 type Preview = { png: string; bytes: number } | 'missing_scope' | 'none'
 const previewCache = new Map<string, Preview>()
@@ -262,6 +267,8 @@ function stopTimers() {
   pollTimer = null
   oauthTimer?.cancel()
   oauthTimer = null
+  scopeTimer?.cancel()
+  scopeTimer = null
 }
 
 async function shutdown($: Engine) {
@@ -326,6 +333,7 @@ function toIdentity(raw: SafeIdentity): PaneIdentity {
     isInUseElsewhere: Boolean(lease?.active && lease.pane_id && lease.pane_id !== paneId),
     authNotice: String(raw.authNotice?.message || ''),
     canReauth: raw.kind === 'user' || Boolean(raw.hasClientCredentials),
+    scopeGap: raw.scopeGap ?? null,
   }
 }
 
@@ -443,7 +451,10 @@ async function loadPreviews($: Engine) {
 
 async function applyPayload($: Engine, data: PanelPayload) {
   rememberUsers(data.users)
-  if (data.boundIdentity) boundStamp = data.boundIdentity.id + ':' + (data.boundIdentity.updatedAt || 0)
+  if (data.boundIdentity) {
+    const { id, updatedAt, scopeGap } = data.boundIdentity
+    boundStamp = id + ':' + (updatedAt || 0) + ':' + (scopeGap?.missing.join(',') ?? '')
+  }
   if (typeof data.seq === 'number') lastSeq = data.seq
   const channels = Array.isArray(data.channels) ? data.channels.map(toChannel) : null
   const identities = Array.isArray(data.identities) ? data.identities.map(toIdentity) : null
@@ -460,7 +471,10 @@ async function applyPayload($: Engine, data: PanelPayload) {
     if (data.boundIdentity) out.settings = toSettings(data.boundIdentity, pollSec)
     else out.settings = { ...out.settings, pollSec }
     // Settings belong to a bound identity: with none, the pane shows the rest.
-    if (!out.bound) out.screen = 'main'
+    if (!out.bound) {
+      out.screen = 'main'
+      out.isScopeOpen = false
+    }
     // An identity bound while the pane is live, whether created, imported or
     // logged in, goes to step 3 first: it picks or joins its channel there.
     else if (!v.bound && v.phase === 'ready') out.screen = 'channels'
@@ -620,7 +634,8 @@ async function checkOAuth($: Engine) {
       const name = res.boundIdentity?.name
       const isBot = res.boundIdentity?.kind === 'bot'
       const done = name ? (isBot ? '已授权并绑定 Bot @' : '已登录并绑定 @') + name : '授权成功'
-      await patch($, (v) => ({ ...v, notice: done, duplicate: null }))
+      const note = res.oauthStatus?.note
+      await patch($, (v) => ({ ...v, notice: note ? `${done}。${note}` : done, duplicate: null }))
       await applyPayload($, await callTool($, 'app_get_bootstrap', { paneId, refresh: false }))
       await offerChannels($)
     } else if (res.oauthStatus?.error) {
@@ -765,6 +780,11 @@ async function readClipboard($: Engine): Promise<string> {
   throw new Error('读不到剪贴板。请把令牌粘贴到下面的输入框。')
 }
 
+async function saveConfigToken($: Engine, token: string) {
+  const args = classifySlackToken(token) === 'refresh' ? { configRefreshToken: token } : { configToken: token }
+  await applyPayload($, await callTool($, 'app_save_app_factory', args))
+}
+
 async function submitToken($: Engine, raw: string) {
   const token = raw.trim()
   const kind = classifySlackToken(token)
@@ -779,8 +799,7 @@ async function submitToken($: Engine, raw: string) {
     await offerChannels($)
     return
   }
-  const args = kind === 'refresh' ? { configRefreshToken: token } : { configToken: token }
-  await applyPayload($, await callTool($, 'app_save_app_factory', args))
+  await saveConfigToken($, token)
   // Step 1 done: step 2 turns to creating, the one thing the token is for.
   await patch($, (v) => ({ ...v, addMode: 'create', notice: '已授权。下一步：填 Bot 英文名。' }))
 }
@@ -825,6 +844,100 @@ async function reauthIdentity($: Engine, identityId: string) {
   const url = String(res.oauthStatus?.authorizeUrl || '')
   if (url) await callTool($, 'app_open_external_url', { url })
   watchOAuth($)
+}
+
+// A Bot added by its token cannot authorize again. Its Slack app gets the
+// scopes instead, and the person installs the app once more in the browser.
+async function askScopes($: Engine, tool: 'app_check_bot_scopes' | 'app_prepare_bot_scopes', byHand = false) {
+  const v = await read($, view)
+  if (!v.bound || v.bound.canReauth) return null
+  const res = await callTool($, tool, { identityId: v.bound.id, ...(byHand ? { byHand } : {}) })
+  const gap = res.boundIdentity?.scopeGap ?? null
+  if (JSON.stringify(gap) !== JSON.stringify(v.bound.scopeGap)) {
+    await applyPayload($, res)
+    // Asks again for what the token could not read.
+    if (!gap) void loadPreviews($).catch(() => {})
+  }
+  return gap
+}
+
+async function finishScopes($: Engine) {
+  scopeTimer?.cancel()
+  scopeTimer = null
+  await patch($, (v) => ({ ...v, isScopeOpen: false, notice: '权限已经齐了。' }))
+}
+
+// Looks for the new scopes while the person allows or installs the app in the
+// browser.
+function watchScopes($: Engine, identityId: string) {
+  scopeTimer?.cancel()
+  let tries = 0
+  const timer = $.clock.every(SCOPE_POLL_MS, () => {
+    void (async () => {
+      tries += 1
+      const v = await read($, view)
+      if (tries > SCOPE_POLL_TRIES || v.bound?.id !== identityId) {
+        timer.cancel()
+        if (scopeTimer === timer) scopeTimer = null
+        return
+      }
+      const gap = await askScopes($, 'app_check_bot_scopes')
+      if (!gap && scopeTimer === timer) await finishScopes($)
+    })().catch(() => {
+      // Asked again on the next tick.
+    })
+  })
+  scopeTimer = timer
+}
+
+async function openScopePage($: Engine, url: string) {
+  const v = await read($, view)
+  if (v.bound) watchScopes($, v.bound.id)
+  await openUrl($, url)
+}
+
+// Has the manager app install the Bot's app again, or, byHand, leaves that to
+// the person. Opens the page for what is left to do.
+async function prepareScopes($: Engine, byHand = false) {
+  await patch($, (v) => ({ ...v, isScopeOpen: true, leavingId: null, leaveHint: '', leaveNeedsAuth: false }))
+  const gap = await askScopes($, 'app_prepare_bot_scopes', byHand)
+  if (!gap) await finishScopes($)
+  else if (gap.pageUrl) await openScopePage($, gap.pageUrl)
+}
+
+// The configuration token the repair was missing, then the repair again.
+async function giveConfigToken($: Engine, raw: string) {
+  const token = raw.trim()
+  if (!['refresh', 'access'].includes(classifySlackToken(token))) {
+    throw new Error('这不是 Slack 配置令牌。请复制以 xoxe-1- 开头的 Refresh Token。')
+  }
+  await saveConfigToken($, token)
+  await prepareScopes($)
+}
+
+async function recheckScopes($: Engine) {
+  if (!(await askScopes($, 'app_check_bot_scopes'))) return finishScopes($)
+  await patch($, (v) => ({ ...v, notice: '还没检测到新权限，请先在打开的 Slack 页面上完成。' }))
+}
+
+// The token Slack shows after the install, when the saved one did not get the
+// new scopes. The server refuses another Bot's.
+async function replaceToken($: Engine, raw: string) {
+  const v = await read($, view)
+  if (!v.bound) return
+  const token = raw.trim()
+  if (classifySlackToken(token) !== 'bot') {
+    throw new Error('这不是 Bot Token。请复制页面上以 xoxb- 开头的 Bot User OAuth Token。')
+  }
+  const res = await callTool($, 'app_add_bot_token', {
+    paneId,
+    botToken: token,
+    name: v.bound.name,
+    existingIdentityId: v.bound.id,
+  })
+  await applyPayload($, res)
+  if (!res.boundIdentity?.scopeGap) return finishScopes($)
+  await patch($, (cur) => ({ ...cur, notice: '已更新 Token，但它还缺权限。' }))
 }
 
 async function loadPublicChannels($: Engine) {
@@ -962,7 +1075,10 @@ async function showScreen($: Engine, screen: PaneView['screen']) {
     notice: '',
     error: '',
   }))
-  if (screen === 'settings') await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => {})
+  if (screen !== 'settings') return
+  await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => {})
+  // Also finds what a Bot added before this check lacks.
+  void askScopes($, 'app_check_bot_scopes').catch(() => {})
 }
 
 async function setChannelMuted($: Engine, channelId: string, muted: boolean) {
@@ -988,13 +1104,12 @@ async function leaveChannel($: Engine, channelId: string) {
   if (!v.bound) return
   const res = await callTool($, 'app_leave_channel', { paneId, identityId: v.bound.id, channelId })
   if (!res.left) {
-    const canReauth = v.bound.canReauth
     const hint = !res.missingScope
       ? String(res.apiError || '退出频道失败')
-      : canReauth
+      : v.bound.canReauth
         ? '退出频道需要新的权限。重新授权一次，再点退出。'
-        : '这个 Bot 没有退出频道的权限。在它的 Slack App 后台加上 channels:manage 和 groups:write，重新安装后在设置里换上新 Token。'
-    await patch($, (cur) => ({ ...cur, leaveHint: hint, leaveNeedsAuth: Boolean(res.missingScope) && canReauth }))
+        : '这个 Bot 还没有退出频道的权限。补上权限，再点退出。'
+    await patch($, (cur) => ({ ...cur, leaveHint: hint, leaveNeedsAuth: Boolean(res.missingScope) }))
     return
   }
   const label = v.channels.find((c) => c.id === channelId)?.label || '频道'
@@ -1269,11 +1384,14 @@ function startsGroup(before: PaneMessage | undefined, current: PaneMessage) {
 // presses.
 type Attachments = {
   pictures: Map<string, string>
-  // The message under which to ask for a new authorization, if previews lack it.
+  // The message under which to say that previews lack a scope.
   scopeNoteTs: string
   open: (url: string) => void
-  reauth: (() => void) | null
+  grant: Grant
 }
+
+// How the bound identity gets that scope; run is null while it is under way.
+type Grant = { note: string; label: string; run: (() => void) | null }
 
 // Fits the thumbnail in IMAGE_COLUMNS columns; a row is about twice as tall
 // as a column is wide.
@@ -1282,7 +1400,7 @@ function imageRows(f: PaneFile) {
   return Math.max(3, Math.min(16, Math.round((IMAGE_COLUMNS * ratio) / 2.2)))
 }
 
-function attachmentsOf(v: PaneView, list: PaneMessage[], reauth: (() => void) | null, open: (url: string) => void): Attachments {
+function attachmentsOf(v: PaneView, list: PaneMessage[], grant: Grant, open: (url: string) => void): Attachments {
   const pictures = new Map<string, string>()
   let budget = PREVIEW_BUDGET
   let scopeNoteTs = ''
@@ -1297,7 +1415,7 @@ function attachmentsOf(v: PaneView, list: PaneMessage[], reauth: (() => void) | 
       }
     }
   }
-  return { pictures, scopeNoteTs, open, reauth }
+  return { pictures, scopeNoteTs, open, grant }
 }
 
 function fileRows(ui: Ui, isRich: boolean, m: PaneMessage, att: Attachments) {
@@ -1352,9 +1470,9 @@ function fileRows(ui: Ui, isRich: boolean, m: PaneMessage, att: Attachments) {
     att.scopeNoteTs === m.ts ? (
       <Box key={'file-scope-' + m.ts} flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap">
         <Text size="caption" dimColor>
-          {att.reauth ? '预览附件需要重新授权一次' : '预览附件需要 files:read 权限：在 Slack 应用中添加后更新令牌'}
+          {att.grant.note}
         </Text>
-        {att.reauth ? <Button key={'file-reauth-' + m.ts} plain label="重新授权" onPress={att.reauth} /> : null}
+        {att.grant.run ? <Button key={'file-reauth-' + m.ts} plain label={att.grant.label} onPress={att.grant.run} /> : null}
       </Box>
     ) : null
   return (
@@ -1612,6 +1730,89 @@ export const register: Register = (on) => {
       </Box>
     ) : null
 
+    // What a Bot added by its token cannot do yet, and the one thing left to
+    // the person: allowing the manager app, which installs the Bot's app again.
+    const scopeCard = (gap: PaneScopeGap | null, canClose: boolean) => {
+      if (!gap) return null
+      // The person installs the app on its own page.
+      const isByHand = gap.step === 'reinstall' || gap.step === 'manual'
+      const isWaiting = isByHand || gap.step === 'allow'
+      const body = {
+        found: '其他功能照常能用。插件会用一个管理应用接管它的 Slack 应用，再替你重新安装。第一次要在 Slack 点一次 Allow。',
+        allow: '在打开的页面点 Allow，剩下的由插件完成，这里会自动检测。以后给别的 Bot 补权限，不用再点 Allow。',
+        token: '打开 Slack 应用页面，在底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（xoxe-1- 开头）。',
+        reinstall: '权限已经加到它的 Slack 应用。在打开的页面点 Reinstall to Workspace 并同意，这里会自动检测。',
+        manual: '在打开的页面找到 Bot Token Scopes，加上 ' + gap.missing.join('、') + '，再点 Reinstall to Workspace。这里会自动检测。',
+      }[gap.step]
+      return (
+        <Box key="scope-card" flexDirection="column" {...look.card}>
+          <Text color="warning">{'这个 Bot 还不能' + gap.uses.join('、') + '。'}</Text>
+          {gap.note ? <Text>{gap.note}</Text> : null}
+          <Text size="footnote" dimColor={gap.step === 'found'}>{body}</Text>
+          {gap.step === 'found' || gap.step === 'allow' ? (
+            <Text size="footnote" dimColor>接管不能撤销。归管理应用管的 Bot 共用 Slack 的请求限额。</Text>
+          ) : null}
+          <Box flexDirection="row" gap="sm" flexWrap="wrap">
+            {isByHand ? (
+              <Button key="scope-page" variant="primary" label="打开应用页面" onPress={press(() => openScopePage($, gap.pageUrl))} />
+            ) : gap.step === 'token' ? (
+              <Button key="scope-config" label="打开 Slack 应用页面" onPress={press(() => openUrl($, SLACK_APPS_URL))} />
+            ) : (
+              <Button
+                key="scope-prepare"
+                variant="primary"
+                label={gap.step === 'allow' ? '重新打开授权页' : '补上权限'}
+                onPress={press(() => prepareScopes($))}
+              />
+            )}
+            {isWaiting ? <Button key="scope-check" label="立即检测" onPress={press(() => recheckScopes($))} /> : null}
+            <Button
+              key={isByHand ? 'scope-by-plugin' : 'scope-by-hand'}
+              plain
+              dimColor
+              label={isByHand ? '让插件重装' : '不接管，自己重装'}
+              onPress={press(() => prepareScopes($, !isByHand))}
+            />
+            {canClose ? (
+              <Button key="scope-close" plain dimColor label="关闭" onPress={press(() => patch($, (cur) => ({ ...cur, isScopeOpen: false })).then(() => {}))} />
+            ) : null}
+          </Box>
+          {gap.step === 'token' ? (
+            <Box flexDirection="column" gap="xs">
+              <Button
+                key="scope-config-paste"
+                variant="primary"
+                label="从剪贴板读取令牌并继续"
+                onPress={press(async () => giveConfigToken($, await readClipboard($)))}
+              />
+              <Input
+                key={'scope-config-token-' + v.formKey}
+                placeholder="读不到剪贴板时，把令牌粘贴到这里"
+                submitLabel="提交"
+                onSubmit={(text) => {
+                  if (text.trim()) void act($, () => withFreshForm($, () => giveConfigToken($, text)))
+                }}
+              />
+            </Box>
+          ) : null}
+          {isByHand ? (
+            <Box flexDirection="column" gap="xs">
+              <Text size="caption" dimColor>装完还没检测到，就复制页面上的 Bot User OAuth Token，再点下面的按钮。</Text>
+              <Button key="scope-paste" label="从剪贴板读取新 Token" onPress={press(async () => replaceToken($, await readClipboard($)))} />
+              <Input
+                key={'scope-token-' + v.formKey}
+                placeholder="读不到剪贴板时，把 xoxb- 开头的令牌粘贴到这里"
+                submitLabel="更新"
+                onSubmit={(text) => {
+                  if (text.trim()) void act($, () => withFreshForm($, () => replaceToken($, text)))
+                }}
+              />
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+
     // The settings of the bound identity, in place of the conversation.
     if (v.screen === 'settings' && v.bound) {
       const me = v.bound
@@ -1639,7 +1840,11 @@ export const register: Register = (on) => {
             {v.leaveHint ? <Text color="error">{v.leaveHint}</Text> : null}
             <Box flexDirection="row" gap="sm" flexWrap="wrap">
               {v.leaveNeedsAuth ? (
-                <Button key="leave-reauth" variant="primary" label="重新授权" onPress={press(() => reauthIdentity($, me.id))} />
+                me.canReauth ? (
+                  <Button key="leave-reauth" variant="primary" label="重新授权" onPress={press(() => reauthIdentity($, me.id))} />
+                ) : (
+                  <Button key="leave-scopes" variant="primary" label="补上权限" onPress={press(() => prepareScopes($))} />
+                )
               ) : (
                 <Button key="leave-confirm" variant="primary" label="确认退出" onPress={press(() => leaveChannel($, c.id))} />
               )}
@@ -1663,6 +1868,7 @@ export const register: Register = (on) => {
             {v.busy ? <Text size="caption" dimColor>保存中…</Text> : null}
           </Box>
           {status}
+          {scopeCard(me.scopeGap, false)}
 
           <Box flexDirection="column" {...look.card}>
             {sectionTitle(ui, '频道')}
@@ -1745,6 +1951,9 @@ export const register: Register = (on) => {
               </Box>
             ) : (
               <Box flexDirection="column" gap="xs">
+                {me.canReauth && !isAuthorizing ? (
+                  <Button key="set-reauth" label="重新授权" onPress={press(() => reauthIdentity($, me.id))} />
+                ) : null}
                 <Text size="caption" dimColor>解除后可以重新选择或创建身份。身份本身不会被删除。</Text>
                 <Button
                   key="unbind"
@@ -1922,7 +2131,13 @@ export const register: Register = (on) => {
     const att = attachmentsOf(
       v,
       v.threadTs ? v.threadMessages : v.messages,
-      bound.canReauth && !isAuthorizing ? press(() => reauthIdentity($, bound.id)) : null,
+      bound.canReauth
+        ? {
+            note: '预览附件需要重新授权一次',
+            label: '重新授权',
+            run: isAuthorizing ? null : press(() => reauthIdentity($, bound.id)),
+          }
+        : { note: '这个 Bot 还没有读取附件的权限', label: '补上权限', run: press(() => prepareScopes($)) },
       (url) => {
         void act($, () => openUrl($, url))
       },
@@ -1945,6 +2160,7 @@ export const register: Register = (on) => {
           {status}
           {waiting}
           {reauthRow}
+          {scopeCard(bound.scopeGap, false)}
           <Box flexDirection="column" {...look.card}>
             {stepTitle(ui, 3, '选择频道')}
             <Text>{'已绑定 ' + bound.label + '。' + intro}</Text>
@@ -2027,6 +2243,7 @@ export const register: Register = (on) => {
           {status}
           {waiting}
           {reauthRow}
+          {v.isScopeOpen ? scopeCard(bound.scopeGap, true) : null}
           <Box flexDirection="column" {...look.sheet}>
             <Box flexDirection="row" alignItems="center" gap="xs">
               <Text weight="semibold">Thread</Text>
@@ -2056,6 +2273,7 @@ export const register: Register = (on) => {
         {status}
         {waiting}
         {reauthRow}
+        {v.isScopeOpen ? scopeCard(bound.scopeGap, true) : null}
         {list.length === 0 ? (
           <Box flexDirection="column" {...look.fill}>
             <Text dimColor>{v.channelId ? '还没有消息。' : '请先选择一个频道。'}</Text>

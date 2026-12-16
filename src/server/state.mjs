@@ -8,6 +8,7 @@ import {
   getSafeConfigSummary,
   getSafeIdentitySummary,
 } from '../shared/config.mjs';
+import { getScopeGap } from '../shared/bot-scopes.mjs';
 import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
 import { buildKnownMentionUsers } from '../shared/slack-api.mjs';
 import { describeFile, isFilePlaceholder } from '../shared/slack-files.mjs';
@@ -95,6 +96,7 @@ export function buildRuntimeIdentities(db, cfg) {
     return getSafeIdentitySummary(ident, {
       lease,
       authNotice,
+      scopeGap: getScopeGap(db, ident),
       channelCount: channels.length,
       unmutedChannelCount: channels.filter((c) => !c.muted).length,
       pendingInboxCount,
@@ -298,6 +300,7 @@ export async function buildUiState(db, cfg, { paneId = null, identityId = null, 
     getSafeIdentitySummary(rawBound, {
       lease,
       authNotice,
+      scopeGap: getScopeGap(db, rawBound),
       channelCount: channels.length,
       unmutedChannelCount: channels.filter((c) => !c.muted).length,
       pendingInboxCount: db.countPendingInbox(rawBound.id, inboxKinds(rawBound)),

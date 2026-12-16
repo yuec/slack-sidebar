@@ -15,6 +15,7 @@ export const USER_OAUTH_SCOPES = [
   'channels:read',
   'chat:write',
   'files:read',
+  'files:write',
   'groups:history',
   'groups:read',
   'im:history',
@@ -34,6 +35,7 @@ export const BOT_OAUTH_SCOPES = [
   'channels:read',
   'chat:write',
   'files:read',
+  'files:write',
   'groups:history',
   'groups:read',
   'groups:write',
@@ -51,11 +53,21 @@ const TERMINAL_REFRESH_ERRORS = new Set([
   'invalid_auth',
 ]);
 
+// Slack no longer takes the token: a refresh or a new one has to replace it.
+export function isDeadTokenError(err) {
+  return err?.slackError === 'token_expired' || TERMINAL_REFRESH_ERRORS.has(err?.slackError);
+}
+
+// fetch throws a TypeError when the connection breaks before an answer came.
+function isConnectionError(err) {
+  return err instanceof TypeError;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getOAuthClientConfig() {
+export function getOAuthClientConfig() {
   return {
     clientId: process.env.SLACK_OAUTH_CLIENT_ID?.trim() || PUBLIC_SLACK_CLIENT_ID,
     redirectUri: process.env.SLACK_OAUTH_REDIRECT_URI?.trim() || PUBLIC_OAUTH_REDIRECT_URI,
@@ -529,8 +541,8 @@ export async function ensureFreshConfigToken(
       configToken: rotated.configToken,
       configRefreshToken: rotated.configRefreshToken,
       expiresAt: rotated.expiresAt,
-      ...(rotated.teamId ? { teamId: rotated.teamId } : {}),
-      ...(rotated.userId ? { userId: rotated.userId } : {}),
+      teamId: rotated.teamId || latest.teamId,
+      userId: rotated.userId || latest.userId,
     });
     if (db && typeof db.setKv === 'function') {
       db.setKv('factory_auth_notice', null);
@@ -557,53 +569,130 @@ export async function ensureFreshConfigToken(
   }
 }
 
-// A Bot app the factory made before a scope joined BOT_OAUTH_SCOPES lacks it
-// in its manifest, and authorizing it again grants only what the manifest
-// holds. Adds the missing scopes through the factory, then answers the Bot
-// scopes to request: all of them, or, when the factory cannot change the app,
-// the list such a Bot was made with, so authorizing it still works.
-const SCOPES_ADDED_LATER = ['files:read', 'channels:manage', 'groups:write'];
-
-export async function ensureBotAppScopes(db, appId, { fetchFn = fetch } = {}) {
-  const earlier = BOT_OAUTH_SCOPES.filter((s) => !SCOPES_ADDED_LATER.includes(s));
-  if (!appId) return earlier;
-  const call = async (method, body) => {
-    let factory = await ensureFreshConfigToken(db, { fetchFn });
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const res = await fetchFn(`https://slack.com/api/${method}`, {
+// Calls an app configuration method with the saved configuration token. Slack can
+// end a token before it expires, for example when a new one is generated, so a
+// refused token is refreshed once.
+// A broken connection is tried again too, except when creating an app: Slack may
+// have made it already, and a second one would be left over.
+export async function configTokenCall(db, method, body, { fetchFn = fetch } = {}) {
+  const post = async (configToken, triesLeft) => {
+    try {
+      return await fetchFn(`https://slack.com/api/${method}`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${factory.configToken}`,
+          Authorization: `Bearer ${configToken}`,
           'Content-Type': 'application/json; charset=utf-8',
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(12000),
       });
-      const data = res.ok ? await res.json() : { ok: false, error: `http_${res.status}` };
-      if (data?.ok) return data;
-      if (data?.error === 'token_expired' && attempt === 0 && factory.configRefreshToken) {
-        factory = await ensureFreshConfigToken(db, { force: true, fetchFn });
-        continue;
-      }
-      const err = new Error(`Slack ${method} error: ${data?.error || 'unknown_error'}`);
-      err.slackError = data?.error || 'unknown_error';
+    } catch (err) {
+      if (triesLeft <= 1 || !isConnectionError(err)) throw err;
+      await sleep(300);
+      return post(configToken, triesLeft - 1);
+    }
+  };
+  const call = async ({ configToken }) => {
+    const res = await post(configToken, method === 'apps.manifest.create' ? 1 : 3);
+    if (!res.ok) {
+      const err = new Error(`Slack ${method} HTTP ${res.status}`);
+      err.status = res.status;
+      if (res.status === 429) err.slackError = 'ratelimited';
       throw err;
     }
-    throw new Error(`Slack ${method} failed`);
+    const data = await res.json();
+    if (data?.ok) return data;
+    const details = Array.isArray(data?.errors)
+      ? data.errors.map((e) => e?.message || JSON.stringify(e)).filter(Boolean).join('; ')
+      : '';
+    const err = new Error(
+      `Slack ${method} error: ${data?.error || 'unknown_error'}${details ? ` (${details})` : ''}`
+    );
+    err.slackError = data?.error || 'unknown_error';
+    throw err;
   };
+
+  const factory = await ensureFreshConfigToken(db, { fetchFn });
   try {
-    const { manifest } = await call('apps.manifest.export', { app_id: appId });
-    const have = manifest?.oauth_config?.scopes?.bot;
-    if (!Array.isArray(have)) return earlier;
-    const missing = BOT_OAUTH_SCOPES.filter((s) => !have.includes(s));
-    if (missing.length > 0) {
-      manifest.oauth_config.scopes.bot = [...have, ...missing];
-      await call('apps.manifest.update', { app_id: appId, manifest: JSON.stringify(manifest) });
-    }
-    return [...BOT_OAUTH_SCOPES];
-  } catch {
-    return earlier;
+    return await call(factory);
+  } catch (err) {
+    if (!isDeadTokenError(err) || !factory.configRefreshToken) throw err;
+    return call(await ensureFreshConfigToken(db, { force: true, fetchFn }));
   }
+}
+
+// Adds the BOT_OAUTH_SCOPES that a Bot app's manifest lacks and keeps the rest
+// of it. call(method, body) asks Slack with a token that may change the app.
+export async function addMissingBotScopes(call, appId) {
+  const { manifest } = await call('apps.manifest.export', { app_id: appId });
+  const have = manifest?.oauth_config?.scopes?.bot;
+  if (!Array.isArray(have)) throw new Error('Slack app manifest lists no Bot scopes');
+  const missing = BOT_OAUTH_SCOPES.filter((s) => !have.includes(s));
+  if (missing.length === 0) return;
+  manifest.oauth_config.scopes.bot = [...have, ...missing];
+  await call('apps.manifest.update', { app_id: appId, manifest: JSON.stringify(manifest) });
+}
+
+// The same through the factory's configuration token. Throws when it cannot
+// change the app.
+export function addBotAppScopes(db, appId, { fetchFn = fetch } = {}) {
+  return addMissingBotScopes((method, body) => configTokenCall(db, method, body, { fetchFn }), appId);
+}
+
+// A Bot app the factory made before a scope joined BOT_OAUTH_SCOPES lacks it
+// in its manifest, and authorizing it again grants only what the manifest
+// holds. Adds the missing scopes, then answers the Bot scopes to request: all
+// of them, or, when the factory cannot change the app, the list such a Bot was
+// made with, so authorizing it still works. problem then says why, for the
+// person. Throws when Slack is only busy or out of reach: the person tries again
+// instead of authorizing for nothing.
+const SCOPES_ADDED_LATER = ['files:read', 'files:write', 'channels:manage', 'groups:write'];
+
+export async function ensureBotAppScopes(db, appId, { fetchFn = fetch } = {}) {
+  const earlier = BOT_OAUTH_SCOPES.filter((s) => !SCOPES_ADDED_LATER.includes(s));
+  if (!appId) return { scopes: earlier, problem: '插件不知道它是哪个 Slack 应用。' };
+  const { configToken, configRefreshToken } = loadConfig().appFactory;
+  if (!configToken && !configRefreshToken) {
+    return { scopes: earlier, problem: '插件没有 Slack 配置令牌，改不了它的应用。' };
+  }
+  try {
+    await addBotAppScopes(db, appId, { fetchFn });
+    return { scopes: [...BOT_OAUTH_SCOPES], problem: '' };
+  } catch (err) {
+    if (err?.slackError === 'ratelimited') {
+      throw new Error('Slack 限制了修改应用的频率，请过一分钟再点「重新授权」。');
+    }
+    if (isConnectionError(err) || err?.name === 'TimeoutError') {
+      throw new Error('连接 Slack 时断开了，新权限还没有加上。请再点一次「重新授权」。');
+    }
+    const problem = isDeadTokenError(err)
+      ? '保存的 Slack 配置令牌已失效。'
+      : `Slack 不让插件改它的应用（${err?.slackError || err?.message || '未知错误'}）。`;
+    return { scopes: earlier, problem };
+  }
+}
+
+// Creates a Slack app with the configuration token. It still has to be installed.
+export async function createSlackApp(db, manifest, { fetchFn = fetch } = {}) {
+  const data = await configTokenCall(
+    db,
+    'apps.manifest.create',
+    { manifest: JSON.stringify(manifest) },
+    { fetchFn }
+  );
+  const appId = String(data?.app_id || '').trim();
+  const clientId = String(data?.credentials?.client_id || '').trim();
+  const clientSecret = String(data?.credentials?.client_secret || '').trim();
+  if (!appId || !clientId || !clientSecret) {
+    throw new Error('Slack apps.manifest.create 未返回完整的 app_id / client_id / client_secret');
+  }
+  return {
+    appId,
+    clientId,
+    clientSecret,
+    oauthAuthorizeUrl: String(data?.oauth_authorize_url || '').trim(),
+    manifest,
+  };
 }
 
 export async function createSlackBotAppFromManifest(
@@ -617,65 +706,7 @@ export async function createSlackBotAppFromManifest(
     redirectUri,
     includeOAuthRedirect: true,
   });
-
-  const callCreate = async (configToken) => {
-    const res = await fetchFn('https://slack.com/api/apps.manifest.create', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${configToken}`,
-        'Content-Type': 'application/json; charset=utf-8',
-      },
-      body: JSON.stringify({ manifest: JSON.stringify(manifest) }),
-      signal: AbortSignal.timeout(12000),
-    });
-
-    if (!res.ok) {
-      const err = new Error(`Slack apps.manifest.create HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
-    }
-
-    const data = await res.json();
-    if (!data?.ok) {
-      const details = Array.isArray(data?.errors)
-        ? data.errors.map((e) => e?.message || JSON.stringify(e)).filter(Boolean).join('; ')
-        : '';
-      const err = new Error(
-        `Slack apps.manifest.create error: ${data?.error || 'unknown_error'}${details ? ` (${details})` : ''}`
-      );
-      err.slackError = data?.error || 'unknown_error';
-      throw err;
-    }
-    return data;
-  };
-
-  let factory = await ensureFreshConfigToken(db, { fetchFn });
-  let data;
-  try {
-    data = await callCreate(factory.configToken);
-  } catch (err) {
-    if (err?.slackError === 'token_expired' && factory.configRefreshToken) {
-      factory = await ensureFreshConfigToken(db, { force: true, fetchFn });
-      data = await callCreate(factory.configToken);
-    } else {
-      throw err;
-    }
-  }
-
-  const appId = String(data?.app_id || '').trim();
-  const clientId = String(data?.credentials?.client_id || '').trim();
-  const clientSecret = String(data?.credentials?.client_secret || '').trim();
-  if (!appId || !clientId || !clientSecret) {
-    throw new Error('Slack apps.manifest.create 未返回完整的 app_id / client_id / client_secret');
-  }
-
-  return {
-    appId,
-    clientId,
-    clientSecret,
-    oauthAuthorizeUrl: String(data?.oauth_authorize_url || '').trim(),
-    manifest,
-  };
+  return createSlackApp(db, manifest, { fetchFn });
 }
 
 export async function ensureFreshIdentityToken(
@@ -885,6 +916,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
     localCallbackUrl: '',
     port: 0,
     error: '',
+    note: '',
     account: null,
     expiresAt: 0,
     updatedAt: 0,
@@ -927,6 +959,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       localCallbackUrl: session.localCallbackUrl,
       port: session.port,
       error: session.error,
+      note: session.note,
       account: session.account ? { ...session.account } : null,
       expiresAt: session.expiresAt,
       updatedAt: session.updatedAt,
@@ -961,6 +994,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
     requestedName = '',
     appId = '',
     existingIdentityId = '',
+    note = '',
     fetchFn = fetch,
   } = {}) {
     const normalizedKind = kind === 'bot' ? 'bot' : 'user';
@@ -977,8 +1011,8 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
 
     closeServers();
     const gen = ++sessionGen;
-    const usePkce = !(normalizedKind === 'bot' && Boolean(cleanClientSecret));
-    const pkce = usePkce ? generatePkcePair() : null;
+    // PKCE stands in for the client secret of a public client.
+    const pkce = cleanClientSecret ? null : generatePkcePair();
     let completed = false;
     let boundRedirectUri = '';
 
@@ -1113,7 +1147,8 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
             renderCallbackHtml({
               ok: true,
               title: normalizedKind === 'bot' ? 'Slack Bot 授权成功' : 'Slack 授权成功',
-              detail: '已保存身份凭证并绑定当前侧边栏，请返回 Slack 侧边栏（可关闭此页面）。',
+              detail:
+                (account?.detail || '已保存身份凭证并绑定当前侧边栏，请返回 Slack 侧边栏（可关闭此页面）。') + note,
             })
           );
         } catch (err) {
@@ -1228,6 +1263,7 @@ export function createOAuthSessionManager({ onAuthorized } = {}) {
       localCallbackUrl,
       port: actualPort,
       error: '',
+      note,
       account: null,
       expiresAt: now + timeoutMs,
       updatedAt: now,

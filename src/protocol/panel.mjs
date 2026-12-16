@@ -212,6 +212,21 @@ export const identityWakeupConfig = strict({
   autoHandshake: z.boolean(),
 });
 
+// What a Bot added by its token is not allowed to do (src/shared/bot-scopes.mjs).
+export const scopeGap = strict({
+  // The Slack scopes its token lacks, and what they are for, in words.
+  missing: z.array(z.string()),
+  uses: z.array(z.string()),
+  // found: nothing done yet. allow: the person allows the manager app, which
+  // does the rest. token: it takes a configuration token first. reinstall: its
+  // app has the scopes and the person installs it again. manual: the person
+  // adds the scopes to the app too.
+  step: z.enum(['found', 'allow', 'token', 'reinstall', 'manual']),
+  note: z.string(),
+  // The Slack page to do it on; empty where there is none.
+  pageUrl: z.string(),
+});
+
 export const safeIdentity = strict({
   id: z.string(),
   kind: identityKind,
@@ -239,6 +254,7 @@ export const safeIdentity = strict({
   updatedAt: z.number(),
   lease: identityLease.nullish(),
   authNotice: authNotice.nullish(),
+  scopeGap: scopeGap.nullish(),
   channelCount: z.number().optional(),
   unmutedChannelCount: z.number().optional(),
   pendingInboxCount: z.number().optional(),
@@ -293,6 +309,8 @@ export const oauthStatus = row({
   localCallbackUrl: z.string().optional(),
   port: z.number().optional(),
   error: z.string().optional(),
+  // What authorizing did not change, when it went through.
+  note: z.string().optional(),
   account: oauthAccountSummary.nullish(),
   expiresAt: z.number().optional(),
   updatedAt: z.number().optional(),
@@ -411,6 +429,11 @@ export const panelPayload = strict({
   // app_leave_channel: whether the identity left the channel.
   left: z.boolean().optional(),
   missingScope: z.boolean().optional(),
+  // app_send_message: the message as cached, or null when Slack took its files
+  // but has not posted it yet.
+  sent: slackMessage.nullish(),
+  // app_delete_message: the names of attachments Slack still stores.
+  filesKept: z.array(z.string()).optional(),
   // app_get_file_preview: the thumbnail, or null when there is none to show.
   filePreview: filePreview.nullish(),
   inviteCommand: z.string().optional(),

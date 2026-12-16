@@ -2,6 +2,16 @@
 // shape tag in pane.tsx whenever a field here changes, so a stored value of an
 // earlier shape is declined instead of misread.
 
+// What a Bot added by its token is not allowed to do: src/shared/bot-scopes.mjs
+// says what each step means.
+export type PaneScopeGap = {
+  missing: string[];
+  uses: string[];
+  step: 'found' | 'allow' | 'token' | 'reinstall' | 'manual';
+  note: string;
+  pageUrl: string;
+};
+
 export type PaneIdentity = {
   id: string;
   label: string;
@@ -14,6 +24,8 @@ export type PaneIdentity = {
   authNotice: string;
   // A human account or a Bot the factory created can authorize again.
   canReauth: boolean;
+  // null when its token lacks nothing, or was never checked.
+  scopeGap: PaneScopeGap | null;
 };
 
 export type PaneChannel = {
@@ -134,8 +146,11 @@ export type PaneView = {
   leavingId: string | null;
   // Why the last try to leave did not, empty when it did or none was made.
   leaveHint: string;
-  // True when that try lacked the scope, so the settings offer to authorize again.
+  // True when that try lacked the scope, so the settings offer to get it.
   leaveNeedsAuth: boolean;
+  // Whether the conversation shows what the Bot's token lacks; the settings and
+  // step 3 always do.
+  isScopeOpen: boolean;
 };
 
 declare module 'claude-code' {

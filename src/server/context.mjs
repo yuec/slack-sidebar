@@ -249,7 +249,7 @@ export const CAPABILITIES_CATALOG = {
     { name: 'slack_read_messages', title: '读取频道消息', description: '读取指定身份已加入频道的消息历史（支持实时刷新）。' },
     { name: 'slack_read_thread', title: '读取 Thread 回复', description: '读取指定消息的完整 Thread 讨论串。' },
     { name: 'slack_search_messages', title: '搜索 Slack 消息', description: '在指定身份已加入频道的本地 SQLite 缓存内检索，或（真人身份）调用全工作区搜索 API。' },
-    { name: 'slack_send_message', title: '以指定身份发消息', description: '以指定 Bot 或真人身份向频道或 Thread 发送消息（自动解析 @提及 与引用块）。' },
+    { name: 'slack_send_message', title: '以指定身份发消息', description: '以指定 Bot 或真人身份向频道或 Thread 发送消息，可附带本机文件（自动解析 @提及 与引用块）。' },
     { name: 'slack_delete_message', title: '撤回/删除消息', description: '撤回指定身份本人发出的 Slack 消息并同步本地缓存。' },
     { name: 'slack_set_channel_mute', title: '频道静音开关', description: '静音或取消静音指定身份在某个已入群频道的消息唤醒。' },
     { name: 'slack_set_watch_channel', title: '星标关注频道', description: '为指定身份的频道添加或取消星标置顶（active_only 模式下仍保持监听）。' },

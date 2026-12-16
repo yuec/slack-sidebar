@@ -10,6 +10,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { BotScopeNotice, type BotScopeActions } from '@/components/BotScopeNotice';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -76,6 +77,7 @@ interface SettingsSheetProps {
   onSendHandshake: (identityId: string) => Promise<void>;
   onReauthIdentity: (identityId: string) => Promise<void>;
   onReplaceBotToken: (identityId: string, name: string, botToken: string) => Promise<void>;
+  scopeActions: BotScopeActions;
   onRemoveIdentity: (identityId: string) => Promise<void>;
   onSaveAppFactory: (payload: {
     configToken?: string;
@@ -108,6 +110,7 @@ export function SettingsSheet({
   onSendHandshake,
   onReauthIdentity,
   onReplaceBotToken,
+  scopeActions,
   onRemoveIdentity,
   onSaveAppFactory,
   onSaveSettings,
@@ -341,6 +344,10 @@ export function SettingsSheet({
                 <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive">
                   {authNotice.message}
                 </div>
+              ) : null}
+
+              {boundIdentity.scopeGap ? (
+                <BotScopeNotice gap={boundIdentity.scopeGap} {...scopeActions} />
               ) : null}
 
               <div className="flex flex-wrap items-center gap-1.5">

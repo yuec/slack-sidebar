@@ -27,7 +27,9 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
 const FILES_TS = '1700000002.000100'
 
 // A stand-in for src/server/mcp-server.mjs on the child's pipes.
-function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory?: boolean; pool?: any[]; boundAtStart?: boolean; twoChannels?: boolean; files?: 'ok' | 'missing_scope'; botActive?: boolean; leave?: 'ok' | 'missing_scope' } = {}) {
+const ALLOW_URL = 'https://slack.com/oauth/v2/authorize?client_id=1.2'
+
+function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory?: boolean; pool?: any[]; boundAtStart?: boolean; twoChannels?: boolean; files?: 'ok' | 'missing_scope'; botActive?: boolean; leave?: 'ok' | 'missing_scope'; tokenBot?: boolean; oauthNote?: string } = {}) {
   const calls: Call[] = []
   const prompts: string[] = []
   const queue: string[] = []
@@ -36,7 +38,12 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
   let bound: any = null
   let wakeups = opts.wakeups ?? []
   const alice = { id: 'U1', kind: 'user', name: 'alice', teamName: 'Acme' }
-  const pmBot = { id: 'bot-pm', kind: 'bot', name: 'PM', hasClientCredentials: true }
+  const pmBot: any = { id: 'bot-pm', kind: 'bot', name: 'PM', hasClientCredentials: true }
+  // A Bot added by its token, which lacks two things until the app is installed again.
+  if (opts.tokenBot) {
+    pmBot.hasClientCredentials = false
+    pmBot.scopeGap = { missing: ['files:read', 'groups:write'], uses: ['读取图片和文件', '退出频道'], step: 'found', note: '', pageUrl: '' }
+  }
   let pool: any[] = opts.pool ?? [alice]
   let factory = Boolean(opts.factory)
   let pollSec = 3
@@ -103,8 +110,21 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
           factory = true
         }
         return { appFactory: factorySummary(), seq }
+      case 'app_check_bot_scopes':
+        return { boundIdentity: { ...pmBot } }
+      case 'app_prepare_bot_scopes':
+        pmBot.scopeGap = args.byHand
+          ? { ...pmBot.scopeGap, step: 'reinstall', pageUrl: 'https://api.slack.com/apps/A1/oauth' }
+          : factory
+            ? { ...pmBot.scopeGap, step: 'allow', pageUrl: ALLOW_URL }
+            : { ...pmBot.scopeGap, step: 'token', note: '补上权限要先保存一个 Slack 配置令牌。', pageUrl: '' }
+        return { boundIdentity: { ...pmBot } }
       case 'app_add_bot_token':
         savedTokens.push(String(args.botToken))
+        if (args.existingIdentityId) {
+          pmBot.scopeGap = null
+          return { ...active(), boundIdentity: { ...pmBot } }
+        }
         bound = pmBot
         pool = [...pool, pmBot]
         return { boundIdentity: pmBot, identities: pool, stage: 'wait_channel', channels: [] }
@@ -184,13 +204,13 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
         if (oauthDone) {
           bound = pmBot
           if (!pool.includes(pmBot)) pool = [...pool, pmBot]
-          return { oauthStatus: { status: 'succeeded' }, boundIdentity: pmBot }
+          return { oauthStatus: { status: 'succeeded', note: opts.oauthNote }, boundIdentity: pmBot }
         }
         return { oauthStatus: { status: 'waiting', authorizeUrl: 'https://slack.com/oauth/v2/authorize?x=1' } }
       case 'app_open_external_url':
         return { opened: true }
       case 'app_get_file_preview':
-        return opts.files === 'missing_scope'
+        return opts.files === 'missing_scope' && (!opts.tokenBot || pmBot.scopeGap)
           ? { filePreview: null, missingScope: true }
           : { filePreview: { fileId: args.fileId, mimetype: 'image/png', data: PNG } }
       default:
@@ -272,6 +292,9 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
     uiScrolls,
     finishOAuth: () => {
       oauthDone = true
+    },
+    grantScopes: () => {
+      pmBot.scopeGap = null
     },
     close: () => {
       isClosed = true
@@ -473,6 +496,20 @@ test('a Bot whose token Slack rejected can be authorized again', async ($, on) =
   server.close()
 })
 
+test('authorizing that left new permissions out says so', async ($, on) => {
+  const pm = { id: 'bot-pm', kind: 'bot', name: 'PM', hasClientCredentials: true, authNotice: { message: 'Token 已失效' } }
+  const { clock, server, ui } = await openUnbound($, on, { pool: [pm], oauthNote: '但是新权限没有加上：保存的 Slack 配置令牌已失效。' })
+  await ui.press({ key: 'reauth-bot-pm' })
+  server.finishOAuth()
+  await clock.advance(1_500)
+  await clock.settle()
+  expect((await ui.find({ type: 'Text', text: /已授权并绑定 Bot/ }))?.text).toBe(
+    '✓ 已授权并绑定 Bot @PM。但是新权限没有加上：保存的 Slack 配置令牌已失效。',
+  )
+  await ui.unmount()
+  server.close()
+})
+
 const BAND = {
   plugin: 'slack-sidebar',
   component: 'AbovePrompt',
@@ -663,6 +700,10 @@ test('settings: star and mute a channel, switch wakeup rules, save fields, then 
   expect(termTree).toContain('"label":"★"')
   expect(termTree).toContain('"label":"已静音"')
   await term.unmount()
+
+  // A permission added later, such as sending files, is granted from here.
+  await ui.press({ key: 'set-reauth' })
+  expect(server.calls.filter((c) => c.name === 'app_reauth_identity_oauth').at(-1)?.args).toMatchObject({ identityId: 'U1' })
 
   await ui.press({ key: 'unbind' })
   expect(await ui.find({ key: 'unbind-confirm' })).toBeDefined()
@@ -899,6 +940,110 @@ test('after unbinding, binding again asks for the channel, and any joined one ca
   expect(server.calls.at(-1)?.name).toBe('app_unbind_pane_identity')
   expect((await ui.find({ type: 'Text', text: /还没有绑定/ }))?.text).toBe('这个对话还没有绑定 Slack 身份。')
 
+  await ui.unmount()
+  server.close()
+})
+
+test('a Bot added by its token gets its missing permissions after one Allow in the browser', async ($, on) => {
+  const { clock, server, ui } = await openUnbound($, on, { botActive: true, tokenBot: true, files: 'missing_scope', factory: true })
+  await clock.settle()
+  // The conversation stays quiet until the person asks: the note under the
+  // image is all it shows.
+  expect(await ui.find({ key: 'scope-prepare' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /还没有读取附件的权限/ }))?.text).toBe('这个 Bot 还没有读取附件的权限')
+  expect((await ui.find({ key: 'file-reauth-' + FILES_TS }))?.props.label).toBe('补上权限')
+
+  await ui.press({ key: 'file-reauth-' + FILES_TS })
+  expect(server.calls.find((c) => c.name === 'app_prepare_bot_scopes')?.args).toEqual({ identityId: 'bot-pm' })
+  expect(server.calls.filter((c) => c.name === 'app_open_external_url').map((c) => c.args.url)).toEqual([ALLOW_URL])
+  expect((await ui.find({ type: 'Text', text: /^这个 Bot 还不能/ }))?.text).toBe('这个 Bot 还不能读取图片和文件、退出频道。')
+  expect((await ui.find({ type: 'Text', text: /点 Allow/ }))?.text).toContain('剩下的由插件完成')
+  expect(await ui.find({ type: 'Text', text: /接管不能撤销/ })).toBeDefined()
+  expect((await ui.find({ key: 'scope-prepare' }))?.props.label).toBe('重新打开授权页')
+
+  await ui.press({ key: 'scope-check' })
+  expect((await ui.find({ type: 'Text', text: /还没检测到新权限/ }))?.text).toContain('请先在打开的 Slack 页面上完成')
+
+  // Allowed, and installed by the server: the pane finds it by itself and loads the image.
+  server.grantScopes()
+  await clock.advance(5_000)
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /^这个 Bot 还不能/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /权限已经齐了/ }))?.text).toBe('✓ 权限已经齐了。')
+  expect(await ui.find({ type: 'Image' })).toBeDefined()
+  expect(await ui.find({ key: 'file-reauth-' + FILES_TS })).toBeUndefined()
+
+  // And stops asking.
+  const asked = server.names().filter((n) => n === 'app_check_bot_scopes').length
+  await clock.advance(20_000)
+  await clock.settle()
+  expect(server.names().filter((n) => n === 'app_check_bot_scopes').length).toBe(asked)
+
+  await ui.unmount()
+  server.close()
+})
+
+test('settings and step 3 show what an imported Bot lacks, and take its new token', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { clipboard: 'xoxb-1-BOT', tokenBot: true })
+  await ui.press({ key: 'import-paste' })
+  expect((await ui.find({ type: 'Text', text: /^3\. / }))?.text).toBe('3. 选择频道')
+  expect((await ui.find({ type: 'Text', text: /^这个 Bot 还不能/ }))?.text).toBe('这个 Bot 还不能读取图片和文件、退出频道。')
+  // Picking a channel does not wait for it.
+  await ui.press({ key: 'join-C1' })
+  expect((await ui.find({ type: 'Text', text: /hello/ }))?.text).toBe('hello @alice')
+  expect(await ui.find({ key: 'scope-prepare' })).toBeUndefined()
+
+  await ui.press({ key: 'settings' })
+  expect(server.names()).toContain('app_check_bot_scopes')
+  // The person keeps the app to themselves: nothing adopts it.
+  await ui.press({ key: 'scope-by-hand' })
+  expect(server.calls.filter((c) => c.name === 'app_prepare_bot_scopes').map((c) => c.args)).toEqual([{ identityId: 'bot-pm', byHand: true }])
+  expect(server.calls.at(-1)).toEqual({ name: 'app_open_external_url', args: { url: 'https://api.slack.com/apps/A1/oauth' } })
+  expect((await ui.find({ type: 'Text', text: /Reinstall to Workspace/ }))?.text).toContain('权限已经加到它的 Slack 应用')
+  // And may change their mind, either way.
+  await ui.press({ key: 'scope-by-plugin' })
+  expect(server.calls.filter((c) => c.name === 'app_prepare_bot_scopes').at(-1)?.args).toEqual({ identityId: 'bot-pm' })
+  await ui.press({ key: 'scope-by-hand' })
+  await ui.press({ key: 'scope-paste' })
+  expect(server.calls.filter((c) => c.name === 'app_add_bot_token').at(-1)?.args).toEqual({
+    paneId: 'claude-code:sess-1',
+    botToken: 'xoxb-1-BOT',
+    name: 'PM',
+    existingIdentityId: 'bot-pm',
+  })
+  expect(await ui.find({ key: 'scope-page' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /权限已经齐了/ }))?.text).toBe('✓ 权限已经齐了。')
+  await ui.unmount()
+  server.close()
+})
+
+test('with no configuration token the repair asks for one, then goes on to the Allow page', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { botActive: true, tokenBot: true, files: 'missing_scope', clipboard: 'xoxe-1-NEW' })
+  await ui.press({ key: 'file-reauth-' + FILES_TS })
+  expect((await ui.find({ type: 'Text', text: /配置令牌。$/ }))?.text).toBe('补上权限要先保存一个 Slack 配置令牌。')
+  expect(server.names()).not.toContain('app_open_external_url')
+  await ui.press({ key: 'scope-config' })
+  expect(server.calls.at(-1)).toEqual({ name: 'app_open_external_url', args: { url: 'https://api.slack.com/apps' } })
+
+  await ui.press({ key: 'scope-config-paste' })
+  expect(server.calls.find((c) => c.name === 'app_save_app_factory')?.args).toEqual({ configRefreshToken: 'xoxe-1-NEW' })
+  expect(server.calls.at(-1)).toEqual({ name: 'app_open_external_url', args: { url: ALLOW_URL } })
+  expect(await ui.find({ key: 'scope-config-paste' })).toBeUndefined()
+  await ui.unmount()
+  server.close()
+})
+
+test('leaving without the scope sends a Bot added by its token to the Allow page', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { botActive: true, tokenBot: true, leave: 'missing_scope', factory: true })
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'leave-C1' })
+  await ui.press({ key: 'leave-confirm' })
+  expect((await ui.find({ type: 'Text', text: /再点退出/ }))?.text).toBe('这个 Bot 还没有退出频道的权限。补上权限，再点退出。')
+  expect(await ui.find({ key: 'leave-reauth' })).toBeUndefined()
+  await ui.press({ key: 'leave-scopes' })
+  expect(server.calls.at(-1)).toEqual({ name: 'app_open_external_url', args: { url: ALLOW_URL } })
+  expect(await ui.find({ key: 'leave-scopes' })).toBeUndefined()
+  expect(await ui.find({ key: 'scope-check' })).toBeDefined()
   await ui.unmount()
   server.close()
 })

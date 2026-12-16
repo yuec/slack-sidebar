@@ -89,6 +89,7 @@ await client.connect(clientSide);
 
 const call = (name, args) => client.callTool({ name, arguments: args });
 const textOf = (res) => res.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+const savedPath = (res) => textOf(res).match(/^saved to: (.+)$/m)?.[1];
 
 test.after(async () => {
   globalThis.fetch = origFetch;
@@ -142,7 +143,7 @@ test('slack_read_file returns an image inline and keeps a private local copy', a
   assert.equal(res.isError, undefined);
   const image = res.content.find((c) => c.type === 'image');
   assert.deepEqual(image, { type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' });
-  const saved = res.structuredContent.path;
+  const saved = savedPath(res);
   assert.equal(saved, path.join(tmpData, 'files', 'user-files', 'F0IMG1', 'shot.png'));
   assert.deepEqual(fs.readFileSync(saved), PNG);
   assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
@@ -158,12 +159,14 @@ test('slack_read_file returns an image inline and keeps a private local copy', a
 test('slack_read_file returns text inline, and any other file as a saved path', async () => {
   const text = await call('slack_read_file', { identityId: 'user-files', fileId: 'F0TXT1' });
   assert.match(textOf(text), /line one\nline two/);
+  // Claude Code would show the model structuredContent in place of this text.
+  assert.equal(text.structuredContent, undefined);
 
   const pdf = await call('slack_read_file', { identityId: 'user-files', fileId: 'F0PDF1' });
   assert.equal(pdf.content.length, 1);
   assert.match(textOf(pdf), /report\.pdf \(application\/pdf, .*file_id=F0PDF1\)/);
   assert.match(textOf(pdf), /saved to: .*F0PDF1/);
-  assert.deepEqual(fs.readFileSync(pdf.structuredContent.path), PDF);
+  assert.deepEqual(fs.readFileSync(savedPath(pdf)), PDF);
 
   const big = await call('slack_read_file', { identityId: 'user-files', fileId: 'F0BIG1' });
   assert.match(textOf(big), /over 10 MB and was not downloaded/);
@@ -174,7 +177,7 @@ test('slack_read_file without files:read says how to authorize again; a bad ID i
   const res = await call('slack_read_file', { identityId: 'user-old', fileId: 'F0IMG1' });
   assert.equal(res.isError, true);
   assert.match(textOf(res), /还没有 files:read 权限/);
-  assert.match(textOf(res), /重新授权身份「olduser」/);
+  assert.match(textOf(res), /给身份「olduser」点「重新授权」/);
   // The cached message still gives the person a link to open it in Slack.
   assert.match(textOf(res), /https:\/\/acme\.slack\.com\/files\/U9\/F0IMG1\/shot\.png/);
 
@@ -211,18 +214,21 @@ test('summaries name why Slack will not serve a file, and the best thumbnail for
   assert.equal(slackFiles.isFilePlaceholder('[File: a.png]', []), false);
 });
 
-test('a factory Bot made before files:read and the leave scopes gets them in its app before it is authorized again', async () => {
-  const { BOT_OAUTH_SCOPES, ensureBotAppScopes } = await import('../src/shared/oauth.mjs');
+test('a factory Bot made before the file and leave scopes gets them in its app before it is authorized again', async () => {
+  const { BOT_OAUTH_SCOPES, createSlackApp, ensureBotAppScopes } = await import('../src/shared/oauth.mjs');
   const { saveAppFactoryConfig } = await import('../src/shared/config.mjs');
   const db = getDb();
-  const later = ['channels:manage', 'files:read', 'groups:write'];
+  const later = ['channels:manage', 'files:read', 'files:write', 'groups:write'];
   const earlier = BOT_OAUTH_SCOPES.filter((s) => !later.includes(s));
   const unused = async () => {
     throw new Error('no Slack call expected');
   };
   // With no factory to change the app, the scopes such a Bot was made with.
-  assert.deepEqual(await ensureBotAppScopes(db, 'A1', { fetchFn: unused }), earlier);
-  assert.deepEqual(await ensureBotAppScopes(db, '', { fetchFn: unused }), earlier);
+  for (const appId of ['A1', '']) {
+    const { scopes, problem } = await ensureBotAppScopes(db, appId, { fetchFn: unused });
+    assert.deepEqual(scopes, earlier);
+    assert.notEqual(problem, '');
+  }
 
   saveAppFactoryConfig({ configToken: 'xoxe.xoxp-factory' });
   const manifests = {
@@ -241,7 +247,8 @@ test('a factory Bot made before files:read and the leave scopes gets them in its
     throw new Error(`Unexpected factory call ${url}`);
   };
 
-  assert.deepEqual(await ensureBotAppScopes(db, 'A1', { fetchFn }), BOT_OAUTH_SCOPES);
+  const all = { scopes: BOT_OAUTH_SCOPES, problem: '' };
+  assert.deepEqual(await ensureBotAppScopes(db, 'A1', { fetchFn }), all);
   assert.deepEqual(calls, [
     ['/api/apps.manifest.export', 'A1', 'Bearer xoxe.xoxp-factory'],
     ['/api/apps.manifest.update', 'A1', 'Bearer xoxe.xoxp-factory'],
@@ -251,13 +258,42 @@ test('a factory Bot made before files:read and the leave scopes gets them in its
 
   // An app that has every scope is left alone.
   calls.length = 0;
-  assert.deepEqual(await ensureBotAppScopes(db, 'A2', { fetchFn }), BOT_OAUTH_SCOPES);
+  assert.deepEqual(await ensureBotAppScopes(db, 'A2', { fetchFn }), all);
   assert.deepEqual(calls.map((c) => c[0]), ['/api/apps.manifest.export']);
 
-  // When Slack refuses the change, authorizing still asks only for what the app has.
+  // A connection that breaks once is tried again.
+  manifests.A3 = { oauth_config: { scopes: { bot: [...earlier] } } };
+  let breaks = 1;
+  const broken = async (url, init) => {
+    if (url.endsWith('/apps.manifest.update') && breaks-- > 0) throw new TypeError('fetch failed');
+    return fetchFn(url, init);
+  };
+  assert.deepEqual(await ensureBotAppScopes(db, 'A3', { fetchFn: broken }), all);
+  assert.deepEqual(manifests.A3.oauth_config.scopes.bot, [...earlier, ...later]);
+
+  // One that stays broken, or a busy Slack, stops the person before the browser
+  // opens: authorizing now would leave the scopes out.
+  let tries = 0;
+  const offline = async () => {
+    tries += 1;
+    throw new TypeError('fetch failed');
+  };
+  await assert.rejects(ensureBotAppScopes(db, 'A4', { fetchFn: offline }), /再点一次「重新授权」/);
+  assert.equal(tries, 3);
+  // Creating an app is not tried again: it may exist already.
+  tries = 0;
+  await assert.rejects(createSlackApp(db, {}, { fetchFn: offline }), /fetch failed/);
+  assert.equal(tries, 1);
+  const busy = async () => Response.json({ ok: false, error: 'ratelimited' });
+  await assert.rejects(ensureBotAppScopes(db, 'A4', { fetchFn: busy }), /过一分钟/);
+
+  // When Slack refuses the change, authorizing still asks only for what the app
+  // has, and the person hears why.
   const refusing = async (url) =>
     url.endsWith('/apps.manifest.export')
       ? Response.json({ ok: true, manifest: { oauth_config: { scopes: { bot: [...earlier] } } } })
       : Response.json({ ok: false, error: 'invalid_manifest' });
-  assert.deepEqual(await ensureBotAppScopes(db, 'A3', { fetchFn: refusing }), earlier);
+  const refused = await ensureBotAppScopes(db, 'A4', { fetchFn: refusing });
+  assert.deepEqual(refused.scopes, earlier);
+  assert.match(refused.problem, /invalid_manifest/);
 });

@@ -77,6 +77,13 @@ function parseClaudeJsonEnvelope(stdout) {
   return null;
 }
 
+// Claude Code names a plugin's tool mcp__plugin_<plugin>_<server>__<tool>.
+const TOOL_PREFIX = 'mcp__plugin_slack-sidebar_slack-sidebar__';
+// What a wakeup needs to answer. Claude Code asks before read-only tools too.
+const READ_TOOLS = ['slack_read_messages', 'slack_read_thread', 'slack_read_file', 'slack_search_messages']
+  .map((tool) => TOOL_PREFIX + tool);
+const SEND_TOOL = TOOL_PREFIX + 'slack_send_message';
+
 export const claudeCodeAdapter = {
   id: 'claude-code',
   label: 'Claude Code',
@@ -106,6 +113,9 @@ export const claudeCodeAdapter = {
     check({ json, root, dir }) {
       const market = json('plugins/claude/.claude-plugin/marketplace.json');
       assert.equal(path.resolve(root, 'plugins/claude', market.plugins[0].source), dir);
+      const { name } = json('plugins/claude/slack-sidebar/.claude-plugin/plugin.json');
+      const [server] = Object.keys(json('plugins/claude/slack-sidebar/.mcp.json'));
+      assert.equal(TOOL_PREFIX, `mcp__plugin_${name}_${server}__`);
     },
     // The native pane imports the panel client shared with the React panel.
     copies: [['src/client/panel-client.ts', 'client/panel-client.ts'], ['src/client/protocol.d.ts', 'client/protocol.d.ts']],
@@ -127,7 +137,7 @@ export const claudeCodeAdapter = {
       label: 'Claude 权限模式',
       default: 'dontAsk',
       values: [
-        { value: 'dontAsk', label: 'dontAsk（无头安全拒绝需审批项，推荐）' },
+        { value: 'dontAsk', label: 'dontAsk（只放行读写 Slack 消息，拒绝其他需审批项，推荐）' },
         { value: 'acceptEdits', label: 'acceptEdits（自动放行文件编辑）' },
         { value: 'plan', label: 'plan（只读规划模式）' },
         { value: 'default', label: 'default' },
@@ -156,10 +166,18 @@ export const claudeCodeAdapter = {
     if (sessionId) {
       args.push('--resume', sessionId);
     }
-    args.push('--permission-mode', target.permissionMode || 'dontAsk');
-    if (Array.isArray(target.allowedTools) && target.allowedTools.length > 0) {
-      args.push('--allowedTools', ...target.allowedTools);
-    }
+    const permissionMode = target.permissionMode || 'dontAsk';
+    args.push('--permission-mode', permissionMode);
+    // Nobody can click in `claude -p`: it refuses every tool that would ask, so
+    // a wakeup could neither read Slack nor answer. Let it read messages and
+    // files, and post text and files. A deny rule of the person's still wins,
+    // and plan mode stays read-only.
+    const allowedTools = new Set([
+      ...(Array.isArray(target.allowedTools) ? target.allowedTools : []),
+      ...READ_TOOLS,
+      ...(permissionMode === 'plan' ? [] : [SEND_TOOL]),
+    ]);
+    args.push('--allowedTools', ...allowedTools);
     if (target.model) {
       args.push('--model', target.model);
     }

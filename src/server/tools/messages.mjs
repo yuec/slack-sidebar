@@ -1,8 +1,15 @@
 // Messages: reading, searching, threads, sending and deleting.
 import { z } from 'zod';
+import { howToGrant } from '../../shared/bot-scopes.mjs';
 import { loadConfig } from '../../shared/config.mjs';
 import { getJoinedChannel, listJoinedChannels } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
+import {
+  decodePanelFiles,
+  MAX_OUTGOING_BYTES,
+  MAX_OUTGOING_FILES,
+  readOutgoingFiles,
+} from '../../shared/outgoing-files.mjs';
 import {
   deleteMessageAsIdentity,
   formatQuotedText,
@@ -21,6 +28,11 @@ import {
   resolveIdentityChannel,
   resolveModelIdentity,
 } from '../state.mjs';
+
+// Sending files needs a permission that an identity authorized earlier lacks.
+function lacksFileScope(files, err) {
+  return files.length > 0 && ['missing_scope', 'not_allowed_token_type'].includes(err?.slackError || '');
+}
 
 registerTool(
   'slack_get_active_context',
@@ -274,11 +286,16 @@ registerTool(
   {
     title: 'Send Slack Message',
     description:
-      'Send a message or thread reply as the specified Slack identity (Bot or human user). Plain @name/@alias/@here/@channel mentions automatically resolve to real Slack mentions.',
+      `Send a message or thread reply as the specified Slack identity (Bot or human user), with text, local files or both. Plain @name/@alias/@here/@channel mentions automatically resolve to real Slack mentions. Everyone in the channel can open an attached file, so attach only files the user asked to send. At most ${MAX_OUTGOING_FILES} files, ${MAX_OUTGOING_BYTES / 1024 / 1024} MB together. Files that hold credentials are refused.`,
     inputSchema: {
       identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
       channelId: z.string().describe('Target Slack channel or DM ID.'),
-      text: z.string().min(1).describe('Message text to send.'),
+      text: z.string().optional().describe('Message text to send. Optional when files are attached.'),
+      filePaths: z
+        .array(z.string())
+        .max(MAX_OUTGOING_FILES)
+        .optional()
+        .describe('Absolute paths of local files to attach to the message.'),
       threadTs: z.string().optional().describe('Optional thread parent ts to reply inside a thread.'),
       quoteTs: z
         .string()
@@ -295,29 +312,44 @@ registerTool(
     }
     const ident = resolved.identity;
 
-    let finalText = args.text;
+    const files = readOutgoingFiles(args.filePaths);
+    let finalText = args.text || '';
     if (args.quoteTs) {
       const quotedMsg = db.getMessage(args.channelId, args.quoteTs);
       if (quotedMsg) {
-        finalText = formatQuotedText(quotedMsg, args.text);
+        finalText = formatQuotedText(quotedMsg, finalText);
       }
     }
 
-    const sent = await postMessageAsIdentity(db, cfg, ident, {
-      channelId: args.channelId,
-      text: finalText,
-      threadTs: args.threadTs || null,
-      source: 'agent_sent',
-    });
+    let sent;
+    try {
+      sent = await postMessageAsIdentity(db, cfg, ident, {
+        channelId: args.channelId,
+        text: finalText,
+        threadTs: args.threadTs || null,
+        files,
+        source: 'agent_sent',
+      });
+    } catch (err) {
+      if (!lacksFileScope(files, err)) throw err;
+      const text = `身份「${ident.name}」还没有 files:write 权限，附件和文字都没有发出。${howToGrant(ident)}`;
+      return { isError: true, content: [{ type: 'text', text }] };
+    }
 
+    const where = `${args.channelId}${args.threadTs ? ` (thread ${args.threadTs})` : ''}`;
+    const attached = files.length > 0 ? ` with ${files.map((f) => f.name).join(', ')}` : '';
     return {
       content: [
         {
           type: 'text',
-          text: `Sent message as ${ident.id} (@${ident.name}) to ${args.channelId}${args.threadTs ? ` (thread ${args.threadTs})` : ''} at ts=${sent.ts}.`,
+          text: sent
+            ? `Sent message as ${ident.id} (@${ident.name}) to ${where}${attached} at ts=${sent.ts}.`
+            : `Slack accepted the message as ${ident.id} (@${ident.name}) to ${where}${attached} and is still processing the files. It will appear shortly. Do not send it again.`,
         },
       ],
-      structuredContent: { identityId: ident.id, message: sent },
+      // Claude Code shows the model structuredContent in place of the text, so a
+      // message still on its way carries none: the text says not to send it again.
+      ...(sent ? { structuredContent: { identityId: ident.id, message: sent } } : {}),
     };
   }
 );
@@ -351,7 +383,9 @@ registerTool(
       content: [
         {
           type: 'text',
-          text: `Recalled message ${args.ts} in ${args.channelId} as ${ident.id} (localDeleted=${result.deleted}).`,
+          text:
+            `Recalled message ${args.ts} in ${args.channelId} as ${ident.id} (localDeleted=${result.deleted}).` +
+            (result.filesKept.length > 0 ? ` Still stored in Slack: ${result.filesKept.join(', ')}.` : ''),
         },
       ],
       structuredContent: { identityId: ident.id, ...result },
@@ -424,8 +458,13 @@ registerTool(
       paneId: z.string().optional(),
       identityId: z.string(),
       channelId: z.string(),
-      text: z.string().min(1),
+      text: z.string(),
       threadTs: z.string().nullable().optional(),
+      // Files the person picked: their bytes in base64.
+      files: z
+        .array(z.object({ name: z.string(), data: z.string() }))
+        .max(MAX_OUTGOING_FILES)
+        .optional(),
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -440,14 +479,22 @@ registerTool(
     }
     const ident = resolved.identity;
 
-    const sent = await postMessageAsIdentity(db, cfg, ident, {
-      channelId: args.channelId,
-      text: args.text,
-      threadTs: args.threadTs || null,
-      source: 'ui_sent',
-    });
+    const files = decodePanelFiles(args.files);
+    let sent;
+    try {
+      sent = await postMessageAsIdentity(db, cfg, ident, {
+        channelId: args.channelId,
+        text: args.text,
+        threadTs: args.threadTs || null,
+        files,
+        source: 'ui_sent',
+      });
+    } catch (err) {
+      if (!lacksFileScope(files, err)) throw err;
+      return { content: [{ type: 'text', text: 'missing_scope' }], structuredContent: { missingScope: true } };
+    }
     return {
-      content: [{ type: 'text', text: `sent:${sent.ts}` }],
+      content: [{ type: 'text', text: sent ? `sent:${sent.ts}` : 'sent: pending' }],
       structuredContent: {
         sent,
         messages: db.listMessages(args.channelId, { limit: 60 }),
@@ -493,6 +540,7 @@ registerTool(
     return {
       content: [{ type: 'text', text: `deleted:${args.ts}` }],
       structuredContent: {
+        filesKept: result.filesKept,
         messages: db.listMessages(args.channelId, { limit: 60 }),
         threadMessages:
           args.threadTs && args.threadTs !== args.ts

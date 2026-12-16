@@ -18,7 +18,7 @@ export async function slackCall(
   method,
   token,
   params = {},
-  { httpMethod = 'GET', retries = 2, timeoutMs = 10000 } = {}
+  { httpMethod = 'GET', form = false, retries = 2, timeoutMs = 10000, onHeaders = null } = {}
 ) {
   if (!token) {
     throw new Error(`Missing Slack token for ${method}`);
@@ -44,6 +44,9 @@ export async function slackCall(
       }
       const encoded = qs.toString();
       if (encoded) url += `?${encoded}`;
+    } else if (form) {
+      // A few methods read no JSON body.
+      init.body = new URLSearchParams(params);
     } else {
       headers['Content-Type'] = 'application/json; charset=utf-8';
       init.body = JSON.stringify(params);
@@ -77,6 +80,7 @@ export async function slackCall(
       err.slackData = data;
       throw err;
     }
+    onHeaders?.(res.headers);
     return data;
   }
 
@@ -123,17 +127,20 @@ async function runWithIdentityToken(db, identity, fn) {
   }
 }
 
-async function authTest(token) {
-  if (!token) return null;
-  return slackCall('auth.test', token, {}, { httpMethod: 'POST' });
-}
-
 export async function verifyIdentityToken(accessToken) {
   const token = String(accessToken || '').trim();
   if (!token) {
     throw new Error('Slack Token 不能为空');
   }
-  const res = await authTest(token);
+  // Every Slack answer names the scopes its token holds in this header.
+  let scopes = null;
+  const res = await slackCall('auth.test', token, {}, {
+    httpMethod: 'POST',
+    onHeaders: (headers) => {
+      const granted = headers.get('x-oauth-scopes');
+      if (granted) scopes = granted.split(',').map((s) => s.trim()).filter(Boolean);
+    },
+  });
   if (!res || !res.user_id) {
     throw new Error('Slack auth.test 未返回有效的 user_id');
   }
@@ -143,6 +150,8 @@ export async function verifyIdentityToken(accessToken) {
     userName: String(res.user || '').trim(),
     teamId: String(res.team_id || '').trim(),
     teamName: String(res.team || '').trim(),
+    // null when Slack did not say.
+    scopes,
   };
 }
 
@@ -904,15 +913,106 @@ export function formatOutgoingMentions(text, users = []) {
   return { slackText: slackOut, displayText: displayOut, resolvedCount };
 }
 
+// Where a file was shared: one { channelId, ts } per message that carries it.
+function fileShares(file) {
+  return [file?.shares?.public, file?.shares?.private].flatMap((byChannel) =>
+    Object.entries(byChannel || {}).flatMap(([channelId, list]) =>
+      (Array.isArray(list) ? list : []).map((share) => ({ channelId, ts: String(share?.ts || '') }))
+    )
+  );
+}
+
+const UPLOAD_TIMEOUT_MS = 120000;
+
+// Why Slack does not take a file, in words.
+const UPLOAD_ERRORS = {
+  file_uploads_disabled: '这个工作区关闭了上传文件。',
+  file_uploads_except_images_disabled: '这个工作区只允许上传图片。',
+  file_type_not_allowed: '这个工作区不允许上传这种类型的文件。',
+  blocked_file_type: '这个工作区不允许上传这种类型的文件。',
+  file_upload_size_restricted: '文件超过了这个工作区的大小限制。',
+  storage_limit_reached: '这个工作区的文件空间已满。',
+  file_upload_quota_exceeded: '这个账号本月的上传额度已用完。',
+  slack_connect_blocked_file_type: '与外部组织共享的频道不接收这种类型的文件。',
+  slack_connect_file_upload_sharing_blocked: '与外部组织共享的频道不允许上传文件。',
+  posting_to_channel_denied: '这个身份不能在这个频道发消息。',
+  not_in_channel: '这个身份还没有加入这个频道。',
+};
+
+// Slack takes a file in three steps: an address to upload to, the bytes, and one
+// call that shares every file in a single message. Nothing shows up in the
+// channel before the last step, so a file that fails leaves no half message.
+async function shareFiles(token, identity, { channelId, text, threadTs, files }) {
+  let uploaded;
+  try {
+    uploaded = await Promise.all(
+      files.map(async ({ name, bytes }) => {
+        const slot = await slackCall(
+          'files.getUploadURLExternal',
+          token,
+          { filename: name, length: bytes.length },
+          { httpMethod: 'POST', form: true }
+        );
+        const res = await fetch(slot.upload_url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: bytes,
+          signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`上传「${name}」失败：HTTP ${res.status}`);
+        return { id: String(slot.file_id), title: name };
+      })
+    );
+    const share = { files: uploaded, channel_id: channelId };
+    if (text) share.initial_comment = text;
+    if (threadTs) share.thread_ts = threadTs;
+    await slackCall('files.completeUploadExternal', token, share, { httpMethod: 'POST', timeoutMs: 30000 });
+  } catch (err) {
+    if (UPLOAD_ERRORS[err?.slackError]) err.message = `附件没有发出：${UPLOAD_ERRORS[err.slackError]}`;
+    throw err;
+  }
+  return findSharedMessage(token, identity, { channelId, text, threadTs, uploaded });
+}
+
+// Slack answers before it posted the message: files.info names the message once
+// it is there. Answers null when Slack takes longer, or the identity may not
+// read files; the next sync brings the message then.
+async function findSharedMessage(token, identity, { channelId, text, threadTs, uploaded }) {
+  const readFile = (id) => slackCall('files.info', token, { file: id }, { retries: 0 }).then((res) => res.file);
+  for (const waitMs of [0, 500, 1000, 1500, 2000, 3000]) {
+    if (waitMs) await sleep(waitMs);
+    let first;
+    try {
+      first = await readFile(uploaded[0].id);
+    } catch (err) {
+      if (err?.slackError === 'missing_scope') return null;
+      continue;
+    }
+    const share = fileShares(first).find((s) => s.channelId === channelId && s.ts);
+    if (!share) continue;
+    const rest = await Promise.all(
+      uploaded.slice(1).map(({ id, title }) => readFile(id).catch(() => ({ id, name: title })))
+    );
+    const message = { type: 'message', ts: share.ts, user: first.user || identity.userId, text, files: [first, ...rest] };
+    if (identity.botId) message.bot_id = identity.botId;
+    if (threadTs) message.thread_ts = threadTs;
+    return { ts: share.ts, message };
+  }
+  return null;
+}
+
+// Sends text, files ({ name, bytes }) or both as one message, and caches it.
+// Answers the cached row, or null when Slack took the files but has not posted
+// their message yet.
 export async function postMessageAsIdentity(
   db,
   cfg,
   identity,
-  { channelId, text, threadTs = null, source = 'agent_sent' } = {}
+  { channelId, text, threadTs = null, files = [], source = 'agent_sent' } = {}
 ) {
   const cleanText = String(text || '').trim();
   if (!channelId) throw new Error('channelId is required');
-  if (!cleanText) throw new Error('Message text cannot be empty');
+  if (!cleanText && files.length === 0) throw new Error('Message text cannot be empty');
 
   let users = buildKnownMentionUsers(db, cfg);
   if (users.length === 0 && /@[^\s]/.test(cleanText)) {
@@ -922,15 +1022,20 @@ export async function postMessageAsIdentity(
   const { slackText, displayText } = formatOutgoingMentions(cleanText, users);
 
   return runWithIdentityToken(db, identity, async (token, activeIdentity) => {
-    const payload = {
-      channel: channelId,
-      text: slackText,
-    };
-    if (threadTs) {
-      payload.thread_ts = threadTs;
+    let res;
+    if (files.length > 0) {
+      res = await shareFiles(token, activeIdentity, { channelId, text: slackText, threadTs, files });
+      if (!res) return null;
+    } else {
+      const payload = {
+        channel: channelId,
+        text: slackText,
+      };
+      if (threadTs) {
+        payload.thread_ts = threadTs;
+      }
+      res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
     }
-
-    const res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
     const ts = String(res.ts || (Date.now() / 1000).toFixed(6));
     const msgObj = res.message || {};
     const userId = msgObj.user || activeIdentity.userId || msgObj.bot_id || activeIdentity.botId || 'self';
@@ -951,7 +1056,7 @@ export async function postMessageAsIdentity(
       thread_ts: threadTs || null,
       user_id: userId,
       user_name: resolvedName,
-      text: displayText,
+      text: displayText || formatMessageText(msgObj),
       reply_count: 0,
       reactions: [],
       source,
@@ -986,6 +1091,27 @@ export function formatQuotedText(quoteMsg, replyText) {
     : `> *${author}*：\n${quotedLines.join('\n')}`;
 }
 
+// A recalled message leaves its files behind in Slack. Deletes the ones the
+// plugin uploaded with it, unless someone shared them elsewhere since, and
+// answers the names of those that are still there.
+async function deleteUploads(token, message, channelId) {
+  if (!['agent_sent', 'ui_sent'].includes(message?.source)) return [];
+  const kept = await Promise.all(
+    (message.files || []).map(async ({ id, name }) => {
+      try {
+        const { file } = await slackCall('files.info', token, { file: id }, { retries: 0 });
+        const elsewhere = fileShares(file).some((s) => s.channelId !== channelId || s.ts !== message.ts);
+        if (elsewhere || file?.has_more_shares) return name;
+        await slackCall('files.delete', token, { file: id }, { httpMethod: 'POST', retries: 1 });
+        return '';
+      } catch (err) {
+        return ['file_not_found', 'file_deleted'].includes(err?.slackError) ? '' : name;
+      }
+    })
+  );
+  return kept.filter(Boolean);
+}
+
 export async function deleteMessageAsIdentity(db, cfg, identity, { channelId, ts } = {}) {
   const cleanChannel = String(channelId || '').trim();
   const cleanTs = String(ts || '').trim();
@@ -1009,8 +1135,9 @@ export async function deleteMessageAsIdentity(db, cfg, identity, { channelId, ts
       }
     }
 
+    const filesKept = await deleteUploads(token, db.getMessage(cleanChannel, cleanTs), cleanChannel);
     const res = db.deleteMessage(cleanChannel, cleanTs);
-    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
+    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res, filesKept };
   });
 }
 

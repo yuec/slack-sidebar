@@ -1,6 +1,7 @@
 // Files attached to Slack messages: the model reads one by ID, a panel shows
 // its thumbnail. Both need the identity's files:read scope.
 import { z } from 'zod';
+import { howToGrant } from '../../shared/bot-scopes.mjs';
 import { getIdentityById, loadConfig } from '../../shared/config.mjs';
 import { getDb } from '../../shared/db.mjs';
 import { fetchSlackFileAsIdentity } from '../../shared/slack-api.mjs';
@@ -23,14 +24,9 @@ import { resolveModelIdentity } from '../state.mjs';
 
 const FILE_ID = /^F[A-Z0-9]{4,}$/;
 
-// A human account, or a Bot the factory created, authorizes again from the
-// panel. A Bot pasted as xoxb- gets the scope in its own app settings.
 function missingScopeText(identity, cached) {
   const where = cached?.permalink ? `用户也可以在 Slack 里打开：${cached.permalink}` : '';
-  const fix = identity.kind === 'user' || (identity.clientId && identity.clientSecret)
-    ? `请用户在 Slack 侧栏重新授权身份「${identity.name}」，授权后就能读取附件。`
-    : `身份「${identity.name}」是粘贴 xoxb- Token 接入的 Bot：请在它的 Slack 应用后台 OAuth & Permissions 加上 files:read，重新安装后在侧栏设置里粘贴新 Token。`;
-  return [`身份「${identity.name}」还没有 files:read 权限，读不了附件内容。`, fix, where].filter(Boolean).join('\n');
+  return [`身份「${identity.name}」还没有 files:read 权限，读不了附件内容。`, howToGrant(identity), where].filter(Boolean).join('\n');
 }
 
 function isScopeError(err) {
@@ -89,13 +85,13 @@ registerTool(
     if (meta.permalink) lines.push(`permalink: ${meta.permalink}`);
     if (meta.unavailable) {
       lines.push(`Slack does not serve this file's content (${meta.unavailable}).`);
-      return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { identityId: ident.id, file: meta } };
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
     }
     if (got.tooLarge || !got.bytes) {
       lines.push(got.tooLarge
         ? `The file is over ${MAX_FILE_BYTES / 1024 / 1024} MB and was not downloaded. Ask the user to open it in Slack.`
         : 'Slack returned no download link for this file.');
-      return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { identityId: ident.id, file: meta } };
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
     }
 
     const filePath = got.saved ? localFilePath(ident.id, meta) : saveLocalFile(localFilePath(ident.id, meta), got.bytes);
@@ -125,10 +121,9 @@ registerTool(
     } else {
       lines.push('This file is not shown inline. Open the saved file with your own file tools.');
     }
-    return {
-      content: [{ type: 'text', text: lines.join('\n') }, ...content],
-      structuredContent: { identityId: ident.id, file: meta, path: filePath },
-    };
+    // No structuredContent: Claude Code gives the model that in place of the text
+    // blocks, and the file's own text would be lost.
+    return { content: [{ type: 'text', text: lines.join('\n') }, ...content] };
   }
 );
 

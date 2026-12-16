@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Copy, LogOut } from 'lucide-react';
+import { GRANT_LABEL, type GrantAccess } from '@/components/BotScopeNotice';
 import { Button } from '@/components/ui/button';
 import { displayChannelTitle } from '@/lib/utils';
 import type { SafeIdentity, SlackChannel } from '@/types';
@@ -10,9 +11,8 @@ interface LeaveChannelBarProps {
   channel: SlackChannel;
   identity: SafeIdentity;
   onLeave: (channel: SlackChannel) => Promise<LeaveChannelResult>;
-  // Authorizes the identity again; null when the panel cannot, as for a Bot
-  // added by pasting its token.
-  onReauth: (() => void) | null;
+  // How the Bot gets the scopes that leaving needs.
+  grant: GrantAccess | null;
   onCopy: (text: string, msg: string) => void;
   onClose: () => void;
 }
@@ -24,7 +24,7 @@ export function LeaveChannelBar({
   channel,
   identity,
   onLeave,
-  onReauth,
+  grant,
   onCopy,
   onClose,
 }: LeaveChannelBarProps) {
@@ -63,28 +63,27 @@ export function LeaveChannelBar({
       </>
     );
   } else if (result?.missingScope) {
-    body = onReauth
-      ? '退出频道需要新的权限。重新授权一次，再点退出。'
-      : '这个 Bot 没有退出频道的权限。在它的 Slack App 后台 OAuth & Permissions 加上 channels:manage 和 groups:write，重新安装后在设置里换上新 Token。';
-    actions = onReauth ? (
+    body =
+      grant?.kind === 'scopes'
+        ? '这个 Bot 还没有退出频道的权限。补上权限，再点退出。'
+        : '退出频道需要新的权限。重新授权一次，再点退出。';
+    actions = (
       <>
-        <Button
-          size="xs"
-          onClick={() => {
-            onReauth();
-            onClose();
-          }}
-        >
-          重新授权
-        </Button>
+        {grant ? (
+          <Button
+            size="xs"
+            onClick={() => {
+              grant.run();
+              onClose();
+            }}
+          >
+            {GRANT_LABEL[grant.kind]}
+          </Button>
+        ) : null}
         <Button size="xs" variant="ghost" onClick={onClose}>
           取消
         </Button>
       </>
-    ) : (
-      <Button size="xs" variant="ghost" onClick={onClose}>
-        关闭
-      </Button>
     );
   } else {
     body = result?.error ? (

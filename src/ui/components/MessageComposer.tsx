@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Quote, X } from 'lucide-react';
+import { ArrowUp, FileText, Image as ImageIcon, Paperclip, Quote, X } from 'lucide-react';
+import { FileGrantHint, formatSize } from '@/components/MessageAttachments';
 import {
   Attachment,
   AttachmentAction,
@@ -18,6 +19,7 @@ import {
 } from '@/components/ui/input-group';
 import { avatarColor, avatarInitials, cn, quotePreviewSnippet, scrollChildIntoNearest } from '@/lib/utils';
 import type { QuoteItem, SelfIdentity, SlackUser } from '@/types';
+import { MAX_PANEL_BYTES, MAX_PANEL_FILES } from '../../client/panel-client';
 
 interface MentionCandidate {
   id: string;
@@ -34,6 +36,18 @@ interface MentionMatch {
   query: string;
 }
 
+// missingScope: Slack sent nothing, because the identity may not upload files.
+export type SendResult = { missingScope?: boolean };
+
+// The files a paste carries. A picture copied from a document comes along with
+// its text, and then the text is what the person wants. A file copied in Finder
+// brings only its own name as text.
+function pastedFiles(data: DataTransfer): File[] {
+  const files = Array.from(data.files);
+  const lines = data.getData('text/plain').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.every((line) => files.some((f) => f.name === line)) ? files : [];
+}
+
 interface MessageComposerProps {
   mode: 'main' | 'thread';
   users: SlackUser[];
@@ -43,7 +57,7 @@ interface MessageComposerProps {
   focusSignal: number;
   disabled?: boolean;
   onClearQuote: () => void;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, files: File[]) => Promise<SendResult>;
 }
 
 export function MessageComposer({
@@ -64,13 +78,20 @@ export function MessageComposer({
   const quoteClearBtnId = isThread ? 'btn-thread-quote-clear' : 'btn-composer-quote-clear';
   const inputId = isThread ? 'thread-input' : 'composer-input';
   const sendBtnId = isThread ? 'btn-thread-send' : 'btn-send';
+  const attachBtnId = isThread ? 'btn-thread-attach' : 'btn-attach';
+  const filesId = isThread ? 'thread-files' : 'composer-files';
 
   const [text, setText] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  // Why a file was not added, or what its sending needs.
+  const [fileNote, setFileNote] = useState('');
+  const [needsScope, setNeedsScope] = useState(false);
   const [sending, setSending] = useState(false);
   const [mentionMatch, setMentionMatch] = useState<MentionMatch | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
   const lastCompositionEndAtRef = useRef(0);
@@ -204,12 +225,38 @@ export function MessageComposer({
     });
   }
 
+  function addFiles(added: File[]) {
+    if (added.length === 0 || sending) return;
+    const usable = added.filter((f) => f.size > 0);
+    const next = [...files, ...usable];
+    if (next.length > MAX_PANEL_FILES) {
+      setFileNote(`一条消息最多带 ${MAX_PANEL_FILES} 个附件。`);
+      return;
+    }
+    if (next.reduce((sum, f) => sum + f.size, 0) > MAX_PANEL_BYTES) {
+      setFileNote(`附件合计不能超过 ${MAX_PANEL_BYTES / 1024 / 1024} MB。更大的文件可以让 AI 发送。`);
+      return;
+    }
+    setFiles(next);
+    setFileNote(usable.length < added.length ? '空文件和文件夹不能发送。' : '');
+  }
+
+  function removeFile(index: number) {
+    setFiles(files.filter((_, i) => i !== index));
+    setFileNote('');
+    if (files.length === 1) setNeedsScope(false);
+  }
+
+  const canSend = Boolean(text.trim() || files.length > 0) && !sending && !disabled;
+
   async function submitMessage() {
     const trimmed = text.trim();
-    if (!trimmed || sending || disabled) return;
+    if (!canSend) return;
 
     const prevText = text;
     setText('');
+    setFileNote('');
+    setNeedsScope(false);
     setMentionMatch(null);
     setSending(true);
     requestAnimationFrame(() => {
@@ -219,13 +266,24 @@ export function MessageComposer({
     });
 
     try {
-      await onSend(trimmed);
+      const { missingScope } = await onSend(trimmed, files);
+      if (missingScope) {
+        setNeedsScope(true);
+        restoreText(prevText);
+      } else {
+        setFiles([]);
+      }
     } catch {
-      setText(prevText);
-      requestAnimationFrame(() => resizeTextarea(textareaRef.current));
+      restoreText(prevText);
     } finally {
       setSending(false);
     }
+  }
+
+  // Brings back what did not go out. The files are still there.
+  function restoreText(prevText: string) {
+    setText(prevText);
+    requestAnimationFrame(() => resizeTextarea(textareaRef.current));
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -323,6 +381,17 @@ export function MessageComposer({
         </div>
       ) : null}
 
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          addFiles(Array.from(e.target.files || []));
+          // The same file can be picked again after it was removed.
+          e.target.value = '';
+        }}
+      />
       <InputGroup className="rounded-xl bg-background">
         {quote ? (
           <InputGroupAddon align="block-start" className="w-full px-2.5 pt-2 pb-1">
@@ -345,10 +414,61 @@ export function MessageComposer({
                   title="取消引用"
                   aria-label="取消引用"
                 >
-                  <X />
+                  <X className="h-3 w-3" />
                 </AttachmentAction>
               </AttachmentActions>
             </Attachment>
+          </InputGroupAddon>
+        ) : null}
+
+        {files.length > 0 || fileNote ? (
+          <InputGroupAddon align="block-start" className="w-full flex-col items-stretch gap-1.5 px-2.5 pt-2 pb-1">
+            {files.length > 0 ? (
+              <div id={filesId} className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                {files.map((file, index) => (
+                  <Attachment
+                    key={`${file.name}-${file.size}-${file.lastModified}-${index}`}
+                    size="xs"
+                    state={sending ? 'uploading' : 'done'}
+                    className="max-w-[200px] bg-secondary/55"
+                  >
+                    <AttachmentMedia variant="icon">
+                      {file.type.startsWith('image/') ? (
+                        <ImageIcon className="text-muted-foreground" />
+                      ) : (
+                        <FileText className="text-muted-foreground" />
+                      )}
+                    </AttachmentMedia>
+                    <AttachmentContent>
+                      <AttachmentTitle className="text-[11px] font-medium" title={file.name}>
+                        {file.name}
+                      </AttachmentTitle>
+                      <AttachmentDescription className="text-[11px]">
+                        {sending ? '正在上传' : formatSize(file.size)}
+                      </AttachmentDescription>
+                    </AttachmentContent>
+                    {sending ? null : (
+                      <AttachmentActions>
+                        <AttachmentAction
+                          onClick={() => removeFile(index)}
+                          title={`移除 ${file.name}`}
+                          aria-label={`移除 ${file.name}`}
+                        >
+                          <X className="h-3 w-3" />
+                        </AttachmentAction>
+                      </AttachmentActions>
+                    )}
+                  </Attachment>
+                ))}
+              </div>
+            ) : null}
+            {fileNote ? <div className="text-left text-[11px] text-destructive">{fileNote}</div> : null}
+            {needsScope ? (
+              <FileGrantHint
+                reauthText="发送附件需要新的权限。重新授权一次，再点发送。"
+                scopesText="这个 Bot 还没有发送附件的权限。补上权限，再点发送。"
+              />
+            ) : null}
           </InputGroupAddon>
         ) : null}
 
@@ -385,6 +505,12 @@ export function MessageComposer({
             }
           }}
           onKeyDown={handleKeyDown}
+          onPaste={(e) => {
+            const pasted = pastedFiles(e.clipboardData);
+            if (pasted.length === 0) return;
+            e.preventDefault();
+            addFiles(pasted);
+          }}
           onBlur={() => {
             window.setTimeout(() => setMentionMatch(null), 120);
           }}
@@ -394,14 +520,26 @@ export function MessageComposer({
           align="block-end"
           className="justify-between border-t border-border/60 px-2.5 py-1.5"
         >
-          <InputGroupText className="text-[11px]">
-            {isThread ? 'Enter 回复 / Shift+Enter 换行' : 'Enter 发送 / Shift+Enter 换行'}
-          </InputGroupText>
+          <div className="flex min-w-0 items-center gap-1">
+            <InputGroupButton
+              id={attachBtnId}
+              size="icon-xs"
+              disabled={sending || disabled}
+              title="添加附件，也可以直接粘贴图片"
+              aria-label="添加附件"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip className="h-3.5 w-3.5 text-muted-foreground" />
+            </InputGroupButton>
+            <InputGroupText className="min-w-0 truncate text-[11px]">
+              {isThread ? 'Enter 回复 / Shift+Enter 换行' : 'Enter 发送 / Shift+Enter 换行'}
+            </InputGroupText>
+          </div>
           <InputGroupButton
             id={sendBtnId}
             variant="default"
             size="xs"
-            disabled={!text.trim() || sending || disabled}
+            disabled={!canSend}
             onClick={() => {
               setMentionMatch(null);
               void submitMessage();

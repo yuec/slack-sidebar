@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, ArrowLeftRight, AtSign, ChevronRight, Copy, Hash, Lock, RefreshCw, Settings, Users } from 'lucide-react';
+import { BotScopeNotice, type BotScopeActions } from '@/components/BotScopeNotice';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -34,6 +35,7 @@ interface WaitChannelViewProps {
   onCopyInvite: (text: string) => void;
   onSwitchIdentity: () => Promise<void>;
   onOpenSettings: () => void;
+  scopeActions: BotScopeActions;
 }
 
 function SectionTitle({ children }: { children: ReactNode }) {
@@ -69,6 +71,7 @@ export function WaitChannelView({
   onCopyInvite,
   onSwitchIdentity,
   onOpenSettings,
+  scopeActions,
 }: WaitChannelViewProps) {
   const handleOrName = identity.handle || identity.name || identity.id;
   const inviteCmd = `/invite @${handleOrName}`;
@@ -290,6 +293,8 @@ export function WaitChannelView({
               </div>
             </div>
           ) : null}
+
+          {identity.scopeGap ? <BotScopeNotice gap={identity.scopeGap} {...scopeActions} /> : null}
 
           {hasJoined ? renderJoinedList() : null}
 

@@ -1,7 +1,6 @@
 // The files of a Slack message: a thumbnail for each image, a chip for the
 // rest. Thumbnails come from app_get_file_preview, which needs the files:read
-// scope; an identity authorized before that scope existed sees a prompt to
-// authorize again, here and nowhere else.
+// scope; an identity authorized before that scope existed sees how to get it.
 //
 // A host's content security policy may refuse image addresses, data: and blob:
 // included: ChatGPT's panel showed none of the thumbnails its server had sent.
@@ -9,6 +8,7 @@
 // image policy governs.
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { FileText, ImageOff, KeyRound } from 'lucide-react';
+import { GRANT_LABEL, type GrantAccess } from '@/components/BotScopeNotice';
 import { cn } from '@/lib/utils';
 import type { SlackFile } from '@/types';
 
@@ -20,12 +20,33 @@ export type FilePreviewResult =
 export interface AttachmentsApi {
   loadPreview: (fileId: string) => Promise<FilePreviewResult>;
   openLink: (href: string) => void;
-  // Absent when the bound identity cannot be authorized again from the panel.
-  reauth: (() => void) | null;
+  // How the bound identity gets files:read; null when none is bound.
+  grant: GrantAccess | null;
 }
 
 const AttachmentsContext = createContext<AttachmentsApi | null>(null);
 export const AttachmentsProvider = AttachmentsContext.Provider;
+
+// Says that the bound identity lacks a permission for files, with the button
+// that gets it. The words differ for a Bot that authorizes through its app.
+export function FileGrantHint({ reauthText, scopesText }: { reauthText: string; scopesText: string }) {
+  const grant = useContext(AttachmentsContext)?.grant;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+      <KeyRound className="h-3 w-3" />
+      <span>{grant?.kind === 'scopes' ? scopesText : reauthText}</span>
+      {grant ? (
+        <button
+          type="button"
+          onClick={grant.run}
+          className="cursor-pointer font-medium text-[var(--slack-link)] hover:underline"
+        >
+          {GRANT_LABEL[grant.kind]}
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 // The text Slack's cache gives a message that has files and no words.
 const FILE_PLACEHOLDER = /^(\s*\[File: [^\]]*\])+\s*$/;
@@ -34,7 +55,7 @@ export function isFilePlaceholderText(text: string | undefined, files: SlackFile
   return Boolean(files?.length) && FILE_PLACEHOLDER.test(String(text || ''));
 }
 
-function formatSize(bytes: number) {
+export function formatSize(bytes: number) {
   if (!bytes) return '';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
@@ -136,11 +157,12 @@ function paintCover(canvas: HTMLCanvasElement, bitmap: ImageBitmap, width: numbe
 function ImageThumb({
   file,
   api,
-  onMissingScope,
+  onScope,
 }: {
   file: SlackFile;
   api: AttachmentsApi;
-  onMissingScope: () => void;
+  // Whether the token may read files, once an answer says so.
+  onScope: (isMissing: boolean) => void;
 }) {
   const [ref, visible] = useVisible<HTMLButtonElement>();
   // canvas: painted from the bytes. img: a browser without createImageBitmap.
@@ -159,10 +181,11 @@ function ImageThumb({
       .then(async (res) => {
         if (cancelled) return;
         if (res.status !== 'ok') {
-          if (res.status === 'missing_scope') onMissingScope();
+          if (res.status === 'missing_scope') onScope(true);
           setState('failed');
           return;
         }
+        onScope(false);
         decoded = await decodePreview(res.mimetype, res.data);
         if (cancelled) return;
         if (decoded) {
@@ -180,7 +203,7 @@ function ImageThumb({
       cancelled = true;
       decoded?.close();
     };
-  }, [api, file.id, onMissingScope, visible]);
+  }, [api, file.id, onScope, visible]);
 
   useEffect(() => {
     if (state !== 'canvas' || !bitmap || !canvasRef.current) return;
@@ -224,7 +247,6 @@ function ImageThumb({
 export function MessageAttachments({ files, className }: { files: SlackFile[]; className?: string }) {
   const api = useContext(AttachmentsContext);
   const [missingScope, setMissingScope] = useState(false);
-  const markMissingScope = useRef(() => setMissingScope(true)).current;
   if (!files.length) return null;
 
   const images = files.filter((f) => f.is_image && !f.unavailable && api);
@@ -235,7 +257,7 @@ export function MessageAttachments({ files, className }: { files: SlackFile[]; c
       {images.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
           {images.map((f) => (
-            <ImageThumb key={f.id} file={f} api={api!} onMissingScope={markMissingScope} />
+            <ImageThumb key={f.id} file={f} api={api!} onScope={setMissingScope} />
           ))}
         </div>
       ) : null}
@@ -247,21 +269,7 @@ export function MessageAttachments({ files, className }: { files: SlackFile[]; c
         </div>
       ) : null}
       {missingScope ? (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-          <KeyRound className="h-3 w-3" />
-          <span>预览附件需要重新授权一次</span>
-          {api?.reauth ? (
-            <button
-              type="button"
-              onClick={() => api.reauth?.()}
-              className="cursor-pointer font-medium text-[var(--slack-link)] hover:underline"
-            >
-              重新授权
-            </button>
-          ) : (
-            <span>（在 Slack 应用中添加 files:read 权限后更新令牌）</span>
-          )}
-        </div>
+        <FileGrantHint reauthText="预览附件需要重新授权一次" scopesText="这个 Bot 还没有读取附件的权限" />
       ) : null}
     </div>
   );

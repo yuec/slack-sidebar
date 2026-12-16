@@ -25,19 +25,22 @@ function extractItemText(item) {
   return '';
 }
 
+function readCodexConfig({ env = process.env, home = os.homedir() } = {}) {
+  const codexHome = env.CODEX_HOME || path.join(home, '.codex');
+  try {
+    return parseToml(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
 // codex exec refuses a folder outside a Git repository unless told to skip
 // that check, even one the person marked trusted in Codex. A thread's folder
 // that Codex trusts (config.toml, [projects."<path>"] trust_level =
 // "trusted") is enough to resume it there.
-export function isTrustedCodexDirectory(dir, { env = process.env, home = os.homedir() } = {}) {
+export function isTrustedCodexDirectory(dir, options) {
   if (!dir) return false;
-  const codexHome = env.CODEX_HOME || path.join(home, '.codex');
-  let projects;
-  try {
-    projects = parseToml(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')).projects || {};
-  } catch {
-    return false;
-  }
+  const projects = readCodexConfig(options).projects || {};
   const names = new Set([path.resolve(dir)]);
   try {
     names.add(fs.realpathSync(dir));
@@ -45,6 +48,23 @@ export function isTrustedCodexDirectory(dir, { env = process.env, home = os.home
     // A folder that is gone is trusted by its name alone.
   }
   return [...names].some((name) => projects[name]?.trust_level === 'trusted');
+}
+
+const PLUGIN_ID = 'slack-sidebar@slack-sidebar-local';
+
+// Nobody can click in `codex exec`: it cancels every approval, so a wakeup
+// could read Slack but never answer. Let this one run post, text and files
+// alike, and leave every other tool to the person's own rules. A rule they
+// saved for this tool themselves wins.
+export function allowSlackPosts({ env = process.env, home } = {}) {
+  const pluginId = env.SLACK_SIDEBAR_PLUGIN_ID || PLUGIN_ID;
+  // `-c` splits its path at dots and takes quotes as part of a name, so the id
+  // has to go in bare. Quoted, Codex accepts the setting and ignores it.
+  if (!/^[\w@-]+$/.test(pluginId)) return [];
+  const saved = readCodexConfig({ env, home }).plugins?.[pluginId]
+    ?.mcp_servers?.['slack-sidebar']?.tools?.slack_send_message?.approval_mode;
+  if (saved) return [];
+  return ['-c', `plugins.${pluginId}.mcp_servers.slack-sidebar.tools.slack_send_message.approval_mode="approve"`];
 }
 
 export const codexAdapter = {
@@ -86,6 +106,7 @@ export const codexAdapter = {
       assert.ok(market.interface.displayName.startsWith(ui.displayName), 'marketplace display name');
       assert.ok(ui.shortDescription.trim() && [...ui.shortDescription].length <= 30);
       assert.equal(mcp.mcpServers[manifest.name].env.SLACK_SIDEBAR_PLUGIN_ID, manifest.name + '@' + market.name);
+      assert.equal(PLUGIN_ID, manifest.name + '@' + market.name);
       return [ui.logo, ui.composerIcon];
     },
   },
@@ -162,6 +183,7 @@ export const codexAdapter = {
       if (skipGitRepoCheck) {
         args.push('--skip-git-repo-check');
       }
+      args.push(...allowSlackPosts());
       if (extraArgs.length > 0) {
         args.push(...extraArgs);
       }
@@ -178,6 +200,7 @@ export const codexAdapter = {
       if (skipGitRepoCheck) {
         args.push('--skip-git-repo-check');
       }
+      args.push(...allowSlackPosts());
       if (extraArgs.length > 0) {
         args.push(...extraArgs);
       }

@@ -17,7 +17,7 @@
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
 | 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 的 `getHostProfile` 取宿主档案。档案声明会话来源、轮询方式、系统浏览器、绑定说明、CLI 位置、投递选项和投递命令 |
 
-MCP Server 通过标准输入输出与宿主通信。当前注册了 16 个模型工具（`open_slack_sidebar` 和 15 个 `slack_*`）以及 30 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
+MCP Server 通过标准输入输出与宿主通信。当前注册了 16 个模型工具（`open_slack_sidebar` 和 15 个 `slack_*`）以及 32 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 
 ### 谁负责轮询
 
@@ -55,7 +55,7 @@ Antigravity 的 MCP 和 Sidecar 都预加载[原生进程生命周期检查](../
 
 [paths.mjs](../src/shared/paths.mjs) 通过 `SLACK_SIDEBAR_HOST` 选择当前宿主。默认目录为 `~/.slack-sidebar/hosts/<host>/`。
 
-- `config.json` 保存身份凭证、投递目标和唤醒规则。[config.mjs](../src/shared/config.mjs) 的 `normalizeConfig` 规范化当前版本的身份、绑定与 App Factory，`getSafeIdentitySummary` 生成供界面和工具使用的身份摘要。
+- `config.json` 保存身份凭证、投递目标和唤醒规则。[config.mjs](../src/shared/config.mjs) 的 `normalizeConfig` 规范化当前版本的身份、绑定、App Factory 与各工作区的管理应用（`appManagers`），`getSafeIdentitySummary` 生成供界面和工具使用的身份摘要。
 - `slack-cache.db` 使用 SQLite WAL 模式。MCP Server 和轮询器通过它共享消息、租约和队列。`kv_state` 记录最近视图、同步序号 `last_sync_seq` 和轮询心跳 `sidecar_heartbeat`。
 - `run/` 存放进程锁等运行文件。设置 `SLACK_SIDEBAR_DATA_DIR` 后，运行文件也会转到指定目录，除非另设 `SLACK_SIDEBAR_RUNTIME_DIR`。
 
@@ -66,7 +66,7 @@ Antigravity 的 MCP 和 Sidecar 都预加载[原生进程生命周期检查](../
 ### 1. 接入身份并打开频道
 
 1. [IdentityOnboarding.tsx](../src/ui/components/IdentityOnboarding.tsx) 分三步：第 1 步授权配置令牌，第 2 步新建或导入身份，第 3 步选频道。App Factory 创建 Bot 走 `app_create_bot_via_factory`，导入 Bot Token 走 `app_add_bot_token`，真人账号走 `app_start_user_oauth`。面板打开时新绑定的身份先进入第 3 步（React 面板的 `pickingChannel`，原生面板的 `screen: 'channels'`），选定频道后才进入消息页。
-2. [oauth.mjs](../src/shared/oauth.mjs) 处理授权和令牌续期。[回调页](./oauth-callback.html) 将浏览器带回本地监听地址。授权完成后，服务端用 `upsertIdentityConfig` 保存身份并同步用户与频道。手动添加 Bot Token 直接验证凭证。
+2. [oauth.mjs](../src/shared/oauth.mjs) 处理授权和令牌续期。[回调页](./oauth-callback.html) 将浏览器带回本地监听地址。授权完成后，服务端用 `upsertIdentityConfig` 保存身份并同步用户与频道。手动添加 Bot Token 直接验证凭证，[bot-scopes.mjs](../src/shared/bot-scopes.mjs) 从 `auth.test` 的 `x-oauth-scopes` 响应头读出它缺的权限。`app_prepare_bot_scopes` 让[管理应用](../src/shared/app-manager.mjs)接管它的 Slack App、加权限并重新安装，第一次返回管理应用的授权页。带 `byHand` 时只加权限，返回 App 自己的页面。`app_check_bot_scopes` 检查新权限是否生效。
 3. `buildUiState` 决定页面阶段。`unbound` 展示身份选择，`wait_channel` 展示[加入频道页](../src/ui/components/WaitChannelView.tsx)，`active` 展示消息。[会话类型规则](../src/shared/conversations.mjs) 限制 Bot 只处理已加入的公开频道和私有频道。真人账号还支持一对一和多人私信。绑定后，`active` 阶段仍可加入公开频道（`app_join_public_channel`）。Bot 可以退出频道（`app_leave_channel`，见 [LeaveChannelBar.tsx](../src/ui/components/LeaveChannelBar.tsx)），真人账号在 Slack 里发送 `/leave` 退出。
 4. [App.tsx](../src/ui/App.tsx) 连接宿主后调用 `app_get_bootstrap`，再定期调用 `app_poll_updates` 续租。可见时每轮等待 2 秒。按对话绑定的面板隐藏时暂停续租，恢复可见时重新读取绑定和视图。其他模式隐藏时每轮等待 3 秒。服务端用 `lastSeq` 判断是否返回完整状态，序号没变时仍可带回待投递通知。
 
@@ -114,8 +114,8 @@ flowchart TD
 | 打开授权页和消息中的网页链接 | [App.tsx](../src/ui/App.tsx) 的 `openExternalUrl` → `app_open_external_url` → [system-browser.mjs](../src/shared/system-browser.mjs) | 本机 Codex、Claude Code 和 `all` 模式调用系统默认浏览器，仅允许 HTTP 和 HTTPS。调用失败时保留手动复制入口，其他独立宿主沿用原有打开方式 |
 | 打开线程 | `openThread` → `app_select_view` → 按需调用 `app_sync_thread` | 先显示缓存。回复缺失、距上次同步超过 10 秒或强制刷新时拉取远端 |
 | 搜索 | `app_search_messages` 或 `slack_search_messages` → `searchMessagesAsIdentity` | 按身份已加入的频道过滤。真人账号可选远端搜索，侧栏遇到远端错误会回退到缓存 |
-| 向 Slack 发送 | [MessageComposer.tsx](../src/ui/components/MessageComposer.tsx) → `app_send_message`，或模型调用 `slack_send_message` | 都进入 `postMessageAsIdentity`，解析提及，调用 `chat.postMessage`，写入缓存。来源分别为 `ui_sent` 和 `agent_sent` |
-| 撤回 | `app_delete_message` 或 `slack_delete_message` → `deleteMessageAsIdentity` | 调用 `chat.delete`，清理本地消息并更新父消息回复数 |
+| 向 Slack 发送 | [MessageComposer.tsx](../src/ui/components/MessageComposer.tsx) → `app_send_message`，或模型调用 `slack_send_message` | 都进入 `postMessageAsIdentity`，解析提及，调用 `chat.postMessage`，写入缓存。来源分别为 `ui_sent` 和 `agent_sent`。带附件时，[outgoing-files.mjs](../src/shared/outgoing-files.mjs) 读取并检查文件，`shareFiles` 依次调用 `files.getUploadURLExternal`、上传地址和 `files.completeUploadExternal`，再用 `files.info` 找到发出的消息 |
+| 撤回 | `app_delete_message` 或 `slack_delete_message` → `deleteMessageAsIdentity` | 调用 `chat.delete`，删除随消息上传且没有分享到别处的附件，清理本地消息并更新父消息回复数 |
 
 ## 开发与排查
 

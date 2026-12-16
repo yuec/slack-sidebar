@@ -2250,6 +2250,7 @@ test('Bot Manifest YAML escaping, App Factory token rotation with SQLite lock, a
         appId: 'A_CODER',
         paneId: 'pane-coder',
         requestedName: 'Coder',
+        note: '但是新权限没有加上。',
         preferredPort: 0,
         fetchFn: async (_url, init) => {
           const p = new URLSearchParams(init.body);
@@ -2281,6 +2282,9 @@ test('Bot Manifest YAML escaping, App Factory token rotation with SQLite lock, a
       assert.equal(botAuthResult?.accessToken, 'xoxb-coder-oauth-999');
       assert.equal(botAuthResult?.botUserId, 'U_BOT_CODER');
       assert.equal(mgr.getStatus().status, 'succeeded');
+      // What authorizing did not change reaches the browser page and the panel.
+      assert.match(cbRes.body, /但是新权限没有加上。/);
+      assert.equal(mgr.getStatus().note, '但是新权限没有加上。');
       assert.equal(JSON.stringify(mgr.getStatus()).includes('CSEC_CODER_HIDDEN'), false);
     } finally {
       mgr.cancel();
@@ -3242,6 +3246,22 @@ test('Claude Code adapter resolves the newest bundle in any desktop profile, bui
     assert.deepEqual(invNew.args.slice(0, 3), ['-p', '--output-format', 'json']);
     assert.ok(invNew.args.includes('--permission-mode'));
     assert.equal(invNew.args.includes('--mcp-config'), false);
+    // Nobody can click during `claude -p`, so reading Slack and posting are allowed up front, next to the
+    // person's own list. Nothing else is, and plan mode gets no posting.
+    const slackTool = (name) => `mcp__plugin_slack-sidebar_slack-sidebar__${name}`;
+    const readTools = ['slack_read_messages', 'slack_read_thread', 'slack_read_file', 'slack_search_messages'].map(slackTool);
+    const sendTool = slackTool('slack_send_message');
+    const allowedAt = invNew.args.indexOf('--allowedTools');
+    assert.deepEqual(invNew.args.slice(allowedAt), [
+      '--allowedTools', 'mcp__slack__slack_read_messages', 'mcp__slack__slack_send_message', ...readTools, sendTool,
+      '--model', 'sonnet',
+    ]);
+    const claudeArgs = (target) => claudeCodeAdapter.buildInvocation({ id: 'bot-pm', target }, { prompt: 'hi' }, { bin: ver330 }).args;
+    assert.deepEqual(claudeArgs({ sessionId: 's1' }), [
+      '-p', '--output-format', 'json', '--resume', 's1', '--permission-mode', 'dontAsk', '--allowedTools', ...readTools, sendTool,
+    ]);
+    const planArgs = claudeArgs({ sessionId: 's1', permissionMode: 'plan' });
+    assert.deepEqual(planArgs.slice(planArgs.indexOf('--allowedTools')), ['--allowedTools', ...readTools]);
     assert.equal(invNew.stdin, '--leading-dashes prompt');
     assert.equal(invNew.cwd, tmpHome);
 
@@ -3318,6 +3338,41 @@ test('Codex resumes a thread in a folder Codex trusts without the Git repository
     if (saved === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = saved;
   }
+});
+
+// `codex exec` cancels every approval. Without this setting a wakeup could never answer in Slack.
+test('a Codex wakeup may post to Slack without an approval, unless the person saved a rule', async () => {
+  const { codexAdapter } = await import('../src/hosts/index.mjs');
+  const { allowSlackPosts } = await import('../src/hosts/codex.mjs');
+  const codexHome = makeTempDir('slack-sidebar-codex-allow-');
+  const config = path.join(codexHome, 'config.toml');
+  const env = { CODEX_HOME: codexHome };
+  // Bare on purpose: Codex reads `"slack-sidebar@..."` as a name with quotes in it and ignores the setting.
+  const tool = 'mcp_servers.slack-sidebar.tools.slack_send_message';
+  const allow = ['-c', `plugins.slack-sidebar@slack-sidebar-local.${tool}.approval_mode="approve"`];
+  assert.deepEqual(allowSlackPosts({ env }), allow);
+  assert.deepEqual(
+    allowSlackPosts({ env: { ...env, SLACK_SIDEBAR_PLUGIN_ID: 'slack-sidebar@team' } }),
+    ['-c', `plugins.slack-sidebar@team.${tool}.approval_mode="approve"`]
+  );
+  assert.deepEqual(allowSlackPosts({ env: { ...env, SLACK_SIDEBAR_PLUGIN_ID: 'slack-sidebar@a.b' } }), []);
+
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    const args = (target) => codexAdapter.buildInvocation(
+      { id: 'bot', target: { adapter: 'codex', ...target } }, { prompt: 'hi' }, { bin: 'codex' }
+    ).args;
+    assert.deepEqual(args({ sessionId: 'bound' }), ['exec', '--json', 'resume', ...allow, 'bound', '-']);
+    // The person's own arguments come later, so they still decide.
+    assert.deepEqual(args({ extraArgs: ['-c', 'x=1'] }), ['exec', '--json', '-s', 'workspace-write', ...allow, '-c', 'x=1', '-']);
+  } finally {
+    if (saved === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved;
+  }
+
+  fs.writeFileSync(config, `[plugins."slack-sidebar@slack-sidebar-local".${tool}]\napproval_mode = "prompt"\n`);
+  assert.deepEqual(allowSlackPosts({ env }), []);
 });
 
 test('Codex adapter builds verified 0.176+ flags without --full-auto and parses JSONL events', async () => {
@@ -3416,6 +3471,7 @@ test('Codex only queues an explicit writer conflict for the bound thread before 
 test('Codex resolves the bound project and dispatches once even when a hidden pane keeps polling', async (t) => {
   const { openDatabase } = await import('../src/shared/db.mjs');
   const { dispatchOfflineInboxItems } = await import('../src/sidecar/realtime-sidecar.mjs');
+  const { allowSlackPosts } = await import('../src/hosts/codex.mjs');
   const { readCodexThreadDirectory } = await import('../src/hosts/codex-thread.mjs');
   const { normalizeIdentity } = await import('../src/shared/config.mjs');
   const project = fs.realpathSync(makeTempDir('sidebar-codex-project-'));
@@ -3455,7 +3511,7 @@ createInterface({input:process.stdin}).on('line', line => {
   await dispatchOfflineInboxItems(db, cfg, { execFn, nowMs: now + 17000 });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].opts.cwd, project);
-  assert.deepEqual(calls[0].args, ['exec', '--json', 'resume', 'bound', '-']);
+  assert.deepEqual(calls[0].args, ['exec', '--json', 'resume', ...allowSlackPosts(), 'bound', '-']);
   assert.equal(calls[0].opts.stdin, 'mention');
   assert.equal(db.listIdentityInbox('bot')[0].status, 'sent');
   assert.equal(db.tryClaimInboxItem(event.id, { deliveryMode: 'pane', paneId: 'pane' }), false);
