@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import type { SelfIdentity } from '../types';
 import { cn, decodeSlackEntities } from './utils';
 
@@ -68,8 +68,15 @@ function renderInlineLine(
           {renderHighlightedText(decodeSlackEntities(match[1]), highlightQuery, key)}
         </code>
       );
-    } else if (match[2] !== undefined) {
-      const href = match[2];
+    } else if (match[2] || match[4] || match[6]) {
+      const href = decodeSlackEntities(match[2] ?? match[4] ?? match[6]);
+      const label = match[3] ? decodeSlackEntities(match[3]) : href;
+      const openLink = (event: MouseEvent<HTMLAnchorElement>) => {
+        if (!onOpenLink || event.button > 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenLink(href);
+      };
       nodes.push(
         <a
           key={key}
@@ -77,33 +84,10 @@ function renderInlineLine(
           target="_blank"
           rel="noopener noreferrer"
           className="text-[var(--slack-link)] underline-offset-2 hover:underline break-all"
-          onClick={(e) => {
-            if (onOpenLink) {
-              e.preventDefault();
-              onOpenLink(href);
-            }
-          }}
+          onClick={openLink}
+          onAuxClick={openLink}
         >
-          {renderHighlightedText(decodeSlackEntities(match[3]), highlightQuery, key)}
-        </a>
-      );
-    } else if (match[4] !== undefined || match[6] !== undefined) {
-      const href = match[4] ?? match[6];
-      nodes.push(
-        <a
-          key={key}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[var(--slack-link)] underline-offset-2 hover:underline break-all"
-          onClick={(e) => {
-            if (onOpenLink) {
-              e.preventDefault();
-              onOpenLink(href);
-            }
-          }}
-        >
-          {renderHighlightedText(href, highlightQuery, key)}
+          {renderHighlightedText(label, highlightQuery, key)}
         </a>
       );
     } else if (match[5] !== undefined) {

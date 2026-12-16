@@ -9,3 +9,11 @@ dist/
 .env.*
 config.json
 .agy-install.json
+# Built into each host's package by scripts/build-plugin.mjs.
+/plugins/**/slack-sidebar/assets/
+/plugins/**/slack-sidebar/src/
+/plugins/**/slack-sidebar/LICENSE
+/plugins/**/slack-sidebar/skills/
+/plugins/**/slack-sidebar/client/
+# Antigravity's package is built entirely from files at the repository root.
+/plugins/antigravity/

@@ -1,7 +1,7 @@
 {
   "command": "node",
-  "args": ["../../src/sidecar/realtime-sidecar.mjs"],
+  "args": ["--import", "../../src/hosts/antigravity-lifecycle.mjs", "../../src/sidecar/realtime-sidecar.mjs", "--host", "antigravity", "--source", "sidecar"],
   "restart_policy": "always",
   "display_name": "Slack Realtime",
-  "description": "Polls Slack channels and DMs with auto-refreshing pure-user PKCE tokens into local SQLite cache, and triggers Antigravity on matched events."
+  "description": "Polls the Slack channels of every enabled Bot and human account into the local SQLite cache, refreshes their tokens, and wakes the bound Antigravity conversation when a message matches its rules."
 }

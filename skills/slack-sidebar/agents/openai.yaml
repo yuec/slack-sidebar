@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Sidebar"
+  short_description: "Open Slack and restore this conversation’s panel"

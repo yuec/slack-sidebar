@@ -1,0 +1,10 @@
+{
+  "slack-sidebar": {
+    "command": "node",
+    "args": ["${CLAUDE_PLUGIN_ROOT}/src/server/mcp-server.mjs"],
+    "env": {
+      "SLACK_SIDEBAR_HOST": "claude-code",
+      "SLACK_SIDEBAR_POLL_MODE": "embedded"
+    }
+  }
+}

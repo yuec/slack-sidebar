@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "slack-sidebar": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/server/mcp-server.mjs"],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "SLACK_SIDEBAR_HOST": "codex",
+        "SLACK_SIDEBAR_POLL_MODE": "managed",
+        "SLACK_SIDEBAR_PLUGIN_ID": "slack-sidebar@slack-sidebar-local"
+      }
+    }
+  }
+}

@@ -136,7 +136,7 @@ export function MessageSearchBar({
             placeholder={
               scope === 'channel'
                 ? '搜索当前频道消息或发送人 (Enter 下一个)...'
-                : '搜索全部频道、私信与线程回复...'
+                : '搜索全部消息与线程回复...'
             }
             className="h-8 px-1.5 text-xs"
           />

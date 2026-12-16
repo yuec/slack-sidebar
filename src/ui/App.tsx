@@ -11,7 +11,13 @@ import { Banners } from '@/components/Banners';
 import { CapabilitiesSheet } from '@/components/CapabilitiesSheet';
 import { ChannelSidebar } from '@/components/ChannelSidebar';
 import { IdentityOnboarding } from '@/components/IdentityOnboarding';
-import { MessageComposer } from '@/components/MessageComposer';
+import { LeaveChannelBar, type LeaveChannelResult } from '@/components/LeaveChannelBar';
+import { MessageComposer, type SendResult } from '@/components/MessageComposer';
+import {
+  AttachmentsProvider,
+  type AttachmentsApi,
+  type FilePreviewResult,
+} from '@/components/MessageAttachments';
 import { MessageList } from '@/components/MessageList';
 import { MessageSearchBar } from '@/components/MessageSearchBar';
 import { QuickStrip } from '@/components/QuickStrip';
@@ -21,18 +27,21 @@ import { ThreadSheet } from '@/components/ThreadSheet';
 import { ToastBanner } from '@/components/ToastBanner';
 import { TopBar } from '@/components/TopBar';
 import { WaitChannelView } from '@/components/WaitChannelView';
+import { BotScopeNotice, type BotScopeActions, type GrantAccess } from '@/components/BotScopeNotice';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { buildQuotedPayload, buildTranscript } from '@/lib/utils';
+import { buildQuotedPayload, buildTranscript, displayChannelTitle } from '@/lib/utils';
 import type {
   ActiveView,
-  AgentApiInfo,
   AuthNotice,
   CapabilitiesCatalog,
   ConfigSchemaField,
+  HostAdapterInfo,
+  HostProfile,
   HostCapabilities,
   IdentityStage,
   InboxItem,
-  ListenScope,
   OAuthStatus,
   PendingWakeup,
   PublicChannelOption,
@@ -48,9 +57,35 @@ import type {
   SlackUser,
   UiPayload,
 } from './types';
+import { classifySlackToken, isOAuthPending, type PanelCall } from '../client/panel-client';
 
-const CLIENT_UI_VERSION =
-  typeof __SLACK_SIDEBAR_UI_VERSION__ !== 'undefined' ? __SLACK_SIDEBAR_UI_VERSION__ : '3.0.0';
+const CLIENT_UI_VERSION = __SLACK_SIDEBAR_UI_VERSION__;
+// How often, and for how long, to look for scopes while an app is installed again.
+const SCOPE_POLL_MS = 5_000;
+const SCOPE_WATCH_MS = 10 * 60_000;
+// Uploading takes longer than the minute a tool call gets by default.
+const SEND_FILES_TIMEOUT_MS = 180_000;
+
+async function toPanelFile(file: File) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let raw = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return { name: file.name, data: btoa(raw) };
+}
+
+function PanelProviders({
+  attachments,
+  children,
+}: {
+  attachments: AttachmentsApi;
+  children: React.ReactNode;
+}) {
+  return (
+    <TooltipProvider delayDuration={300}>
+      <AttachmentsProvider value={attachments}>{children}</AttachmentsProvider>
+    </TooltipProvider>
+  );
+}
 
 export function App() {
   const paneId = useMemo(
@@ -64,7 +99,12 @@ export function App() {
   const [boundIdentity, setBoundIdentity] = useState<SafeIdentity | null>(null);
   const [identities, setIdentities] = useState<SafeIdentity[]>([]);
   const [appFactory, setAppFactory] = useState<SafeAppFactory | null>(null);
-  const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
+  const [hostProfile, setHostProfile] = useState<HostProfile | null>(null);
+  const [currentThreadId, setCurrentThreadId] = useState('');
+  // Before the first state arrives, keep links in the system browser.
+  const useSystemBrowser = hostProfile?.opensSystemBrowser ?? true;
+  const [manualUrl, setManualUrl] = useState('');
+  const [hostAdapters, setHostAdapters] = useState<HostAdapterInfo[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [blockedThreads, setBlockedThreads] = useState<InboxItem[]>([]);
   const [autoHandshake, setAutoHandshake] = useState(true);
@@ -73,6 +113,11 @@ export function App() {
   const [users, setUsers] = useState<SlackUser[]>([]);
   const [activeView, setActiveView] = useState<ActiveView>({ channelId: null, threadTs: null });
   const [activeChannel, setActiveChannel] = useState<SlackChannel | null>(null);
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  // The scope notice over the conversation, from the press that asked for it.
+  // The settings and step 3 hold their own.
+  const [scopeNoticeOpen, setScopeNoticeOpen] = useState(false);
+  const scopeWatchRef = useRef<number | null>(null);
   const [messages, setMessages] = useState<SlackMessage[]>([]);
   const [threadMessages, setThreadMessages] = useState<SlackMessage[]>([]);
   const [composerQuote, setComposerQuote] = useState<QuoteItem | null>(null);
@@ -109,8 +154,11 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [capsOpen, setCapsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [browseDmsWhileWaiting, setBrowseDmsWhileWaiting] = useState(false);
   const [bootstrapped, setBootstrapped] = useState(false);
+  // Step 3 of setup: an identity bound while the panel is open, whether
+  // created, imported or logged in, picks its channel before the chat opens.
+  const [pickingChannel, setPickingChannel] = useState(false);
+  const bootstrappedRef = useRef(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hostCapabilities, setHostCapabilities] = useState<HostCapabilities>(null);
 
@@ -129,15 +177,11 @@ export function App() {
   const threadSyncedAtRef = useRef<Map<string, number>>(new Map());
   const oauthPollTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const initializedRef = useRef(false);
+  const threadIdRef = useRef('');
 
   useEffect(() => {
     autoHandshakeRef.current = autoHandshake;
   }, [autoHandshake]);
-
-  useEffect(() => {
-    setBrowseDmsWhileWaiting(false);
-  }, [boundIdentity?.id, stage]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -150,14 +194,23 @@ export function App() {
   const mergePayload = useCallback((data: UiPayload | undefined | null) => {
     if (!data || typeof data !== 'object') return;
     if (data.stage) setStage(data.stage);
+    if (data.currentThreadId) {
+      threadIdRef.current = data.currentThreadId;
+      setCurrentThreadId(data.currentThreadId);
+    }
     if ('boundIdentity' in data) {
       const nextBound = data.boundIdentity ?? null;
+      if (!nextBound) {
+        setPickingChannel(false);
+        setScopeNoticeOpen(false);
+      } else if (bootstrappedRef.current && !boundIdentityIdRef.current) setPickingChannel(true);
       setBoundIdentity(nextBound);
       boundIdentityIdRef.current = nextBound?.id ?? null;
     }
     if (Array.isArray(data.identities)) setIdentities(data.identities);
     if (data.appFactory) setAppFactory(data.appFactory);
-    if (data.agentApi) setAgentApi(data.agentApi);
+    if (data.hostProfile) setHostProfile(data.hostProfile);
+    if (Array.isArray(data.hostAdapters)) setHostAdapters(data.hostAdapters);
     if (Array.isArray(data.inboxItems)) setInboxItems(data.inboxItems);
     if (Array.isArray(data.blockedThreads)) setBlockedThreads(data.blockedThreads);
     if (Array.isArray(data.channels)) setChannels(data.channels);
@@ -177,7 +230,13 @@ export function App() {
     if (Array.isArray(data.threadMessages)) setThreadMessages(data.threadMessages);
     if (data.sidecar) setSidecar(data.sidecar);
     if ('authNotice' in data) setAuthNotice(data.authNotice || null);
-    if (data.oauthStatus) setOauthStatus(data.oauthStatus);
+    if (data.oauthStatus) {
+      setOauthStatus(data.oauthStatus);
+      const { status, authorizeUrl } = data.oauthStatus;
+      if (authorizeUrl && status !== 'waiting') {
+        setManualUrl((current) => current === authorizeUrl ? '' : current);
+      }
+    }
     if (data.config) setConfig(data.config);
     if (Array.isArray(data.configSchema)) setConfigSchema(data.configSchema);
     if (data.capabilities) setCapabilitiesCatalog(data.capabilities);
@@ -188,14 +247,13 @@ export function App() {
 
   const { app, isConnected, error } = useApp({
     appInfo: { name: 'Slack Sidebar', version: CLIENT_UI_VERSION },
-    capabilities: {},
+    capabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
     autoResize: false,
     onAppCreated: (createdApp) => {
       createdApp.ontoolinput = () => {};
       createdApp.ontoolresult = (result) => {
-        if (result?.structuredContent) {
-          mergePayload(result.structuredContent as UiPayload);
-        }
+        const data = result?.structuredContent as UiPayload | undefined;
+        mergePayload(data);
       };
       createdApp.onhostcontextchanged = (ctx) => {
         if (ctx?.theme) {
@@ -236,19 +294,23 @@ export function App() {
   useEffect(() => {
     return () => {
       if (oauthPollTimerRef.current) window.clearInterval(oauthPollTimerRef.current);
+      if (scopeWatchRef.current) window.clearInterval(scopeWatchRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
 
-  const callAppTool = useCallback(
-    async (
-      name: string,
-      args: Record<string, unknown> = {},
-      { applyPayload = true }: { applyPayload?: boolean } = {}
-    ): Promise<UiPayload | undefined> => {
+  // Tool names and arguments are checked against the server's tool list
+  // (src/client/protocol.d.ts).
+  const callAppTool: PanelCall<{ applyPayload?: boolean; timeout?: number }> = useCallback(
+    async (name, args, { applyPayload = true, timeout } = {}) => {
       const currentApp = appRef.current;
       if (!currentApp) throw new Error('尚未连接到 Slack Sidebar MCP Server');
-      const res = await currentApp.callServerTool({ name, arguments: args });
+      const payload: Record<string, unknown> = { ...args };
+      if (name === 'app_get_bootstrap') {
+        const mode = currentApp.getHostContext()?.displayMode;
+        if (mode) payload.displayMode = mode;
+      }
+      const res = await currentApp.callServerTool({ name, arguments: payload }, timeout ? { timeout } : undefined);
       if (res?.isError) {
         const firstText = res.content?.[0] && 'text' in res.content[0] ? res.content[0].text : '';
         throw new Error(String(firstText || '操作失败'));
@@ -267,7 +329,8 @@ export function App() {
       const content = String(text || '');
       if (!content) return false;
       try {
-        await navigator.clipboard?.writeText?.(content);
+        if (!navigator.clipboard?.writeText) return false;
+        await navigator.clipboard.writeText(content);
         if (okMsg) showToast(okMsg);
         return true;
       } catch {
@@ -281,6 +344,17 @@ export function App() {
     async (url: string) => {
       const target = String(url || '').trim();
       if (!target) return false;
+      if (useSystemBrowser) {
+        // ChatGPT can route both ui/open-link and window.open to its built-in browser.
+        setManualUrl('');
+        try {
+          await callAppTool('app_open_external_url', { url: target }, { applyPayload: false });
+          return true;
+        } catch {
+          setManualUrl(target);
+          return false;
+        }
+      }
       try {
         if (hostCapsRef.current?.openLinks && appRef.current?.openLink) {
           const res = await appRef.current.openLink({ url: target });
@@ -299,7 +373,7 @@ export function App() {
       if (!copied) showToast('无法自动打开链接，请手动复制访问');
       return false;
     },
-    [copyTextSafe, showToast]
+    [callAppTool, copyTextSafe, showToast, useSystemBrowser]
   );
 
   const maybeSendHandshake = useCallback(
@@ -385,14 +459,12 @@ export function App() {
     let pollTimer: number | null = null;
 
     async function bootstrap() {
-      if (initializedRef.current) return;
-      initializedRef.current = true;
       try {
         await callAppTool('app_get_bootstrap', { paneId, refresh: false });
+        return true;
       } catch (err) {
         showToast(`初始化失败: ${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        if (!cancelled) setBootstrapped(true);
+        return false;
       }
     }
 
@@ -416,6 +488,7 @@ export function App() {
         );
         if (cancelled || !res) return;
 
+        if (boundIdentityIdRef.current !== (reqIdentityId ?? null)) return;
         if (res.leaseLost) {
           boundIdentityIdRef.current = null;
           activeChannelIdRef.current = null;
@@ -455,17 +528,31 @@ export function App() {
       if (cancelled) return;
       const delay = document.visibilityState === 'visible' ? 2000 : 3000;
       pollTimer = window.setTimeout(async () => {
-        await pollLoop();
+        if (!threadIdRef.current || document.visibilityState !== 'hidden') await pollLoop();
         scheduleNext();
       }, delay);
     }
 
-    void bootstrap().then(() => {
-      if (!cancelled) scheduleNext();
+    // Hidden tabs release their live lease by expiry. Reload the server's
+    // binding and cached channel when the desktop host shows this tab again.
+    function resume() {
+      if (!threadIdRef.current || document.visibilityState !== 'visible' || !boundIdentityIdRef.current) return;
+      void callAppTool('app_get_bootstrap', { paneId, refresh: false }).catch(() => {
+        showToast('未能恢复 Slack 会话，请重新打开侧栏');
+      });
+    }
+    document.addEventListener('visibilitychange', resume);
+    void bootstrap().then((ready) => {
+      if (!cancelled && ready) {
+        bootstrappedRef.current = true;
+        setBootstrapped(true);
+        scheduleNext();
+      }
     });
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', resume);
       if (pollTimer) window.clearTimeout(pollTimer);
     };
   }, [isConnected, app, paneId, callAppTool, mergePayload, dispatchPendingWakeups, showToast]);
@@ -494,8 +581,10 @@ export function App() {
           if (res.boundIdentity?.id && res.handshakePrompt) {
             void maybeSendHandshake(res.boundIdentity.id, res.handshakePrompt);
           }
-          showToast('Slack 授权并绑定成功');
-        } else if (status === 'failed' || status === 'expired' || status === 'cancelled') {
+          const note = res.oauthStatus?.note;
+          const done = note ? `Slack 授权成功，${note}` : 'Slack 授权并绑定成功';
+          showToast(res.boundIdentity ? done : '身份绑定已变更，请重新选择');
+        } else if (status === 'failed' || status === 'expired' || status === 'cancelled' || status === 'idle') {
           stopOAuthPolling();
           mergePayload(res);
           if (res.oauthStatus?.error) showToast(res.oauthStatus.error);
@@ -507,6 +596,11 @@ export function App() {
       }
     }, 1500);
   }, [callAppTool, maybeSendHandshake, mergePayload, paneId, showToast, stopOAuthPolling]);
+
+  useEffect(() => {
+    if (isOAuthPending(oauthStatus?.status) &&
+        oauthPollTimerRef.current === null) startOAuthPolling();
+  }, [oauthStatus?.status, startOAuthPolling]);
 
   const cleanMsgSearchQuery = msgSearchQuery.trim();
   const qLower = cleanMsgSearchQuery.toLowerCase();
@@ -832,31 +926,41 @@ export function App() {
   }, [callAppTool, paneId, showToast]);
 
   const sendMessage = useCallback(
-    async (rawText: string, threadTs: string | null) => {
+    async (rawText: string, threadTs: string | null, files: File[]): Promise<SendResult> => {
       const ch = activeChannelRef.current;
       const identId = boundIdentityIdRef.current;
-      if (!ch || !identId) return;
+      if (!ch || !identId) return {};
       const isThread = Boolean(threadTs);
       const quote = isThread ? threadQuote : composerQuote;
       const finalText = quote ? buildQuotedPayload(quote, rawText) : rawText;
 
-      if (isThread) setThreadQuote(null);
-      else setComposerQuote(null);
+      const setQuote = isThread ? setThreadQuote : setComposerQuote;
+      setQuote(null);
 
       try {
-        await callAppTool('app_send_message', {
-          paneId,
-          identityId: identId,
-          channelId: ch.id,
-          text: finalText,
-          threadTs,
-        });
+        const res = await callAppTool(
+          'app_send_message',
+          {
+            paneId,
+            identityId: identId,
+            channelId: ch.id,
+            text: finalText,
+            threadTs,
+            ...(files.length > 0 ? { files: await Promise.all(files.map(toPanelFile)) } : {}),
+          },
+          files.length > 0 ? { timeout: SEND_FILES_TIMEOUT_MS } : {}
+        );
+        if (res?.missingScope) {
+          setQuote(quote);
+          return { missingScope: true };
+        }
+        if (res?.sent === null) showToast('附件已发出，Slack 处理完就会显示');
         if (threadTs) {
           threadSyncedAtRef.current.set(`${identId}:${ch.id}:${threadTs}`, Date.now());
         }
+        return {};
       } catch (err) {
-        if (isThread) setThreadQuote(quote);
-        else setComposerQuote(quote);
+        setQuote(quote);
         showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
       }
@@ -867,15 +971,17 @@ export function App() {
   const deleteMessageItem = useCallback(
     async (m: SlackMessage) => {
       const identId = boundIdentityIdRef.current;
-      if (!identId) return;
+      const channelId = m.channel_id || activeChannelRef.current?.id;
+      if (!identId || !channelId) return;
       try {
-        await callAppTool('app_delete_message', {
+        const res = await callAppTool('app_delete_message', {
           identityId: identId,
-          channelId: m.channel_id || activeChannelRef.current?.id,
+          channelId,
           ts: m.ts,
           threadTs: activeThreadTsRef.current || null,
         });
-        showToast('已撤回消息');
+        const kept = res?.filesKept || [];
+        showToast(kept.length > 0 ? `已撤回消息，但附件还在 Slack 里：${kept.join('、')}` : '已撤回消息');
       } catch (err) {
         showToast(`撤回失败: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
@@ -1051,7 +1157,7 @@ export function App() {
       try {
         const res = await callAppTool(
           'app_get_bot_manifest',
-          { name, includeOAuthRedirect: false },
+          { name },
           { applyPayload: false }
         );
         if (res?.yaml && res?.createAppUrl) {
@@ -1126,6 +1232,185 @@ export function App() {
     [callAppTool, mergePayload, openExternalUrl, paneId, showToast, startOAuthPolling]
   );
 
+  // The scopes a Bot added by its token lacks (src/shared/bot-scopes.mjs).
+  // Only a changed gap is kept: the settings form starts over with each new
+  // identity object.
+  const askBotScopes = useCallback(
+    async (tool: 'app_check_bot_scopes' | 'app_prepare_bot_scopes', identityId: string, byHand = false) => {
+      const res = await callAppTool(tool, byHand ? { identityId, byHand } : { identityId }, { applyPayload: false });
+      const next = res?.boundIdentity;
+      if (!next) return null;
+      const gap = next.scopeGap ?? null;
+      setBoundIdentity((cur) =>
+        cur?.id === next.id && JSON.stringify(cur.scopeGap ?? null) !== JSON.stringify(gap) ? next : cur
+      );
+      return gap;
+    },
+    [callAppTool]
+  );
+
+  const stopScopeWatch = useCallback(() => {
+    if (scopeWatchRef.current) window.clearInterval(scopeWatchRef.current);
+    scopeWatchRef.current = null;
+  }, []);
+
+  const finishScopes = useCallback(() => {
+    stopScopeWatch();
+    setScopeNoticeOpen(false);
+    showToast('权限已经齐了');
+  }, [showToast, stopScopeWatch]);
+
+  // Looks for the new scopes while the person allows or installs the app in the
+  // browser.
+  const watchScopes = useCallback(
+    (identityId: string) => {
+      stopScopeWatch();
+      const until = Date.now() + SCOPE_WATCH_MS;
+      scopeWatchRef.current = window.setInterval(() => {
+        if (Date.now() > until || boundIdentityIdRef.current !== identityId) {
+          stopScopeWatch();
+          return;
+        }
+        void askBotScopes('app_check_bot_scopes', identityId).then(
+          (gap) => {
+            if (!gap && scopeWatchRef.current) finishScopes();
+          },
+          () => {
+            // Asked again on the next tick.
+          }
+        );
+      }, SCOPE_POLL_MS);
+    },
+    [askBotScopes, finishScopes, stopScopeWatch]
+  );
+
+  const scopeIdentityId =
+    boundIdentity?.kind === 'bot' && !boundIdentity.hasClientCredentials ? boundIdentity.id : '';
+
+  const prepareScopes = useCallback(
+    async (byHand = false) => {
+      setScopeNoticeOpen(true);
+      try {
+        const gap = await askBotScopes('app_prepare_bot_scopes', scopeIdentityId, byHand);
+        if (!gap) {
+          finishScopes();
+        } else if (gap.pageUrl) {
+          watchScopes(scopeIdentityId);
+          await openExternalUrl(gap.pageUrl);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [askBotScopes, finishScopes, openExternalUrl, scopeIdentityId, showToast, watchScopes]
+  );
+
+  const scopeActions = useMemo<BotScopeActions>(
+    () => ({
+      onPrepare: prepareScopes,
+      onCheck: async () => {
+        try {
+          if (await askBotScopes('app_check_bot_scopes', scopeIdentityId)) {
+            showToast('还没检测到新权限，请先在打开的 Slack 页面上完成');
+          } else {
+            finishScopes();
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onOpenPage: (url) => {
+        watchScopes(scopeIdentityId);
+        void openExternalUrl(url);
+      },
+      onGetConfigToken: () => void openExternalUrl('https://api.slack.com/apps'),
+      onSaveConfigToken: async (token) => {
+        const isRefresh = classifySlackToken(token) === 'refresh';
+        try {
+          await handleSaveAppFactory(isRefresh ? { configRefreshToken: token } : { configToken: token });
+        } catch {
+          // Already reported.
+          return;
+        }
+        await prepareScopes();
+      },
+      onPasteToken: (token) =>
+        // A refused token was already reported.
+        handleAddBotToken(boundIdentity?.name || '', token, scopeIdentityId).catch(() => {}),
+    }),
+    [
+      askBotScopes,
+      boundIdentity?.name,
+      finishScopes,
+      handleAddBotToken,
+      handleSaveAppFactory,
+      openExternalUrl,
+      prepareScopes,
+      scopeIdentityId,
+      showToast,
+      watchScopes,
+    ]
+  );
+
+  // The settings show what is missing, also for a Bot added before this check.
+  useEffect(() => {
+    if (settingsOpen && scopeIdentityId) void askBotScopes('app_check_bot_scopes', scopeIdentityId).catch(() => {});
+  }, [askBotScopes, scopeIdentityId, settingsOpen]);
+
+  const grantAccess = useMemo<GrantAccess | null>(() => {
+    const identityId = boundIdentity?.id;
+    if (!identityId) return null;
+    if (scopeIdentityId) return { kind: 'scopes', run: () => void scopeActions.onPrepare() };
+    return { kind: 'reauth', run: () => void handleReauthIdentity(identityId) };
+  }, [boundIdentity?.id, handleReauthIdentity, scopeActions, scopeIdentityId]);
+
+  // Thumbnails for the files in the open messages, one request per file and
+  // identity. A new authorization changes updatedAt or the missing scopes,
+  // which drops what the previous token could not read.
+  const previewCacheRef = useRef(new Map<string, Promise<FilePreviewResult>>());
+  const missingScopes = boundIdentity?.scopeGap?.missing.join(',') || '';
+  const attachmentsApi = useMemo<AttachmentsApi>(() => {
+    const identityId = boundIdentity?.id || '';
+    const cachePrefix = `${identityId}:${boundIdentity?.updatedAt || 0}:${missingScopes}:`;
+    return {
+      loadPreview: (fileId) => {
+        if (!identityId) return Promise.resolve({ status: 'none' });
+        const key = cachePrefix + fileId;
+        const cache = previewCacheRef.current;
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const pending = callAppTool(
+          'app_get_file_preview',
+          { identityId, fileId },
+          { applyPayload: false }
+        ).then(
+          (res): FilePreviewResult => {
+            const preview = res?.filePreview;
+            if (preview?.data) {
+              return { status: 'ok', mimetype: preview.mimetype, data: preview.data };
+            }
+            return { status: res?.missingScope ? 'missing_scope' : 'none' };
+          },
+          (): FilePreviewResult => {
+            cache.delete(key);
+            return { status: 'none' };
+          }
+        );
+        cache.set(key, pending);
+        return pending;
+      },
+      openLink: (href) => void openExternalUrl(href),
+      grant: grantAccess,
+    };
+  }, [
+    boundIdentity?.id,
+    boundIdentity?.updatedAt,
+    callAppTool,
+    grantAccess,
+    missingScopes,
+    openExternalUrl,
+  ]);
+
   const handleRefreshChannels = useCallback(async () => {
     const identId = boundIdentityIdRef.current;
     if (!identId) return;
@@ -1191,7 +1476,6 @@ export function App() {
         }
         if (res?.joined) {
           mergePayload(res);
-          setBrowseDmsWhileWaiting(false);
           setDrawerOpen(false);
           showToast(`已加入 #${channelName || channelId}`);
           return { joined: true };
@@ -1230,6 +1514,38 @@ export function App() {
       setRefreshing(false);
     }
   }, [callAppTool, paneId, showToast]);
+
+  // The confirmation closes when another channel opens, as after leaving.
+  useEffect(() => {
+    setLeaveOpen(false);
+  }, [activeChannel?.id, boundIdentity?.id]);
+
+  const handleLeaveChannel = useCallback(
+    async (channel: SlackChannel): Promise<LeaveChannelResult> => {
+      const identId = boundIdentityIdRef.current;
+      if (!identId) return { left: false, error: '没有绑定身份' };
+      try {
+        const res = await callAppTool(
+          'app_leave_channel',
+          { paneId, identityId: identId, channelId: channel.id },
+          { applyPayload: false }
+        );
+        if (res?.left) {
+          mergePayload(res);
+          showToast(`已退出 #${displayChannelTitle(channel)}`);
+          return { left: true };
+        }
+        return {
+          left: false,
+          missingScope: Boolean(res?.missingScope),
+          error: res?.apiError || '退出频道失败',
+        };
+      } catch (err) {
+        return { left: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [callAppTool, mergePayload, paneId, showToast]
+  );
 
   const handleToggleMute = useCallback(async () => {
     const ch = activeChannelRef.current;
@@ -1310,7 +1626,7 @@ export function App() {
   const openSettings = useCallback(() => {
     setCapsOpen(false);
     setSettingsOpen(true);
-    if (oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging') {
+    if (isOAuthPending(oauthStatus?.status)) {
       startOAuthPolling();
     }
   }, [oauthStatus?.status, startOAuthPolling]);
@@ -1324,12 +1640,13 @@ export function App() {
   }
 
   return (
-    <TooltipProvider delayDuration={300}>
+    <PanelProviders attachments={attachmentsApi}>
       <div
         id="root-shell"
         className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
       >
-        {stage === 'active' ? (
+        {/* Step 3 has its own header. */}
+        {stage === 'active' && !pickingChannel ? (
           <>
             <TopBar
               boundIdentity={boundIdentity}
@@ -1343,6 +1660,7 @@ export function App() {
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
               onToggleMute={() => void handleToggleMute()}
               onToggleWatch={() => void handleToggleWatch()}
+              onLeaveChannel={() => setLeaveOpen((prev) => !prev)}
               onRefresh={() => void handleRefresh()}
               onToggleSearch={() => {
                 if (msgSearchOpen) {
@@ -1366,7 +1684,7 @@ export function App() {
               boundIdentity={boundIdentity}
               config={config}
               sidecar={sidecar}
-              agentApi={agentApi}
+              hostAdapters={hostAdapters}
               authNotice={authNotice}
               onToggleWakeup={() => void handleToggleQuickWakeup()}
               onOpenSettings={openSettings}
@@ -1375,6 +1693,27 @@ export function App() {
                 setCapsOpen(true);
               }}
             />
+
+            {leaveOpen && activeChannel && boundIdentity ? (
+              <LeaveChannelBar
+                key={activeChannel.id}
+                channel={activeChannel}
+                identity={boundIdentity}
+                onLeave={handleLeaveChannel}
+                grant={grantAccess}
+                onCopy={(text, msg) => void copyTextSafe(text, msg)}
+                onClose={() => setLeaveOpen(false)}
+              />
+            ) : null}
+
+            {scopeNoticeOpen && !settingsOpen && boundIdentity?.scopeGap ? (
+              <BotScopeNotice
+                gap={boundIdentity.scopeGap}
+                className="shrink-0 rounded-none border-x-0 border-t-0"
+                {...scopeActions}
+                onClose={() => setScopeNoticeOpen(false)}
+              />
+            ) : null}
 
             <Banners
               serverPluginVersion={serverPluginVersion}
@@ -1397,6 +1736,9 @@ export function App() {
           {stage === 'unbound' ? (
             <IdentityOnboarding
               identities={identities}
+              currentThreadId={currentThreadId}
+              threadAdapter={hostProfile?.threadAdapter ?? ''}
+              useSystemBrowser={useSystemBrowser}
               appFactory={appFactory}
               oauthStatus={oauthStatus}
               sidecar={sidecar}
@@ -1414,28 +1756,33 @@ export function App() {
               onCopyText={(txt, msg) => void copyTextSafe(txt, msg)}
               onCancelOAuth={async () => {
                 stopOAuthPolling();
-                const res = await callAppTool('app_cancel_oauth', {}, { applyPayload: false });
+                setManualUrl('');
+                const res = await callAppTool('app_cancel_oauth', { paneId }, { applyPayload: false });
                 if (res) mergePayload(res);
                 showToast('已取消授权');
               }}
               onOpenExternalUrl={(url) => void openExternalUrl(url)}
               onOpenSettings={openSettings}
             />
-          ) : stage === 'wait_channel' && boundIdentity && !browseDmsWhileWaiting ? (
+          ) : (stage === 'wait_channel' || pickingChannel) && boundIdentity ? (
             <WaitChannelView
               identity={boundIdentity}
+              channels={stage === 'wait_channel' ? [] : channels}
+              onOpenChannel={(cid) => {
+                setPickingChannel(false);
+                void selectChannel(cid);
+              }}
               authNotice={authNotice}
               sidecar={sidecar}
-              agentApi={agentApi}
+              hostAdapters={hostAdapters}
               refreshing={refreshing}
-              dmCount={channels.filter((c) => c.kind === 'im').length}
-              onViewDms={() => setBrowseDmsWhileWaiting(true)}
               onListPublicChannels={handleListPublicChannels}
               onJoinPublicChannel={handleJoinPublicChannel}
               onRefreshChannels={handleRefreshChannels}
-              onCopyInvite={(txt) => void copyTextSafe(txt, '已复制 /invite 命令，请在 Slack 群聊发送')}
+              onCopyInvite={(txt) => void copyTextSafe(txt, '已复制 /invite 命令，请在目标 Slack 频道发送')}
               onSwitchIdentity={handleUnbindIdentity}
               onOpenSettings={openSettings}
+              scopeActions={scopeActions}
             />
           ) : (
             <>
@@ -1444,8 +1791,6 @@ export function App() {
                 activeChannelId={activeChannel?.id ?? null}
                 searchQuery={searchQuery}
                 drawerOpen={drawerOpen}
-                showReturnToWait={stage === 'wait_channel' && boundIdentity?.kind === 'bot'}
-                onReturnToWait={() => setBrowseDmsWhileWaiting(false)}
                 canBrowsePublicChannels={Boolean(
                   boundIdentity && boundIdentity.hasAccessToken
                 )}
@@ -1575,7 +1920,7 @@ export function App() {
                   focusSignal={composerFocusSignal}
                   disabled={!activeChannel}
                   onClearQuote={() => setComposerQuote(null)}
-                  onSend={(t) => sendMessage(t, null)}
+                  onSend={(t, files) => sendMessage(t, null, files)}
                 />
               </section>
 
@@ -1618,7 +1963,7 @@ export function App() {
                   );
                 }}
                 onDeleteMessage={deleteMessageItem}
-                onSendReply={(t) => sendMessage(t, activeView.threadTs)}
+                onSendReply={(t, files) => sendMessage(t, activeView.threadTs, files)}
                 onOpenLink={(href) => void openExternalUrl(href)}
               />
             </>
@@ -1630,7 +1975,8 @@ export function App() {
             boundIdentity={boundIdentity}
             config={config}
             appFactory={appFactory}
-            agentApi={agentApi}
+            threadManaged={Boolean(currentThreadId)}
+            hostAdapters={hostAdapters}
             oauthStatus={oauthStatus}
             authNotice={authNotice}
             inboxItems={inboxItems}
@@ -1651,27 +1997,10 @@ export function App() {
             onReplaceBotToken={(identityId, name, botToken) =>
               handleAddBotToken(name, botToken, identityId)
             }
+            scopeActions={scopeActions}
             onRemoveIdentity={handleRemoveIdentity}
             onSaveAppFactory={handleSaveAppFactory}
-            onSaveSettings={async (patch: {
-              identityId?: string;
-              name?: string;
-              aliases?: string;
-              enabled?: boolean;
-              listenScope?: ListenScope;
-              pollIntervalSec: number;
-              clearBoundConversation?: boolean;
-              wakeup?: {
-                enabled: boolean;
-                triggerOnMention: boolean;
-                triggerOnDirectMessage: boolean;
-                triggerOnAllMessages: boolean;
-                triggerKeywords: string;
-                maxAutomatedHops: number;
-                cooldownSec: number;
-                autoHandshake: boolean;
-              };
-            }) => {
+            onSaveSettings={async (patch) => {
               await callAppTool('app_save_identity_settings', {
                 paneId,
                 ...patch,
@@ -1703,8 +2032,37 @@ export function App() {
           />
         </main>
 
+        {manualUrl && (
+          <div
+            role="alert"
+            className="fixed inset-x-2 bottom-2 z-[80] space-y-2 rounded-md border bg-background p-3 text-xs shadow-lg"
+          >
+            <p>未能打开系统浏览器。请复制链接，粘贴到浏览器中打开。</p>
+            <div className="flex items-center gap-1.5">
+              <Input
+                aria-label="待复制的链接"
+                readOnly
+                value={manualUrl}
+                onFocus={(event) => event.currentTarget.select()}
+                className="min-w-0"
+              />
+              <Button
+                size="xs"
+                onClick={async () => {
+                  if (await copyTextSafe(manualUrl, '已复制链接')) setManualUrl('');
+                  else showToast('请选中链接并手动复制');
+                }}
+              >
+                复制
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setManualUrl('')}>
+                关闭
+              </Button>
+            </div>
+          </div>
+        )}
         <ToastBanner message={toast} />
       </div>
-    </TooltipProvider>
+    </PanelProviders>
   );
 }

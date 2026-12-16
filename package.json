@@ -1,9 +1,12 @@
 {
   "name": "slack-sidebar",
-  "version": "3.0.0",
+  "version": "4.2.1",
   "private": true,
   "type": "module",
-  "description": "Peer-to-peer multi-identity Slack side panel and Sidecar for Antigravity: dedicated Slack Bots (App Factory or manual xoxb-) and PKCE human accounts per conversation, auto-discovered channels, and dual-channel event wakeup.",
+  "bin": {
+    "slack-sidebar": "./src/cli/index.mjs"
+  },
+  "description": "Shared Slack sidebar, Bot authorization and background sync for ChatGPT Desktop, Claude Code and Antigravity.",
   "license": "MIT",
   "engines": {
     "node": ">=22.5.0"
@@ -16,24 +19,22 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-ui.mjs",
-    "test": "node --test test/smoke.test.mjs"
+    "build:plugin": "npm run build && node scripts/build-plugin.mjs",
+    "check:skills": "node scripts/check-skills.mjs",
+    "gen:protocol": "node scripts/gen-protocol-types.mjs",
+    "gen:docs": "node scripts/gen-docs.mjs",
+    "install:antigravity": "npm run build:plugin && node scripts/install-antigravity.mjs",
+    "test:plugin": "npm run build:plugin && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/*-plugin.test.mjs",
+    "test:mod": "npm run build:plugin && node scripts/test-mod.mjs",
+    "test": "npm run check:skills && node scripts/gen-protocol-types.mjs --check && node scripts/gen-docs.mjs --check && SLACK_SIDEBAR_CHECK_PROTOCOL=1 node --test test/smoke.test.mjs test/files.test.mjs test/outgoing-files.test.mjs test/bot-scopes.test.mjs test/skills.test.mjs test/hosts.test.mjs test/protocol.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "smol-toml": "^1.9.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@radix-ui/react-avatar": "^1.3.3",
-    "@radix-ui/react-collapsible": "^1.2.3",
-    "@radix-ui/react-label": "^2.1.19",
-    "@radix-ui/react-scroll-area": "^1.4.2",
-    "@radix-ui/react-select": "^2.4.3",
-    "@radix-ui/react-separator": "^1.2.2",
-    "@radix-ui/react-slot": "^1.5.2",
-    "@radix-ui/react-switch": "^1.4.3",
-    "@radix-ui/react-tabs": "^1.2.3",
-    "@radix-ui/react-tooltip": "^1.4.3",
     "@shadcn/react": "^0.3.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",
@@ -50,6 +51,7 @@
     "tailwind-merge": "^3.7.3",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.1",
+    "yaml": "^2.9.1"
   }
 }

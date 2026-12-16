@@ -1,4 +1,6 @@
-import { ensureFreshIdentityToken, ensureFreshUserToken } from './oauth.mjs';
+import { ensureFreshIdentityToken } from './oauth.mjs';
+import { conversationTypes, getJoinedChannel, listJoinedChannels, supportsConversation } from './conversations.mjs';
+import { pickThumbnail } from './slack-files.mjs';
 
 const SLACK_API_BASE = 'https://slack.com/api';
 const TERMINAL_AUTH_ERRORS = new Set([
@@ -12,15 +14,11 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function pickUserToken(cfg) {
-  return cfg?.userToken ? { token: cfg.userToken, kind: 'user' } : { token: '', kind: 'none' };
-}
-
 export async function slackCall(
   method,
   token,
   params = {},
-  { httpMethod = 'GET', retries = 2, timeoutMs = 10000 } = {}
+  { httpMethod = 'GET', form = false, retries = 2, timeoutMs = 10000, onHeaders = null } = {}
 ) {
   if (!token) {
     throw new Error(`Missing Slack token for ${method}`);
@@ -46,6 +44,9 @@ export async function slackCall(
       }
       const encoded = qs.toString();
       if (encoded) url += `?${encoded}`;
+    } else if (form) {
+      // A few methods read no JSON body.
+      init.body = new URLSearchParams(params);
     } else {
       headers['Content-Type'] = 'application/json; charset=utf-8';
       init.body = JSON.stringify(params);
@@ -74,45 +75,19 @@ export async function slackCall(
       }
       const err = new Error(`Slack API error (${method}): ${data.error || 'unknown_error'}`);
       err.slackError = data.error;
+      // Some answers carry their meaning in a flag, not in error: conversations.leave
+      // says { ok: false, not_in_channel: true }.
+      err.slackData = data;
       throw err;
     }
+    onHeaders?.(res.headers);
     return data;
   }
 
   throw new Error(`Slack rate limit exhausted on ${method}`);
 }
 
-async function runWithFreshToken(db, cfg, fn) {
-  let activeCfg = cfg;
-  if (db && activeCfg?.refreshToken) {
-    try {
-      activeCfg = await ensureFreshUserToken(db);
-    } catch (err) {
-      if (['invalid_grant', 'token_revoked', 'account_inactive'].includes(err?.slackError || '')) {
-        throw new Error('Slack 登录凭证已过期，请点击「重新登录」完成授权。');
-      }
-    }
-  }
-  const initialToken = pickUserToken(activeCfg).token;
-  if (!initialToken) {
-    throw new Error('请先使用 Slack 一键登录');
-  }
-  try {
-    return await fn(initialToken, activeCfg);
-  } catch (err) {
-    if (err?.slackError === 'token_expired' && db && activeCfg?.refreshToken) {
-      const refreshedCfg = await ensureFreshUserToken(db, { force: true });
-      const nextToken = pickUserToken(refreshedCfg).token;
-      if (!nextToken) {
-        throw new Error('Slack 登录凭证已过期，请点击「重新登录」完成授权。');
-      }
-      return await fn(nextToken, refreshedCfg);
-    }
-    throw err;
-  }
-}
-
-export async function runWithIdentityToken(db, identity, fn) {
+async function runWithIdentityToken(db, identity, fn) {
   let active = identity;
   if (!active || !active.accessToken) {
     throw new Error('请先为该身份配置 Slack 授权凭证');
@@ -152,17 +127,20 @@ export async function runWithIdentityToken(db, identity, fn) {
   }
 }
 
-export async function authTest(token) {
-  if (!token) return null;
-  return slackCall('auth.test', token, {}, { httpMethod: 'POST' });
-}
-
 export async function verifyIdentityToken(accessToken) {
   const token = String(accessToken || '').trim();
   if (!token) {
     throw new Error('Slack Token 不能为空');
   }
-  const res = await authTest(token);
+  // Every Slack answer names the scopes its token holds in this header.
+  let scopes = null;
+  const res = await slackCall('auth.test', token, {}, {
+    httpMethod: 'POST',
+    onHeaders: (headers) => {
+      const granted = headers.get('x-oauth-scopes');
+      if (granted) scopes = granted.split(',').map((s) => s.trim()).filter(Boolean);
+    },
+  });
   if (!res || !res.user_id) {
     throw new Error('Slack auth.test 未返回有效的 user_id');
   }
@@ -172,6 +150,8 @@ export async function verifyIdentityToken(accessToken) {
     userName: String(res.user || '').trim(),
     teamId: String(res.team_id || '').trim(),
     teamName: String(res.team || '').trim(),
+    // null when Slack did not say.
+    scopes,
   };
 }
 
@@ -185,29 +165,6 @@ function normalizeSlackUser(u) {
     avatar: profile.image_48 || profile.image_32 || '',
     is_bot: Boolean(u.is_bot),
   };
-}
-
-function updateSelfIdentityIfMatched(db, record) {
-  const currentSelf = db.getKv('self_identity', null);
-  const hb = db.getKv('sidecar_heartbeat', null);
-  const targetId = currentSelf?.userId || hb?.selfUserId || '';
-  if (!targetId || targetId !== record.id) return false;
-  const nextSelf = {
-    userId: record.id,
-    name: record.name || currentSelf?.name || '',
-    displayName: record.display_name || record.name || '',
-    realName: record.real_name || '',
-  };
-  if (
-    !currentSelf ||
-    currentSelf.name !== nextSelf.name ||
-    currentSelf.displayName !== nextSelf.displayName ||
-    currentSelf.realName !== nextSelf.realName
-  ) {
-    db.setKv('self_identity', nextSelf);
-    return true;
-  }
-  return false;
 }
 
 export function buildKnownMentionUsers(db, cfg) {
@@ -235,7 +192,7 @@ export function buildKnownMentionUsers(db, cfg) {
   return Array.from(byId.values());
 }
 
-export function buildMentionDisplayMap(db, cfg) {
+function buildMentionDisplayMap(db, cfg) {
   const map = db ? db.getUserDisplayMap() : new Map();
   for (const ident of cfg?.identities || []) {
     if (!ident || !ident.userId) continue;
@@ -246,7 +203,7 @@ export function buildMentionDisplayMap(db, cfg) {
   return map;
 }
 
-export async function resolveUserInfo(db, token, userId, { forceRefresh = false, timeoutMs = 8000 } = {}) {
+async function resolveUserInfo(db, token, userId, { forceRefresh = false, timeoutMs = 8000 } = {}) {
   if (!userId) return { id: '', name: 'Unknown', display_name: 'Unknown', real_name: '', is_bot: false };
   const cached = db.getUser(userId);
   if (!forceRefresh && cached && Date.now() - cached.updated_at < 15 * 60 * 1000) {
@@ -270,7 +227,6 @@ export async function resolveUserInfo(db, token, userId, { forceRefresh = false,
         },
       ]);
     }
-    updateSelfIdentityIfMatched(db, record);
     return record;
   } catch {
     return cached || { id: userId, name: userId, display_name: userId, real_name: '', is_bot: false };
@@ -301,7 +257,6 @@ async function syncWorkspaceUsersWithToken(db, token, { maxPages = 5 } = {}) {
           newDisplayName: record.display_name,
         });
       }
-      updateSelfIdentityIfMatched(db, record);
     }
     cursor = res.response_metadata?.next_cursor || '';
     if (!cursor) break;
@@ -317,13 +272,6 @@ async function syncWorkspaceUsersWithToken(db, token, { maxPages = 5 } = {}) {
   return { count: records.length, changed };
 }
 
-export async function syncWorkspaceUsers(db, cfg, { maxPages = 5 } = {}) {
-  if (!pickUserToken(cfg).token) {
-    return { count: 0, changed: [] };
-  }
-  return runWithFreshToken(db, cfg, (token) => syncWorkspaceUsersWithToken(db, token, { maxPages }));
-}
-
 export async function syncIdentityWorkspaceUsers(db, identity, { maxPages = 5 } = {}) {
   if (!identity || !identity.accessToken) {
     return { count: 0, changed: [] };
@@ -331,60 +279,6 @@ export async function syncIdentityWorkspaceUsers(db, identity, { maxPages = 5 } 
   return runWithIdentityToken(db, identity, (token) =>
     syncWorkspaceUsersWithToken(db, token, { maxPages })
   );
-}
-
-export async function syncChannels(db, cfg, { maxPages = 3 } = {}) {
-  if (!pickUserToken(cfg).token) {
-    return db.listChannels();
-  }
-
-  return runWithFreshToken(db, cfg, async (token) => {
-    const types = 'public_channel,private_channel,mpim,im';
-    let cursor = '';
-    const all = [];
-
-    for (let page = 0; page < maxPages; page += 1) {
-      const res = await slackCall('conversations.list', token, {
-        types,
-        exclude_archived: true,
-        limit: 100,
-        cursor: cursor || undefined,
-      });
-
-      for (const ch of res.channels || []) {
-        let kind = 'public_channel';
-        let name = ch.name || ch.id;
-        if (ch.is_im) {
-          kind = 'im';
-          const partner = await resolveUserInfo(db, token, ch.user);
-          name = `DM: ${partner.display_name || partner.name || ch.user || ch.id}`;
-        } else if (ch.is_mpim) {
-          kind = 'mpim';
-          name = ch.purpose?.value || ch.name || ch.id;
-        } else if (ch.is_private) {
-          kind = 'private_channel';
-        }
-
-        all.push({
-          id: ch.id,
-          name,
-          kind,
-          topic: ch.topic?.value || ch.purpose?.value || '',
-          is_member: ch.is_im ? true : ch.is_member !== false,
-          unread_count: 0,
-          last_ts: '0',
-        });
-      }
-
-      cursor = res.response_metadata?.next_cursor || '';
-      if (!cursor) break;
-    }
-
-    if (all.length > 0) {
-      db.upsertChannels(all);
-    }
-    return db.listChannels();
-  });
 }
 
 export async function syncIdentityChannels(
@@ -396,11 +290,11 @@ export async function syncIdentityChannels(
     return { newlyJoined: [], removed: [], total: 0, channels: [] };
   }
   if (!identity.accessToken) {
-    return { newlyJoined: [], removed: [], total: 0, channels: db.listIdentityChannels(identity.id) };
+    return { newlyJoined: [], removed: [], total: 0, channels: listJoinedChannels(db, identity) };
   }
 
   return runWithIdentityToken(db, identity, async (token, activeIdentity) => {
-    const types = 'public_channel,private_channel,mpim,im';
+    const types = conversationTypes(activeIdentity).join(',');
     let cursor = '';
     const all = [];
     const baselineTsByChannel = new Map();
@@ -414,17 +308,15 @@ export async function syncIdentityChannels(
       });
 
       for (const ch of res.channels || []) {
-        let kind = 'public_channel';
+        const kind = ch.is_im ? 'im' : ch.is_mpim ? 'mpim'
+          : ch.is_private ? 'private_channel' : 'public_channel';
+        if (!supportsConversation(activeIdentity, kind)) continue;
         let name = ch.name || ch.id;
-        if (ch.is_im) {
-          kind = 'im';
+        if (kind === 'im') {
           const partner = await resolveUserInfo(db, token, ch.user);
           name = `DM: ${partner.display_name || partner.name || ch.user || ch.id}`;
-        } else if (ch.is_mpim) {
-          kind = 'mpim';
+        } else if (kind === 'mpim') {
           name = ch.purpose?.value || ch.name || ch.id;
-        } else if (ch.is_private) {
-          kind = 'private_channel';
         }
 
         const existingMembership = db.getIdentityChannel(activeIdentity.id, ch.id);
@@ -478,7 +370,7 @@ export async function syncIdentityChannels(
     );
     return {
       ...reconcileRes,
-      channels: db.listIdentityChannels(activeIdentity.id),
+      channels: listJoinedChannels(db, activeIdentity),
     };
   });
 }
@@ -489,7 +381,7 @@ export async function listPublicChannelsForIdentity(db, identity, { maxPages = 3
   }
 
   return runWithIdentityToken(db, identity, async (token, activeIdentity) => {
-    const joinedIds = new Set(db.listIdentityChannels(activeIdentity.id).map((c) => c.id));
+    const joinedIds = new Set(listJoinedChannels(db, activeIdentity).map((c) => c.id));
     let cursor = '';
     const collected = [];
 
@@ -568,6 +460,53 @@ export async function joinPublicChannelAsIdentity(db, identity, channelId) {
     }
     throw err;
   }
+}
+
+// conversations.leave errors a person can act on, in their words.
+const LEAVE_ERRORS = {
+  cant_leave_general: 'Slack 不允许退出全员频道。',
+  cant_leave_permission_denied: '工作区管理员设置了不允许退出这个频道。',
+  last_member: '它是这个频道最后一个成员，Slack 不允许退出。',
+  user_is_restricted: '访客账号不能退出频道。',
+  method_not_supported_for_channel_type: '这类会话不能退出。',
+};
+
+// Leaves a channel through conversations.leave and drops it from the
+// identity's channels. A Bot needs channels:manage for a public channel and
+// groups:write for a private one. Not being in the channel counts as left.
+export async function leaveChannelAsIdentity(db, identity, channelId) {
+  const cleanId = String(channelId || '').trim();
+  if (!cleanId) {
+    throw new Error('缺少 channelId');
+  }
+  if (!identity?.accessToken) {
+    return { ok: false, missingScope: false, error: 'missing_token', message: '当前身份缺少 Slack Token' };
+  }
+
+  try {
+    await runWithIdentityToken(db, identity, (token) =>
+      slackCall(
+        'conversations.leave',
+        token,
+        { channel: cleanId },
+        { httpMethod: 'POST', retries: 0, timeoutMs: 8000 }
+      )
+    );
+  } catch (err) {
+    const code = err?.slackError || '';
+    if (!err?.slackData?.not_in_channel) {
+      if (code === 'missing_scope' || code === 'not_allowed_token_type') {
+        return { ok: false, missingScope: true, error: code, message: '当前身份缺少退出频道的权限' };
+      }
+      if (LEAVE_ERRORS[code]) {
+        return { ok: false, missingScope: false, error: code, message: LEAVE_ERRORS[code] };
+      }
+      throw err;
+    }
+  }
+
+  db.removeIdentityChannel(identity.id, cleanId);
+  return { ok: true, channelId: cleanId };
 }
 
 function formatMessageText(rawMsg, resolvedNamesMap) {
@@ -657,7 +596,6 @@ async function syncHistoryWithToken(
   {
     limit = 40,
     oldest = null,
-    incrementUnread = false,
     syncUpdatedThreads = false,
     maxThreadsToSync = 3,
     retries = 2,
@@ -680,9 +618,7 @@ async function syncHistoryWithToken(
   const normalized = await normalizeSlackMessages(db, token, channelId, rawMsgs, 'poll', {
     extraNamesMap,
   });
-  const { inserted: topInserted, messages: topNewlyInserted } = db.upsertMessages(normalized, {
-    incrementUnreadForInactive: incrementUnread,
-  });
+  const { inserted: topInserted, messages: topNewlyInserted } = db.upsertMessages(normalized);
 
   let totalInserted = topInserted;
   const allNewlyInserted = [...topNewlyInserted];
@@ -715,9 +651,7 @@ async function syncHistoryWithToken(
             'thread_poll',
             { extraNamesMap }
           );
-          const { inserted: repInserted, messages: repNew } = db.upsertMessages(repNorm, {
-            incrementUnreadForInactive: false,
-          });
+          const { inserted: repInserted, messages: repNew } = db.upsertMessages(repNorm);
           totalInserted += repInserted;
           allNewlyInserted.push(...repNew);
         } catch {
@@ -735,37 +669,6 @@ async function syncHistoryWithToken(
   };
 }
 
-export async function syncChannelHistory(
-  db,
-  cfg,
-  channelId,
-  {
-    limit = 40,
-    oldest = null,
-    incrementUnread = false,
-    syncUpdatedThreads = false,
-    maxThreadsToSync = 3,
-    retries = 2,
-    timeoutMs = 10000,
-  } = {}
-) {
-  if (!pickUserToken(cfg).token || !channelId) {
-    return { fetched: 0, inserted: 0, newlyInserted: [], messages: db.listMessages(channelId, { limit }) };
-  }
-
-  return runWithFreshToken(db, cfg, (token) =>
-    syncHistoryWithToken(db, token, channelId, {
-      limit,
-      oldest,
-      incrementUnread,
-      syncUpdatedThreads,
-      maxThreadsToSync,
-      retries,
-      timeoutMs,
-    })
-  );
-}
-
 export async function syncIdentityChannelHistory(
   db,
   cfg,
@@ -780,6 +683,9 @@ export async function syncIdentityChannelHistory(
     timeoutMs = 10000,
   } = {}
 ) {
+  if (identity?.kind === 'bot' && !getJoinedChannel(db, identity, channelId)) {
+    return { fetched: 0, inserted: 0, newlyInserted: [], messages: [] };
+  }
   if (!identity?.accessToken || !channelId) {
     return { fetched: 0, inserted: 0, newlyInserted: [], messages: db.listMessages(channelId, { limit }) };
   }
@@ -789,7 +695,6 @@ export async function syncIdentityChannelHistory(
     syncHistoryWithToken(db, token, channelId, {
       limit,
       oldest,
-      incrementUnread: false,
       syncUpdatedThreads,
       maxThreadsToSync,
       retries,
@@ -797,35 +702,6 @@ export async function syncIdentityChannelHistory(
       extraNamesMap,
     })
   );
-}
-
-export async function syncThreadReplies(
-  db,
-  cfg,
-  channelId,
-  threadTs,
-  { limit = 100, retries = 0, timeoutMs = 8000 } = {}
-) {
-  if (!pickUserToken(cfg).token || !channelId || !threadTs) {
-    return db.listThreadMessages(channelId, threadTs, { limit });
-  }
-
-  return runWithFreshToken(db, cfg, async (token) => {
-    const res = await slackCall(
-      'conversations.replies',
-      token,
-      {
-        channel: channelId,
-        ts: threadTs,
-        limit: Math.max(1, Math.min(100, limit)),
-      },
-      { retries, timeoutMs }
-    );
-
-    const normalized = await normalizeSlackMessages(db, token, channelId, res.messages || [], 'thread_poll');
-    db.upsertMessages(normalized, { incrementUnreadForInactive: false });
-    return db.listThreadMessages(channelId, threadTs, { limit });
-  });
 }
 
 export async function syncIdentityThreadReplies(
@@ -836,6 +712,7 @@ export async function syncIdentityThreadReplies(
   threadTs,
   { limit = 100, retries = 0, timeoutMs = 8000 } = {}
 ) {
+  if (identity?.kind === 'bot' && !getJoinedChannel(db, identity, channelId)) return [];
   if (!identity?.accessToken || !channelId || !threadTs) {
     return db.listThreadMessages(channelId, threadTs, { limit });
   }
@@ -861,8 +738,61 @@ export async function syncIdentityThreadReplies(
       'thread_poll',
       { extraNamesMap }
     );
-    db.upsertMessages(normalized, { incrementUnreadForInactive: false });
+    db.upsertMessages(normalized);
     return db.listThreadMessages(channelId, threadTs, { limit });
+  });
+}
+
+// A Slack file the identity can see: files.info for its current metadata and
+// links (and the files:read check), then the original or a thumbnail. Slack
+// answers a download it refuses with its sign-in page, so HTML in place of a
+// file counts as a refusal.
+export async function fetchSlackFileAsIdentity(
+  db,
+  identity,
+  fileId,
+  { variant = 'original', maxBytes = 0, thumbWidth = 360, timeoutMs = 30000, local = null } = {}
+) {
+  return runWithIdentityToken(db, identity, async (token) => {
+    const info = await slackCall('files.info', token, { file: fileId }, { retries: 1, timeoutMs: 10000 });
+    const file = info.file || {};
+    let url = '';
+    if (variant === 'thumbnail') {
+      url = pickThumbnail(file, thumbWidth)?.url || '';
+    } else {
+      url = file.url_private_download || file.url_private || '';
+    }
+    if (!url) return { file, bytes: null, mimetype: '' };
+    if (variant === 'original' && maxBytes && Number(file.size) > maxBytes) {
+      return { file, bytes: null, mimetype: '', tooLarge: true };
+    }
+    // A copy saved earlier skips the download; files.info above still checks access.
+    const saved = local ? local(file) : null;
+    if (saved) {
+      const type = variant === 'thumbnail' ? '' : String(file.mimetype || '');
+      return { file, bytes: saved, mimetype: type, saved: true };
+    }
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: 'follow',
+      signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) {
+      const err = new Error(`Slack file download failed: HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const mimetype = String(res.headers.get('content-type') || file.mimetype || '').split(';')[0].trim();
+    if (mimetype === 'text/html' && !/html/i.test(String(file.mimetype || ''))) {
+      const err = new Error('Slack refused the file download');
+      err.slackError = 'download_refused';
+      throw err;
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (maxBytes && bytes.length > maxBytes) {
+      return { file, bytes: null, mimetype, tooLarge: true };
+    }
+    return { file, bytes, mimetype };
   });
 }
 
@@ -983,62 +913,106 @@ export function formatOutgoingMentions(text, users = []) {
   return { slackText: slackOut, displayText: displayOut, resolvedCount };
 }
 
-export async function postMessage(db, cfg, { channelId, text, threadTs = null } = {}) {
-  const cleanText = String(text || '').trim();
-  if (!channelId) throw new Error('channelId is required');
-  if (!cleanText) throw new Error('Message text cannot be empty');
-
-  let users = buildKnownMentionUsers(db, cfg);
-  if (users.length === 0 && /@[^\s]/.test(cleanText)) {
-    await syncWorkspaceUsers(db, cfg).catch(() => {});
-    users = buildKnownMentionUsers(db, cfg);
-  }
-  const { slackText, displayText } = formatOutgoingMentions(cleanText, users);
-
-  return runWithFreshToken(db, cfg, async (token) => {
-    const payload = {
-      channel: channelId,
-      text: slackText,
-    };
-    if (threadTs) {
-      payload.thread_ts = threadTs;
-    }
-
-    const res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
-    const ts = String(res.ts || (Date.now() / 1000).toFixed(6));
-    const msgObj = res.message || {};
-    const userId = msgObj.user || msgObj.bot_id || 'self';
-    const userInfo = msgObj.user ? await resolveUserInfo(db, token, msgObj.user) : null;
-
-    const record = {
-      channel_id: channelId,
-      ts,
-      thread_ts: threadTs || null,
-      user_id: userId,
-      user_name: userInfo?.display_name || msgObj.username || msgObj.bot_profile?.name || 'You',
-      text: displayText,
-      reply_count: 0,
-      reactions: [],
-      source: 'sent',
-      raw_json: JSON.stringify(res.message || res),
-    };
-    db.upsertMessages([record], { incrementUnreadForInactive: false });
-    if (threadTs) {
-      db.bumpParentReplyCount(channelId, threadTs);
-    }
-    return record;
-  });
+// Where a file was shared: one { channelId, ts } per message that carries it.
+function fileShares(file) {
+  return [file?.shares?.public, file?.shares?.private].flatMap((byChannel) =>
+    Object.entries(byChannel || {}).flatMap(([channelId, list]) =>
+      (Array.isArray(list) ? list : []).map((share) => ({ channelId, ts: String(share?.ts || '') }))
+    )
+  );
 }
 
+const UPLOAD_TIMEOUT_MS = 120000;
+
+// Why Slack does not take a file, in words.
+const UPLOAD_ERRORS = {
+  file_uploads_disabled: '这个工作区关闭了上传文件。',
+  file_uploads_except_images_disabled: '这个工作区只允许上传图片。',
+  file_type_not_allowed: '这个工作区不允许上传这种类型的文件。',
+  blocked_file_type: '这个工作区不允许上传这种类型的文件。',
+  file_upload_size_restricted: '文件超过了这个工作区的大小限制。',
+  storage_limit_reached: '这个工作区的文件空间已满。',
+  file_upload_quota_exceeded: '这个账号本月的上传额度已用完。',
+  slack_connect_blocked_file_type: '与外部组织共享的频道不接收这种类型的文件。',
+  slack_connect_file_upload_sharing_blocked: '与外部组织共享的频道不允许上传文件。',
+  posting_to_channel_denied: '这个身份不能在这个频道发消息。',
+  not_in_channel: '这个身份还没有加入这个频道。',
+};
+
+// Slack takes a file in three steps: an address to upload to, the bytes, and one
+// call that shares every file in a single message. Nothing shows up in the
+// channel before the last step, so a file that fails leaves no half message.
+async function shareFiles(token, identity, { channelId, text, threadTs, files }) {
+  let uploaded;
+  try {
+    uploaded = await Promise.all(
+      files.map(async ({ name, bytes }) => {
+        const slot = await slackCall(
+          'files.getUploadURLExternal',
+          token,
+          { filename: name, length: bytes.length },
+          { httpMethod: 'POST', form: true }
+        );
+        const res = await fetch(slot.upload_url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: bytes,
+          signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`上传「${name}」失败：HTTP ${res.status}`);
+        return { id: String(slot.file_id), title: name };
+      })
+    );
+    const share = { files: uploaded, channel_id: channelId };
+    if (text) share.initial_comment = text;
+    if (threadTs) share.thread_ts = threadTs;
+    await slackCall('files.completeUploadExternal', token, share, { httpMethod: 'POST', timeoutMs: 30000 });
+  } catch (err) {
+    if (UPLOAD_ERRORS[err?.slackError]) err.message = `附件没有发出：${UPLOAD_ERRORS[err.slackError]}`;
+    throw err;
+  }
+  return findSharedMessage(token, identity, { channelId, text, threadTs, uploaded });
+}
+
+// Slack answers before it posted the message: files.info names the message once
+// it is there. Answers null when Slack takes longer, or the identity may not
+// read files; the next sync brings the message then.
+async function findSharedMessage(token, identity, { channelId, text, threadTs, uploaded }) {
+  const readFile = (id) => slackCall('files.info', token, { file: id }, { retries: 0 }).then((res) => res.file);
+  for (const waitMs of [0, 500, 1000, 1500, 2000, 3000]) {
+    if (waitMs) await sleep(waitMs);
+    let first;
+    try {
+      first = await readFile(uploaded[0].id);
+    } catch (err) {
+      if (err?.slackError === 'missing_scope') return null;
+      continue;
+    }
+    const share = fileShares(first).find((s) => s.channelId === channelId && s.ts);
+    if (!share) continue;
+    const rest = await Promise.all(
+      uploaded.slice(1).map(({ id, title }) => readFile(id).catch(() => ({ id, name: title })))
+    );
+    const message = { type: 'message', ts: share.ts, user: first.user || identity.userId, text, files: [first, ...rest] };
+    if (identity.botId) message.bot_id = identity.botId;
+    if (threadTs) message.thread_ts = threadTs;
+    return { ts: share.ts, message };
+  }
+  return null;
+}
+
+// Sends text, files ({ name, bytes }) or both as one message, and caches it.
+// Answers the cached row, or null when Slack took the files but has not posted
+// their message yet.
 export async function postMessageAsIdentity(
   db,
   cfg,
   identity,
-  { channelId, text, threadTs = null, source = 'agent_sent' } = {}
+  { channelId, text, threadTs = null, files = [], source = 'agent_sent' } = {}
 ) {
   const cleanText = String(text || '').trim();
   if (!channelId) throw new Error('channelId is required');
-  if (!cleanText) throw new Error('Message text cannot be empty');
+  if (!cleanText && files.length === 0) throw new Error('Message text cannot be empty');
 
   let users = buildKnownMentionUsers(db, cfg);
   if (users.length === 0 && /@[^\s]/.test(cleanText)) {
@@ -1048,15 +1022,20 @@ export async function postMessageAsIdentity(
   const { slackText, displayText } = formatOutgoingMentions(cleanText, users);
 
   return runWithIdentityToken(db, identity, async (token, activeIdentity) => {
-    const payload = {
-      channel: channelId,
-      text: slackText,
-    };
-    if (threadTs) {
-      payload.thread_ts = threadTs;
+    let res;
+    if (files.length > 0) {
+      res = await shareFiles(token, activeIdentity, { channelId, text: slackText, threadTs, files });
+      if (!res) return null;
+    } else {
+      const payload = {
+        channel: channelId,
+        text: slackText,
+      };
+      if (threadTs) {
+        payload.thread_ts = threadTs;
+      }
+      res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
     }
-
-    const res = await slackCall('chat.postMessage', token, payload, { httpMethod: 'POST' });
     const ts = String(res.ts || (Date.now() / 1000).toFixed(6));
     const msgObj = res.message || {};
     const userId = msgObj.user || activeIdentity.userId || msgObj.bot_id || activeIdentity.botId || 'self';
@@ -1077,13 +1056,13 @@ export async function postMessageAsIdentity(
       thread_ts: threadTs || null,
       user_id: userId,
       user_name: resolvedName,
-      text: displayText,
+      text: displayText || formatMessageText(msgObj),
       reply_count: 0,
       reactions: [],
       source,
       raw_json: JSON.stringify(res.message || res),
     };
-    db.upsertMessages([record], { incrementUnreadForInactive: false });
+    db.upsertMessages([record]);
     db.ensureIdentityChannel(activeIdentity.id, channelId);
     if (threadTs) {
       db.bumpParentReplyCount(channelId, threadTs);
@@ -1112,32 +1091,25 @@ export function formatQuotedText(quoteMsg, replyText) {
     : `> *${author}*：\n${quotedLines.join('\n')}`;
 }
 
-export async function deleteMessage(db, cfg, { channelId, ts } = {}) {
-  const cleanChannel = String(channelId || '').trim();
-  const cleanTs = String(ts || '').trim();
-  if (!cleanChannel) throw new Error('channelId is required');
-  if (!cleanTs) throw new Error('ts is required');
-
-  return runWithFreshToken(db, cfg, async (token) => {
-    try {
-      await slackCall(
-        'chat.delete',
-        token,
-        { channel: cleanChannel, ts: cleanTs },
-        { httpMethod: 'POST', retries: 0, timeoutMs: 8000 }
-      );
-    } catch (err) {
-      if (err?.slackError === 'cant_delete_message') {
-        throw new Error('无法撤回该消息：Slack 仅允许撤回本人发送的消息');
+// A recalled message leaves its files behind in Slack. Deletes the ones the
+// plugin uploaded with it, unless someone shared them elsewhere since, and
+// answers the names of those that are still there.
+async function deleteUploads(token, message, channelId) {
+  if (!['agent_sent', 'ui_sent'].includes(message?.source)) return [];
+  const kept = await Promise.all(
+    (message.files || []).map(async ({ id, name }) => {
+      try {
+        const { file } = await slackCall('files.info', token, { file: id }, { retries: 0 });
+        const elsewhere = fileShares(file).some((s) => s.channelId !== channelId || s.ts !== message.ts);
+        if (elsewhere || file?.has_more_shares) return name;
+        await slackCall('files.delete', token, { file: id }, { httpMethod: 'POST', retries: 1 });
+        return '';
+      } catch (err) {
+        return ['file_not_found', 'file_deleted'].includes(err?.slackError) ? '' : name;
       }
-      if (err?.slackError !== 'message_not_found') {
-        throw err;
-      }
-    }
-
-    const res = db.deleteMessage(cleanChannel, cleanTs);
-    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
-  });
+    })
+  );
+  return kept.filter(Boolean);
 }
 
 export async function deleteMessageAsIdentity(db, cfg, identity, { channelId, ts } = {}) {
@@ -1163,35 +1135,9 @@ export async function deleteMessageAsIdentity(db, cfg, identity, { channelId, ts
       }
     }
 
+    const filesKept = await deleteUploads(token, db.getMessage(cleanChannel, cleanTs), cleanChannel);
     const res = db.deleteMessage(cleanChannel, cleanTs);
-    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res };
-  });
-}
-
-export async function searchSlackApiMessages(db, cfg, query, { count = 20 } = {}) {
-  if (!cfg.userToken) {
-    return { usedSlackApi: false, results: db.searchMessages(query, { limit: count }) };
-  }
-  return runWithFreshToken(db, cfg, async (token) => {
-    const res = await slackCall('search.messages', token, {
-      query,
-      count: Math.max(1, Math.min(50, count)),
-      sort: 'timestamp',
-      sort_dir: 'desc',
-    });
-    const matches = res.messages?.matches || [];
-    const results = matches.map((m) => ({
-      channel_id: m.channel?.id || '',
-      channel_name: m.channel?.name || m.channel?.id || '',
-      ts: String(m.ts || ''),
-      thread_ts: m.thread_ts || null,
-      user_id: m.user || '',
-      user_name: m.username || m.user || 'Unknown',
-      text: m.text || '',
-      permalink: m.permalink || '',
-      source: 'slack_search',
-    }));
-    return { usedSlackApi: true, results };
+    return { ok: true, channelId: cleanChannel, ts: cleanTs, ...res, filesKept };
   });
 }
 
@@ -1206,7 +1152,7 @@ export async function searchMessagesAsIdentity(
   if (!cleanQuery || !identity) {
     return { usedSlackApi: false, results: [] };
   }
-  const joined = db.listIdentityChannels(identity.id);
+  const joined = listJoinedChannels(db, identity);
   const joinedIds = joined.map((c) => c.id);
   const joinedIdSet = new Set(joinedIds);
 

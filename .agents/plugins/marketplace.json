@@ -1,0 +1,14 @@
+{
+  "name": "slack-sidebar-local",
+  "interface": {
+    "displayName": "Slack Sidebar App · 本机"
+  },
+  "plugins": [
+    {
+      "name": "slack-sidebar",
+      "source": { "source": "local", "path": "./plugins/slack-sidebar" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Communication"
+    }
+  ]
+}

@@ -38,11 +38,13 @@ function MessageScrollerViewport({
   className,
   ...props
 }: React.ComponentProps<typeof MessageScrollerPrimitive.Viewport>) {
+  // Hiding a non-overlay scrollbar during auto-scroll changes the wrap width
+  // and can cause ResizeObserver to keep triggering another scroll to the end.
   return (
     <MessageScrollerPrimitive.Viewport
       data-slot="message-scroller-viewport"
       className={cn(
-        "size-full min-h-0 min-w-0 scrollbar-thin overflow-y-auto overscroll-contain data-autoscrolling:scrollbar-none data-pending-scroll:invisible",
+        "size-full min-h-0 min-w-0 scrollbar-thin overflow-y-auto overscroll-contain data-pending-scroll:invisible",
         className
       )}
       {...props}

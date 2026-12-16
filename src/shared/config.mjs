@@ -1,35 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getConfigPath, getDataDir } from './paths.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { getSafeTargetSummary, listHostAdapterIds, listHostAdapters, normalizeIdentityTarget } from '../hosts/index.mjs';
+import { getConfigPath, getDataDir, getDbPath } from './paths.mjs';
 
-export const DEFAULT_CONFIG = {
-  schemaVersion: 3,
-  userToken: '',
-  refreshToken: '',
-  tokenExpiresAt: 0,
-  teamName: '',
+const DEFAULT_CONFIG = {
+  schemaVersion: 4,
   pollIntervalSec: 3,
-  wakeup: {
-    enabled: false,
-    mode: 'active-pane', // 'active-pane' | 'send-message' | 'new-conversation'
-    targetConversationId: '',
-    triggerOnSelfMention: true,
-    triggerOnDirectMessage: true,
-    triggerOnAllMessages: false,
-    triggerKeywords: [],
-    watchedChannelsOnly: false,
-    activeChannelOnly: true,
-    cooldownSec: 0,
-  },
-  identities: [],
-  appFactory: {
-    configToken: '',
-    configRefreshToken: '',
-    expiresAt: 0,
-    teamId: '',
-    userId: '',
-  },
 };
 
 function clampPollInterval(val) {
@@ -93,7 +71,7 @@ function sanitizeIdentitySlug(rawId) {
     .slice(0, 48);
 }
 
-export function makeIdentityId(kind = 'bot', preferredName = '', existingIds = []) {
+function makeIdentityId(kind = 'bot', preferredName = '', existingIds = []) {
   const prefix = kind === 'user' ? 'user' : 'bot';
   const existing = new Set(
     Array.from(existingIds || []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean)
@@ -128,6 +106,7 @@ export function normalizeIdentity(raw = {}) {
       ? src.listenScope
       : defaultListenScope;
 
+  const target = normalizeIdentityTarget(src.target);
   const now = Date.now();
   return {
     id,
@@ -147,17 +126,13 @@ export function normalizeIdentity(raw = {}) {
     tokenExpiresAt: clampNonNegInt(src.tokenExpiresAt),
     enabled: typeof src.enabled === 'boolean' ? src.enabled : true,
     listenScope,
-    boundConversationId:
-      typeof src.boundConversationId === 'string' ? src.boundConversationId.trim() : '',
     boundConversationAt: clampNonNegInt(src.boundConversationAt),
+    target,
     wakeup: {
       enabled: typeof srcWake.enabled === 'boolean' ? srcWake.enabled : true,
       triggerOnMention:
         typeof srcWake.triggerOnMention === 'boolean' ? srcWake.triggerOnMention : true,
-      triggerOnDirectMessage:
-        typeof srcWake.triggerOnDirectMessage === 'boolean'
-          ? srcWake.triggerOnDirectMessage
-          : true,
+      triggerOnDirectMessage: kind === 'user' && srcWake.triggerOnDirectMessage !== false,
       triggerOnAllMessages: Boolean(srcWake.triggerOnAllMessages),
       triggerKeywords: normalizeKeywords(srcWake.triggerKeywords),
       maxAutomatedHops: clampMaxAutomatedHops(srcWake.maxAutomatedHops, 10),
@@ -181,71 +156,30 @@ function normalizeAppFactory(raw = {}) {
   };
 }
 
+// The manager app of each workspace, by team ID (src/shared/app-manager.mjs).
+function normalizeAppManagers(raw) {
+  const out = {};
+  for (const [teamId, src] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+    const text = (key) => (typeof src?.[key] === 'string' ? src[key].trim() : '');
+    if (!teamId || !text('appId')) continue;
+    out[teamId] = {
+      appId: text('appId'),
+      clientId: text('clientId'),
+      clientSecret: text('clientSecret'),
+      accessToken: text('accessToken'),
+      refreshToken: text('refreshToken'),
+      tokenExpiresAt: clampNonNegInt(src.tokenExpiresAt),
+    };
+  }
+  return out;
+}
+
 function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const srcWakeup = src.wakeup && typeof src.wakeup === 'object' ? src.wakeup : {};
-  const wakeupMode = ['active-pane', 'new-conversation', 'send-message'].includes(srcWakeup.mode)
-    ? srcWakeup.mode
-    : 'active-pane';
-
-  const userToken = typeof src.userToken === 'string' ? src.userToken.trim() : '';
-  const refreshToken = typeof src.refreshToken === 'string' ? src.refreshToken.trim() : '';
-  const tokenExpiresAt = clampNonNegInt(src.tokenExpiresAt);
-  const teamName = typeof src.teamName === 'string' ? src.teamName.trim() : '';
-
-  const normalizedLegacyWakeup = {
-    enabled: Boolean(srcWakeup.enabled),
-    mode: wakeupMode,
-    targetConversationId:
-      typeof srcWakeup.targetConversationId === 'string'
-        ? srcWakeup.targetConversationId.trim()
-        : '',
-    triggerOnSelfMention:
-      typeof srcWakeup.triggerOnSelfMention === 'boolean'
-        ? srcWakeup.triggerOnSelfMention
-        : DEFAULT_CONFIG.wakeup.triggerOnSelfMention,
-    triggerOnDirectMessage:
-      typeof srcWakeup.triggerOnDirectMessage === 'boolean'
-        ? srcWakeup.triggerOnDirectMessage
-        : DEFAULT_CONFIG.wakeup.triggerOnDirectMessage,
-    triggerOnAllMessages: Boolean(srcWakeup.triggerOnAllMessages),
-    triggerKeywords: normalizeKeywords(srcWakeup.triggerKeywords),
-    watchedChannelsOnly: Boolean(srcWakeup.watchedChannelsOnly),
-    activeChannelOnly:
-      typeof srcWakeup.activeChannelOnly === 'boolean'
-        ? srcWakeup.activeChannelOnly
-        : DEFAULT_CONFIG.wakeup.activeChannelOnly,
-    cooldownSec: clampCooldown(srcWakeup.cooldownSec, DEFAULT_CONFIG.wakeup.cooldownSec),
-  };
-
-  let rawIdentities = Array.isArray(src.identities) ? src.identities : null;
-  if (!rawIdentities && userToken) {
-    rawIdentities = [
-      {
-        id: 'user-default',
-        kind: 'user',
-        name: 'Slack User',
-        teamName,
-        accessToken: userToken,
-        refreshToken,
-        tokenExpiresAt,
-        listenScope: normalizedLegacyWakeup.activeChannelOnly ? 'active_only' : 'all_joined',
-        boundConversationId: normalizedLegacyWakeup.targetConversationId,
-        wakeup: {
-          enabled: normalizedLegacyWakeup.enabled,
-          triggerOnMention: normalizedLegacyWakeup.triggerOnSelfMention,
-          triggerOnDirectMessage: normalizedLegacyWakeup.triggerOnDirectMessage,
-          triggerOnAllMessages: normalizedLegacyWakeup.triggerOnAllMessages,
-          triggerKeywords: normalizedLegacyWakeup.triggerKeywords,
-          cooldownSec: normalizedLegacyWakeup.cooldownSec,
-        },
-      },
-    ];
-  }
-
+  const rawIdentities = Array.isArray(src.identities) ? src.identities : [];
   const seenIds = new Set();
   const identities = [];
-  for (const item of rawIdentities || []) {
+  for (const item of rawIdentities) {
     if (!item || typeof item !== 'object') continue;
     const norm = normalizeIdentity(item);
     if (seenIds.has(norm.id)) continue;
@@ -254,29 +188,31 @@ function normalizeConfig(raw) {
   }
 
   return {
-    schemaVersion: 3,
-    userToken,
-    refreshToken,
-    tokenExpiresAt,
-    teamName,
+    schemaVersion: DEFAULT_CONFIG.schemaVersion,
     pollIntervalSec: clampPollInterval(src.pollIntervalSec),
-    wakeup: normalizedLegacyWakeup,
     identities,
     appFactory: normalizeAppFactory(src.appFactory),
+    appManagers: normalizeAppManagers(src.appManagers),
   };
 }
 
-export function loadStoredConfig() {
+function loadStoredConfig() {
   const cfgPath = getConfigPath();
   if (!fs.existsSync(cfgPath)) {
     return normalizeConfig({});
   }
+  const text = fs.readFileSync(cfgPath, 'utf8');
+  let raw;
   try {
-    const text = fs.readFileSync(cfgPath, 'utf8');
-    return normalizeConfig(JSON.parse(text));
+    raw = JSON.parse(text);
   } catch {
-    return normalizeConfig({});
+    // JSON.parse can include part of a credential in its error message.
+    throw new Error('Invalid Slack Sidebar config JSON. Correct the file before updating any identity.');
   }
+  if (raw?.schemaVersion !== DEFAULT_CONFIG.schemaVersion) {
+    throw new Error('Unsupported Slack Sidebar config schema. Start with an empty host profile.');
+  }
+  return normalizeConfig(raw);
 }
 
 export const CONFIG_SCHEMA_DOCS = [
@@ -298,6 +234,16 @@ export const CONFIG_SCHEMA_DOCS = [
     editableByModel: false,
     description:
       'Local pool of Slack Bot (xoxb-) and human User (xoxp-) identities. Tokens and client secrets are stored in 0600 config.json and masked from models.',
+  },
+  {
+    key: 'identities[].target',
+    type: 'HostTarget',
+    default: '{ adapter: <the adapter of this host\'s conversations>, sessionId: "", cwd: "", ... }',
+    env: listHostAdapters().map((host) => host.binary?.envVar).filter(Boolean).join(' / '),
+    secret: false,
+    editableByModel: false,
+    description:
+      `Per-identity offline dispatch target adapter (${listHostAdapterIds().join(', ')}), sessionId, cwd, and CLI execution policy.`,
   },
   {
     key: 'listenScope',
@@ -330,244 +276,46 @@ export const CONFIG_SCHEMA_DOCS = [
       'Slack App Configuration Token & auto-rotating refresh token (xoxe-1-) used to create Slack Bot Apps on demand via apps.manifest.create.',
   },
   {
-    key: 'wakeup.enabled',
-    type: 'boolean',
-    default: false,
-    env: 'SLACK_WAKEUP_ENABLED',
-    secret: false,
-    editableByModel: true,
-    description:
-      'Enable automatic wakeup notification on matched Slack messages (per-identity setting takes precedence in multi-identity mode).',
-  },
-  {
-    key: 'wakeup.mode',
-    type: 'enum(active-pane|send-message|new-conversation)',
-    default: 'active-pane',
-    env: 'SLACK_WAKEUP_MODE',
-    secret: false,
-    editableByModel: true,
-    description:
-      'Legacy wakeup dispatch mode: wake the active side panel, send-message, or new-conversation.',
-  },
-  {
-    key: 'wakeup.targetConversationId',
-    type: 'string',
-    default: '',
-    env: 'SLACK_WAKEUP_CONVERSATION_ID',
-    secret: false,
-    editableByModel: true,
-    description: 'Legacy target Antigravity conversation ID (replaced by per-identity boundConversationId).',
-  },
-  {
-    key: 'wakeup.triggerOnSelfMention',
-    type: 'boolean',
-    default: true,
-    env: 'SLACK_WAKEUP_SELF_MENTION',
-    secret: false,
-    editableByModel: true,
-    description: 'Trigger auto-wakeup when @identity (user ID, handle, or aliases) is mentioned.',
-  },
-  {
-    key: 'wakeup.triggerOnDirectMessage',
-    type: 'boolean',
-    default: true,
-    env: 'SLACK_WAKEUP_DM',
-    secret: false,
-    editableByModel: true,
-    description: 'Trigger auto-wakeup on incoming 1:1 Direct Messages (DMs) without needing @mention.',
-  },
-  {
-    key: 'wakeup.triggerOnAllMessages',
-    type: 'boolean',
-    default: false,
-    env: 'SLACK_WAKEUP_ALL_MESSAGES',
-    secret: false,
-    editableByModel: true,
-    description: 'Trigger auto-wakeup on every incoming non-self message in eligible channels.',
-  },
-  {
-    key: 'wakeup.triggerKeywords',
-    type: 'string[]',
-    default: [],
-    env: 'SLACK_WAKEUP_KEYWORDS',
-    secret: false,
-    editableByModel: true,
-    description: 'Optional case-insensitive keywords that trigger auto-wakeup.',
-  },
-  {
-    key: 'wakeup.watchedChannelsOnly',
-    type: 'boolean',
-    default: false,
-    env: 'SLACK_WAKEUP_WATCHED_ONLY',
-    secret: false,
-    editableByModel: true,
-    description: 'Legacy watched-channel filter (superseded by per-identity channel mute & listenScope).',
-  },
-  {
-    key: 'wakeup.activeChannelOnly',
-    type: 'boolean',
-    default: true,
-    env: 'SLACK_WAKEUP_ACTIVE_ONLY',
-    secret: false,
-    editableByModel: true,
-    description: 'Legacy active-channel filter (maps to listenScope=active_only).',
-  },
-  {
-    key: 'wakeup.cooldownSec',
-    type: 'integer(0..3600)',
-    default: 0,
-    env: 'SLACK_WAKEUP_COOLDOWN_SEC',
-    secret: false,
-    editableByModel: true,
-    description: 'Minimum seconds between auto-wakeup triggers per channel (0 = no cooldown).',
-  },
-  {
-    key: 'userToken',
-    type: 'secret(xoxp-/xoxe.xoxp-)',
-    default: '',
-    env: 'SLACK_USER_TOKEN',
+    key: 'appManagers',
+    type: 'secret(AppManager by team ID)',
+    default: {},
+    env: '',
     secret: true,
     editableByModel: false,
-    description: 'Legacy Slack User OAuth Token (migrated automatically into identities[]).',
+    description:
+      'The Slack app of each workspace that installs token-added Bots again when they need new scopes. Slack ties a Bot app to its manager for good, so keep it.',
   },
-  {
-    key: 'refreshToken',
-    type: 'secret(xoxe-)',
-    default: '',
-    env: 'SLACK_REFRESH_TOKEN',
-    secret: true,
-    editableByModel: false,
-    description: 'Single-use rotating Slack refresh token (never exposed to the model).',
-  },
-  {
-    key: 'tokenExpiresAt',
-    type: 'number',
-    default: 0,
-    env: 'SLACK_TOKEN_EXPIRES_AT',
-    secret: false,
-    editableByModel: false,
-    description: 'Epoch timestamp in milliseconds when the current rotating Slack token expires.',
-  },
+  ...[
+    ['enabled', 'boolean', true, 'Notify the bound session when a Slack event matches.'],
+    ['triggerOnMention', 'boolean', true, 'Match a mention of this identity.'],
+    ['triggerOnDirectMessage', 'boolean', true, 'Match direct messages for human accounts only. Always off for Bots.'],
+    ['triggerOnAllMessages', 'boolean', false, 'Match every incoming message in scope.'],
+    ['triggerKeywords', 'string[]', [], 'Match one or more configured keywords.'],
+    ['cooldownSec', 'integer(0..3600)', 0, 'Minimum interval between notifications for a channel.'],
+  ].map(([name, type, value, description]) => ({
+    key: 'wakeup.' + name, type, default: value, description, env: '', secret: false, editableByModel: true,
+  })),
 ];
 
-function parseEnvBool(raw) {
-  if (raw === undefined || raw === null || raw === '') return undefined;
-  const s = String(raw).trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
-  if (['0', 'false', 'no', 'off'].includes(s)) return false;
-  return undefined;
+export function loadConfig() {
+  const config = loadStoredConfig();
+  const interval = process.env.SLACK_POLL_INTERVAL_SEC?.trim();
+  if (interval) config.pollIntervalSec = clampPollInterval(interval);
+  return config;
 }
 
-export function loadConfig() {
-  const stored = loadStoredConfig();
-  const envUser = process.env.SLACK_USER_TOKEN?.trim();
-  const envRefresh = process.env.SLACK_REFRESH_TOKEN?.trim();
-  const envExpiresAt = process.env.SLACK_TOKEN_EXPIRES_AT?.trim();
-
-  const envPollInterval = process.env.SLACK_POLL_INTERVAL_SEC?.trim();
-  const envWakeEnabled = parseEnvBool(process.env.SLACK_WAKEUP_ENABLED);
-  const envWakeMode = process.env.SLACK_WAKEUP_MODE?.trim();
-  const envWakeConvId = process.env.SLACK_WAKEUP_CONVERSATION_ID?.trim();
-  const envWakeSelfMention = parseEnvBool(process.env.SLACK_WAKEUP_SELF_MENTION);
-  const envWakeDm = parseEnvBool(process.env.SLACK_WAKEUP_DM);
-  const envWakeAll = parseEnvBool(process.env.SLACK_WAKEUP_ALL_MESSAGES);
-  const envWakeKeywords = process.env.SLACK_WAKEUP_KEYWORDS?.trim();
-  const envWakeWatchedOnly = parseEnvBool(process.env.SLACK_WAKEUP_WATCHED_ONLY);
-  const envWakeActiveOnly = parseEnvBool(process.env.SLACK_WAKEUP_ACTIVE_ONLY);
-  const envWakeCooldown = process.env.SLACK_WAKEUP_COOLDOWN_SEC?.trim();
-
-  const nextWakeup = {
-    ...stored.wakeup,
-    enabled: envWakeEnabled !== undefined ? envWakeEnabled : stored.wakeup.enabled,
-    mode: envWakeMode || stored.wakeup.mode,
-    targetConversationId:
-      envWakeConvId !== undefined ? envWakeConvId : stored.wakeup.targetConversationId,
-    triggerOnSelfMention:
-      envWakeSelfMention !== undefined ? envWakeSelfMention : stored.wakeup.triggerOnSelfMention,
-    triggerOnDirectMessage:
-      envWakeDm !== undefined ? envWakeDm : stored.wakeup.triggerOnDirectMessage,
-    triggerOnAllMessages:
-      envWakeAll !== undefined ? envWakeAll : stored.wakeup.triggerOnAllMessages,
-    triggerKeywords:
-      envWakeKeywords !== undefined ? envWakeKeywords : stored.wakeup.triggerKeywords,
-    watchedChannelsOnly:
-      envWakeWatchedOnly !== undefined ? envWakeWatchedOnly : stored.wakeup.watchedChannelsOnly,
-    activeChannelOnly:
-      envWakeActiveOnly !== undefined ? envWakeActiveOnly : stored.wakeup.activeChannelOnly,
-    cooldownSec:
-      envWakeCooldown !== undefined && envWakeCooldown !== ''
-        ? Number(envWakeCooldown)
-        : stored.wakeup.cooldownSec,
-  };
-
-  let nextIdentities = [...stored.identities];
-  const defaultIdx = nextIdentities.findIndex((item) => item.id === 'user-default');
-  if (envUser || defaultIdx >= 0) {
-    const base =
-      defaultIdx >= 0
-        ? nextIdentities[defaultIdx]
-        : normalizeIdentity({
-            id: 'user-default',
-            kind: 'user',
-            name: 'Slack User',
-            teamName: stored.teamName,
-          });
-    const patchedDefault = normalizeIdentity({
-      ...base,
-      accessToken: envUser || base.accessToken,
-      refreshToken: envRefresh || base.refreshToken,
-      tokenExpiresAt:
-        envExpiresAt !== undefined && envExpiresAt !== ''
-          ? Number(envExpiresAt)
-          : base.tokenExpiresAt,
-      listenScope:
-        envWakeActiveOnly !== undefined
-          ? envWakeActiveOnly
-            ? 'active_only'
-            : 'all_joined'
-          : base.listenScope,
-      boundConversationId:
-        envWakeConvId !== undefined ? envWakeConvId : base.boundConversationId,
-      wakeup: {
-        ...base.wakeup,
-        enabled: envWakeEnabled !== undefined ? envWakeEnabled : base.wakeup.enabled,
-        triggerOnMention:
-          envWakeSelfMention !== undefined ? envWakeSelfMention : base.wakeup.triggerOnMention,
-        triggerOnDirectMessage:
-          envWakeDm !== undefined ? envWakeDm : base.wakeup.triggerOnDirectMessage,
-        triggerOnAllMessages:
-          envWakeAll !== undefined ? envWakeAll : base.wakeup.triggerOnAllMessages,
-        triggerKeywords:
-          envWakeKeywords !== undefined ? envWakeKeywords : base.wakeup.triggerKeywords,
-        cooldownSec:
-          envWakeCooldown !== undefined && envWakeCooldown !== ''
-            ? Number(envWakeCooldown)
-            : base.wakeup.cooldownSec,
-      },
-    });
-    if (defaultIdx >= 0) {
-      nextIdentities[defaultIdx] = patchedDefault;
-    } else if (envUser) {
-      nextIdentities = [patchedDefault, ...nextIdentities];
-    }
+// Each desktop thread can run its own MCP process. A rename protects readers
+// from partial files, but the entire read/modify/rename must be serialized too.
+function withConfigWriteLock(update) {
+  const lock = new DatabaseSync(getDbPath());
+  try {
+    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    const result = update();
+    lock.exec('COMMIT');
+    return result;
+  } finally {
+    lock.close();
   }
-
-  return normalizeConfig({
-    ...stored,
-    userToken: envUser || stored.userToken,
-    refreshToken: envRefresh || stored.refreshToken,
-    tokenExpiresAt:
-      envExpiresAt !== undefined && envExpiresAt !== ''
-        ? Number(envExpiresAt)
-        : stored.tokenExpiresAt,
-    teamName: stored.teamName,
-    pollIntervalSec:
-      envPollInterval !== undefined && envPollInterval !== ''
-        ? Number(envPollInterval)
-        : stored.pollIntervalSec,
-    wakeup: nextWakeup,
-    identities: nextIdentities,
-  });
 }
 
 function writeConfigAtomic(next) {
@@ -586,14 +334,18 @@ export function getIdentityById(cfg, identityId) {
   return cfg.identities.find((item) => item.id === target) || null;
 }
 
-export function upsertIdentityConfig(
+export function upsertIdentityConfig(input, options) {
+  return withConfigWriteLock(() => upsertLocked(input, options));
+}
+
+function upsertLocked(
   input,
-  { exclusiveConversationBinding = false } = {}
+  { exclusiveConversationBinding = false, requireAvailableFor = null } = {}
 ) {
   const current = loadStoredConfig();
   const src = input && typeof input === 'object' ? input : {};
   const now = Date.now();
-  const kind = src.kind === 'user' ? 'user' : undefined;
+  const kind = ['user', 'bot'].includes(src.kind) ? src.kind : undefined;
 
   let idx = -1;
   const requestedId = sanitizeIdentitySlug(src.id);
@@ -612,6 +364,10 @@ export function upsertIdentityConfig(
   }
 
   const prev = idx >= 0 ? current.identities[idx] : null;
+  if (requireAvailableFor && prev?.target.sessionId &&
+      (prev.target.adapter !== requireAvailableFor.adapter || prev.target.sessionId !== requireAvailableFor.sessionId)) {
+    throw new Error('该身份已绑定其他对话，请在身份列表中确认接管。');
+  }
   const resolvedKind = kind || prev?.kind || 'bot';
   const resolvedId =
     prev?.id ||
@@ -623,7 +379,20 @@ export function upsertIdentityConfig(
     );
 
   const clearTokens = src.clearTokens === true;
-  const clearBound = src.clearBoundConversation === true;
+  const prevSession = prev?.target.sessionId || '';
+  const srcTargetObj = src.target && typeof src.target === 'object' ? src.target : {};
+  const prevTargetObj = prev?.target && typeof prev.target === 'object' ? { ...prev.target } : {};
+  const adapterChanged =
+    typeof srcTargetObj.adapter === 'string' &&
+    srcTargetObj.adapter.trim().toLowerCase() !== (prevTargetObj.adapter || '');
+  if (adapterChanged && typeof srcTargetObj.autoCreateSession !== 'boolean') {
+    delete prevTargetObj.autoCreateSession;
+  }
+
+  const nextTarget = normalizeIdentityTarget({
+    ...prevTargetObj,
+    ...srcTargetObj,
+  });
 
   const merged = normalizeIdentity({
     ...(prev || {}),
@@ -658,20 +427,12 @@ export function upsertIdentityConfig(
       : src.tokenExpiresAt !== undefined
         ? src.tokenExpiresAt
         : prev?.tokenExpiresAt || 0,
-    boundConversationId: clearBound
-      ? ''
-      : typeof src.boundConversationId === 'string' && src.boundConversationId.trim()
-        ? src.boundConversationId.trim()
-        : prev?.boundConversationId || '',
-    boundConversationAt: clearBound
+    boundConversationAt: !nextTarget.sessionId
       ? 0
-      : src.boundConversationAt !== undefined
-        ? src.boundConversationAt
-        : typeof src.boundConversationId === 'string' &&
-            src.boundConversationId.trim() &&
-            src.boundConversationId.trim() !== (prev?.boundConversationId || '')
-          ? now
-          : prev?.boundConversationAt || 0,
+      : nextTarget.sessionId !== prevSession
+        ? now
+        : prev?.boundConversationAt || now,
+    target: nextTarget,
     wakeup: {
       ...(prev?.wakeup || {}),
       ...(src.wakeup && typeof src.wakeup === 'object' ? src.wakeup : {}),
@@ -687,34 +448,22 @@ export function upsertIdentityConfig(
     nextIdentities.push(merged);
   }
 
-  if (exclusiveConversationBinding && merged.boundConversationId) {
+  if (exclusiveConversationBinding && merged.target?.sessionId) {
     nextIdentities = nextIdentities.map((item) =>
-      item.id !== merged.id && item.boundConversationId === merged.boundConversationId
-        ? { ...item, boundConversationId: '', boundConversationAt: 0, updatedAt: now }
+      item.id !== merged.id &&
+      item.target.adapter === merged.target.adapter &&
+      item.target.sessionId === merged.target.sessionId
+        ? {
+            ...item,
+            boundConversationAt: 0,
+            target: { ...(item.target || {}), sessionId: '' },
+            updatedAt: now,
+          }
         : item
     );
   }
 
-  let nextUserToken = current.userToken;
-  let nextRefreshToken = current.refreshToken;
-  let nextTokenExpiresAt = current.tokenExpiresAt;
-  let nextTeamName = current.teamName;
-  if (merged.id === 'user-default') {
-    nextUserToken = merged.accessToken;
-    nextRefreshToken = merged.refreshToken;
-    nextTokenExpiresAt = merged.tokenExpiresAt;
-    nextTeamName = merged.teamName || nextTeamName;
-  }
-
-  const next = normalizeConfig({
-    ...current,
-    userToken: nextUserToken,
-    refreshToken: nextRefreshToken,
-    tokenExpiresAt: nextTokenExpiresAt,
-    teamName: nextTeamName,
-    identities: nextIdentities,
-  });
-
+  const next = normalizeConfig({ ...current, identities: nextIdentities });
   writeConfigAtomic(next);
   const config = loadConfig();
   return {
@@ -724,23 +473,23 @@ export function upsertIdentityConfig(
 }
 
 export function removeIdentityConfig(identityId) {
+  return withConfigWriteLock(() => removeIdentityLocked(identityId));
+}
+
+function removeIdentityLocked(identityId) {
   const current = loadStoredConfig();
   const target = String(identityId || '').trim().toLowerCase();
   const nextIdentities = current.identities.filter((item) => item.id !== target);
-  const clearingDefault = target === 'user-default';
-
-  const next = normalizeConfig({
-    ...current,
-    ...(clearingDefault
-      ? { userToken: '', refreshToken: '', tokenExpiresAt: 0, teamName: '' }
-      : {}),
-    identities: nextIdentities,
-  });
+  const next = normalizeConfig({ ...current, identities: nextIdentities });
   writeConfigAtomic(next);
   return loadConfig();
 }
 
 export function saveAppFactoryConfig(patch) {
+  return withConfigWriteLock(() => saveAppFactoryLocked(patch));
+}
+
+function saveAppFactoryLocked(patch) {
   const current = loadStoredConfig();
   const p = patch && typeof patch === 'object' ? patch : {};
   let nextFactory;
@@ -753,18 +502,19 @@ export function saveAppFactoryConfig(patch) {
       userId: '',
     };
   } else {
+    const configToken = typeof p.configToken === 'string' ? p.configToken.trim() : '';
+    // What was saved about another token does not hold for a new one.
+    const kept =
+      !configToken || configToken === current.appFactory.configToken ? current.appFactory : normalizeAppFactory();
     nextFactory = {
-      configToken:
-        typeof p.configToken === 'string' && p.configToken.trim()
-          ? p.configToken.trim()
-          : current.appFactory.configToken,
+      configToken: configToken || kept.configToken,
       configRefreshToken:
         typeof p.configRefreshToken === 'string' && p.configRefreshToken.trim()
           ? p.configRefreshToken.trim()
-          : current.appFactory.configRefreshToken,
-      expiresAt: p.expiresAt !== undefined ? clampNonNegInt(p.expiresAt) : current.appFactory.expiresAt,
-      teamId: typeof p.teamId === 'string' ? p.teamId.trim() : current.appFactory.teamId,
-      userId: typeof p.userId === 'string' ? p.userId.trim() : current.appFactory.userId,
+          : kept.configRefreshToken,
+      expiresAt: p.expiresAt !== undefined ? clampNonNegInt(p.expiresAt) : kept.expiresAt,
+      teamId: typeof p.teamId === 'string' ? p.teamId.trim() : kept.teamId,
+      userId: typeof p.userId === 'string' ? p.userId.trim() : kept.userId,
     };
   }
 
@@ -776,79 +526,25 @@ export function saveAppFactoryConfig(patch) {
   return loadConfig();
 }
 
-export function saveConfig(patch) {
-  const current = loadStoredConfig();
-  const p = patch && typeof patch === 'object' ? patch : {};
-
-  let nextUserToken = current.userToken;
-  let nextRefreshToken = current.refreshToken;
-  let nextTokenExpiresAt = current.tokenExpiresAt;
-  let nextIdentities = [...current.identities];
-
-  if (p.clearUserToken === true) {
-    nextUserToken = '';
-    nextRefreshToken = '';
-    nextTokenExpiresAt = 0;
-    if (!Array.isArray(p.identities)) {
-      nextIdentities = nextIdentities.filter((item) => item.id !== 'user-default');
-    }
-  } else {
-    if (typeof p.userToken === 'string' && p.userToken.trim()) {
-      nextUserToken = p.userToken.trim();
-    }
-    if (typeof p.refreshToken === 'string') {
-      nextRefreshToken = p.refreshToken.trim();
-    }
-    if (p.tokenExpiresAt !== undefined) {
-      nextTokenExpiresAt = clampNonNegInt(p.tokenExpiresAt);
-    }
-  }
-
-  if (Array.isArray(p.identities)) {
-    nextIdentities = p.identities;
-  } else if (typeof p.userToken === 'string' && p.userToken.trim()) {
-    const existingDefault = nextIdentities.find((item) => item.id === 'user-default');
-    const updatedDefault = normalizeIdentity({
-      ...(existingDefault || { id: 'user-default', kind: 'user', name: 'Slack User' }),
-      accessToken: nextUserToken,
-      refreshToken: nextRefreshToken,
-      tokenExpiresAt: nextTokenExpiresAt,
-      teamName: typeof p.teamName === 'string' ? p.teamName.trim() : current.teamName,
-    });
-    if (existingDefault) {
-      nextIdentities = nextIdentities.map((item) =>
-        item.id === 'user-default' ? updatedDefault : item
-      );
-    } else {
-      nextIdentities = [updatedDefault, ...nextIdentities];
-    }
-  }
-
-  const nextTeamName = typeof p.teamName === 'string' ? p.teamName.trim() : current.teamName;
-
-  const next = normalizeConfig({
-    ...current,
-    userToken: nextUserToken,
-    refreshToken: nextRefreshToken,
-    tokenExpiresAt: nextTokenExpiresAt,
-    teamName: nextTeamName,
-    pollIntervalSec: p.pollIntervalSec ?? current.pollIntervalSec,
-    wakeup: {
-      ...current.wakeup,
-      ...(p.wakeup && typeof p.wakeup === 'object' ? p.wakeup : {}),
-    },
-    identities: nextIdentities,
-    appFactory:
-      p.appFactory && typeof p.appFactory === 'object'
-        ? { ...current.appFactory, ...p.appFactory }
-        : current.appFactory,
+// Saves the manager app of a workspace, or forgets it when patch is null.
+export function saveAppManager(teamId, patch) {
+  return withConfigWriteLock(() => {
+    const current = loadStoredConfig();
+    const appManagers = { ...current.appManagers, [teamId]: patch && { ...current.appManagers[teamId], ...patch } };
+    writeConfigAtomic(normalizeConfig({ ...current, appManagers }));
+    return loadConfig().appManagers[teamId] || null;
   });
-
-  writeConfigAtomic(next);
-  return loadConfig();
 }
 
-export function maskToken(token) {
+export function saveConfig({ pollIntervalSec } = {}) {
+  return withConfigWriteLock(() => {
+    const current = loadStoredConfig();
+    writeConfigAtomic({ ...current, pollIntervalSec: clampPollInterval(pollIntervalSec ?? current.pollIntervalSec) });
+    return loadConfig();
+  });
+}
+
+function maskToken(token) {
   if (!token || typeof token !== 'string') return '';
   const trimmed = token.trim();
   if (trimmed.length <= 10) return '••••';
@@ -876,13 +572,13 @@ export function getSafeIdentitySummary(identity, runtime = {}) {
     tokenExpiresAt: identity.tokenExpiresAt || 0,
     enabled: Boolean(identity.enabled),
     listenScope: identity.listenScope || (identity.kind === 'user' ? 'active_only' : 'all_joined'),
-    boundConversationId: identity.boundConversationId || '',
     boundConversationAt: identity.boundConversationAt || 0,
+    target: getSafeTargetSummary(identity.target),
     canRemoteSearch: identity.kind === 'user',
     wakeup: {
       enabled: Boolean(identity.wakeup?.enabled),
       triggerOnMention: identity.wakeup?.triggerOnMention !== false,
-      triggerOnDirectMessage: identity.wakeup?.triggerOnDirectMessage !== false,
+      triggerOnDirectMessage: identity.kind === 'user' && identity.wakeup?.triggerOnDirectMessage !== false,
       triggerOnAllMessages: Boolean(identity.wakeup?.triggerOnAllMessages),
       triggerKeywords: [...(identity.wakeup?.triggerKeywords || [])],
       maxAutomatedHops: Number(identity.wakeup?.maxAutomatedHops ?? 10),
@@ -913,28 +609,10 @@ export function getSafeAppFactorySummary(appFactory, authNotice = null) {
 export function getSafeConfigSummary(cfg = loadConfig()) {
   const identities = (cfg.identities || []).map((id) => getSafeIdentitySummary(id));
   return {
-    schemaVersion: 3,
-    hasUserToken: Boolean(cfg.userToken),
-    userTokenMasked: maskToken(cfg.userToken),
-    hasRefreshToken: Boolean(cfg.refreshToken),
-    refreshTokenMasked: maskToken(cfg.refreshToken),
-    tokenExpiresAt: cfg.tokenExpiresAt,
-    teamName: cfg.teamName,
+    schemaVersion: cfg.schemaVersion,
     pollIntervalSec: cfg.pollIntervalSec,
     identities,
     appFactory: getSafeAppFactorySummary(cfg.appFactory),
-    wakeup: {
-      enabled: cfg.wakeup.enabled,
-      mode: cfg.wakeup.mode,
-      targetConversationId: cfg.wakeup.targetConversationId,
-      triggerOnSelfMention: cfg.wakeup.triggerOnSelfMention,
-      triggerOnDirectMessage: cfg.wakeup.triggerOnDirectMessage,
-      triggerOnAllMessages: cfg.wakeup.triggerOnAllMessages,
-      triggerKeywords: [...cfg.wakeup.triggerKeywords],
-      watchedChannelsOnly: cfg.wakeup.watchedChannelsOnly,
-      activeChannelOnly: cfg.wakeup.activeChannelOnly,
-      cooldownSec: cfg.wakeup.cooldownSec,
-    },
   };
 }
 

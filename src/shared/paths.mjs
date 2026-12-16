@@ -1,27 +1,137 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-export function getDataDir() {
-  const dir = process.env.SLACK_SIDEBAR_DATA_DIR
-    ? path.resolve(process.env.SLACK_SIDEBAR_DATA_DIR)
-    : path.join(os.homedir(), '.gemini', 'antigravity', 'slack-sidebar-data');
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+export function getPluginRoot() {
+  return PLUGIN_ROOT;
+}
+
+export function getDefaultDataDir(homeDir = os.homedir()) {
+  return path.join(homeDir, '.slack-sidebar');
+}
+
+// The host this process serves: the hostId given, else SLACK_SIDEBAR_HOST,
+// which every host's plugin sets. Empty when neither names one: there is no
+// default host.
+export function getActiveHostId({ hostId = undefined, env = process.env } = {}) {
+  const raw = String(hostId ?? env?.SLACK_SIDEBAR_HOST ?? '')
+    .trim()
+    .toLowerCase();
+  return raw.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+function missingHostError() {
+  return new Error('No host given: set SLACK_SIDEBAR_HOST (each host plugin sets it) or pass --host <id>.');
+}
+
+export function getDefaultHostDataDir(
+  hostId = getActiveHostId(),
+  homeDir = os.homedir()
+) {
+  const resolved = getActiveHostId({ hostId, env: {} });
+  if (!resolved) throw missingHostError();
+  return path.join(getDefaultDataDir(homeDir), 'hosts', resolved);
+}
+
+export function hasPersistedState(dir) {
+  if (!dir) return false;
+  try {
+    return (
+      fs.existsSync(path.join(dir, 'config.json')) ||
+      fs.existsSync(path.join(dir, 'slack-cache.db'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   return dir;
 }
 
-export function getDbPath() {
-  return path.join(getDataDir(), 'slack-cache.db');
+export function getDataDirResolution({
+  hostId = undefined,
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  const resolvedHost = getActiveHostId({ hostId, env });
+  const custom = String(env?.SLACK_SIDEBAR_DATA_DIR || '').trim();
+  const defaultDir = resolvedHost || !custom ? getDefaultHostDataDir(resolvedHost, homeDir) : '';
+  return {
+    dir: custom ? path.resolve(custom) : defaultDir,
+    source: custom ? 'env' : 'host_default',
+    hostId: resolvedHost,
+    defaultDir,
+  };
 }
 
-export function getConfigPath() {
-  return path.join(getDataDir(), 'config.json');
+export function getRuntimeDirResolution({
+  hostId = undefined,
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  const resolvedHost = getActiveHostId({ hostId, env });
+  const envRuntime = String(env?.SLACK_SIDEBAR_RUNTIME_DIR || '').trim();
+  if (envRuntime) {
+    return {
+      dir: path.resolve(envRuntime),
+      source: 'env_runtime',
+      hostId: resolvedHost,
+    };
+  }
+  const envData = String(env?.SLACK_SIDEBAR_DATA_DIR || '').trim();
+  if (envData) {
+    return {
+      dir: path.resolve(envData),
+      source: 'env_data',
+      hostId: resolvedHost,
+    };
+  }
+  return {
+    dir: path.join(getDefaultHostDataDir(resolvedHost, homeDir), 'run'),
+    source: 'host_default',
+    hostId: resolvedHost,
+  };
 }
 
-function isExecutableFile(filePath) {
+export function getDataDir(opts = {}) {
+  return ensureDir(getDataDirResolution(opts).dir);
+}
+
+function getRuntimeDir(opts = {}) {
+  return ensureDir(getRuntimeDirResolution(opts).dir);
+}
+
+export function getDbPath(opts = {}) {
+  return path.join(getDataDir(opts), 'slack-cache.db');
+}
+
+export function getConfigPath(opts = {}) {
+  return path.join(getDataDir(opts), 'config.json');
+}
+
+export function getDaemonPidPath({ ensure = true, ...opts } = {}) {
+  const dir = ensure ? getRuntimeDir(opts) : getRuntimeDirResolution(opts).dir;
+  return path.join(dir, 'sidecar-daemon.pid');
+}
+
+export function getDaemonLockPath({ ensure = true, ...opts } = {}) {
+  const dir = ensure ? getRuntimeDir(opts) : getRuntimeDirResolution(opts).dir;
+  return path.join(dir, 'sidecar.lock');
+}
+
+export function getDaemonLogPath({ ensure = true, ...opts } = {}) {
+  const dir = ensure ? getRuntimeDir(opts) : getRuntimeDirResolution(opts).dir;
+  return path.join(dir, 'sidecar-daemon.log');
+}
+
+export function isExecutableFile(filePath) {
   try {
     fs.accessSync(filePath, fs.constants.X_OK);
     const stat = fs.statSync(filePath);
@@ -31,45 +141,34 @@ function isExecutableFile(filePath) {
   }
 }
 
-export function getAgentApiResolution() {
-  const envBin = process.env.SLACK_SIDEBAR_AGENTAPI_BIN?.trim();
-  if (envBin) {
-    const isPath = envBin.includes(path.sep) || envBin.startsWith('.');
-    return {
-      bin: envBin,
-      found: isPath ? isExecutableFile(path.resolve(envBin)) : true,
-      source: 'env',
-    };
-  }
-
-  const antigravityDefault = path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'agentapi');
-  if (isExecutableFile(antigravityDefault)) {
-    return {
-      bin: antigravityDefault,
-      found: true,
-      source: 'antigravity_default',
-    };
-  }
-
-  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+export function findBinaryInPath(binaryName, env = process.env) {
+  const name = String(binaryName || '').trim();
+  if (!name) return '';
+  const pathDirs = String(env?.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean);
   for (const dir of pathDirs) {
-    const candidate = path.join(dir, 'agentapi');
+    const candidate = path.join(dir, name);
     if (isExecutableFile(candidate)) {
-      return {
-        bin: candidate,
-        found: true,
-        source: 'path',
-      };
+      return candidate;
     }
   }
-
-  return {
-    bin: 'agentapi',
-    found: false,
-    source: 'fallback',
-  };
+  return '';
 }
 
-export function resolveAgentApiBin() {
-  return getAgentApiResolution().bin;
+export function compareSemverDesc(a, b) {
+  const splitParts = (v) =>
+    String(v || '')
+      .split(/[^0-9]+/)
+      .filter(Boolean)
+      .map((n) => Number.parseInt(n, 10));
+  const pa = splitParts(a);
+  const pb = splitParts(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const na = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const nb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (na !== nb) return nb - na;
+  }
+  return String(b || '').localeCompare(String(a || ''));
 }

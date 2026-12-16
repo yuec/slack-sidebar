@@ -2,9 +2,10 @@ import { Info, Zap } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { wakesInBackground } from '../../client/panel-client';
 import type {
-  AgentApiInfo,
   AuthNotice,
+  HostAdapterInfo,
   SafeConfig,
   SafeIdentity,
   SidecarHealth,
@@ -14,7 +15,7 @@ interface QuickStripProps {
   boundIdentity: SafeIdentity | null;
   config: SafeConfig | null;
   sidecar: SidecarHealth | null;
-  agentApi: AgentApiInfo | null;
+  hostAdapters: HostAdapterInfo[];
   authNotice: AuthNotice | null;
   onToggleWakeup: () => void;
   onOpenSettings: () => void;
@@ -25,7 +26,7 @@ export function QuickStrip({
   boundIdentity,
   config,
   sidecar,
-  agentApi,
+  hostAdapters,
   authNotice,
   onToggleWakeup,
   onOpenSettings,
@@ -36,14 +37,14 @@ export function QuickStrip({
   const scopeLabel = boundIdentity?.listenScope === 'active_only' ? '当前与星标' : '全已入群';
   const scopeTag = [scopeLabel];
   if (wake?.triggerOnMention !== false) scopeTag.push(`@${boundIdentity?.name || '我'}`);
-  if (wake?.triggerOnDirectMessage !== false) scopeTag.push('私信');
+  if (boundIdentity?.kind === 'user' && wake?.triggerOnDirectMessage !== false) scopeTag.push('私信');
   if (wake?.triggerOnAllMessages) scopeTag.push('全消息');
 
   const kwCount = Array.isArray(wake?.triggerKeywords) ? wake.triggerKeywords.length : 0;
   const kwText = kwCount ? ` / 关键词 ${kwCount}` : '';
   const deliveryText =
     boundIdentity
-      ? boundIdentity.boundConversationId && agentApi?.found
+      ? wakesInBackground(boundIdentity, hostAdapters)
         ? '前台 + 后台'
         : '仅前台'
       : '未绑定';

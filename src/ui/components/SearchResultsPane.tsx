@@ -75,7 +75,7 @@ export function SearchResultsPane({
             {showingExtraChannelHits
               ? '当前频道的线程回复与更早缓存命中'
               : scope === 'workspace'
-                ? '跨频道与私信搜索结果（点击跳转到对应位置）'
+                ? '全部搜索结果（点击跳转到对应位置）'
                 : '当前频道搜索结果'}
           </span>
         </div>
@@ -105,7 +105,7 @@ export function SearchResultsPane({
                 </EmptyMedia>
                 <EmptyTitle className="text-sm">输入关键词搜索消息</EmptyTitle>
                 <EmptyDescription className="text-xs">
-                  支持按消息正文或发送人名称检索频道、私信及 Thread 回复
+                  可按消息正文或发送人搜索，也会匹配线程回复
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -142,6 +142,7 @@ export function SearchResultsPane({
                   tabIndex={0}
                   onClick={() => onJumpToResult(r)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onJumpToResult(r);

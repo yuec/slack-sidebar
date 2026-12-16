@@ -1,3 +1,6 @@
+import { supportsConversation } from './conversations.mjs';
+import { describeFile, isFilePlaceholder } from './slack-files.mjs';
+
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -38,13 +41,13 @@ export function isMessageFromIdentity(identity, msg) {
   return false;
 }
 
-export function isAutomatedMessage(
+function isAutomatedMessage(
   msg,
   { automatedUserIds = new Set(), automatedBotIds = new Set() } = {}
 ) {
   if (!msg) return false;
   if (msg.source === 'ui_sent') return false;
-  if (msg.source === 'agent_sent' || msg.source === 'bot_sent') return true;
+  if (msg.source === 'agent_sent') return true;
   const senderId = String(msg.user_id || '').trim();
   if (senderId && automatedUserIds.has(senderId)) return true;
   const raw = parseRawJsonSafe(msg.raw_json);
@@ -53,70 +56,6 @@ export function isAutomatedMessage(
   if (raw?.subtype === 'bot_message') return true;
   if (rawBotId && automatedBotIds.has(rawBotId)) return true;
   return false;
-}
-
-export function evaluateWakeupMatch(
-  cfg,
-  msg,
-  { channel = null, botUserId = '', selfIdentity = null } = {}
-) {
-  if (!cfg?.wakeup?.enabled) return { matched: false, reason: 'disabled' };
-  if (!msg || !msg.channel_id || !msg.ts) return { matched: false, reason: 'invalid_message' };
-
-  const senderId = String(msg.user_id || '');
-  if (botUserId && senderId === botUserId) {
-    return { matched: false, reason: 'bot_self_message' };
-  }
-  if (selfIdentity?.userId && senderId === selfIdentity.userId) {
-    return { matched: false, reason: 'user_self_message' };
-  }
-  if (msg.source === 'sent') {
-    return { matched: false, reason: 'outgoing_sent_message' };
-  }
-
-  if (cfg.wakeup.mode !== 'active-pane' && cfg.wakeup.watchedChannelsOnly && !channel?.watched) {
-    return { matched: false, reason: 'not_watched_channel' };
-  }
-
-  const text = String(msg.text || '');
-  const rawJson = String(msg.raw_json || '');
-  const lower = text.toLowerCase();
-
-  if (cfg.wakeup.triggerOnSelfMention !== false && selfIdentity) {
-    const uid = String(selfIdentity.userId || '').trim();
-    if (uid && (rawJson.includes(`<@${uid}>`) || text.includes(`<@${uid}>`))) {
-      return { matched: true, rule: `self_mention:<@${uid}>` };
-    }
-    const handles = Array.from(
-      new Set(
-        [selfIdentity.name, selfIdentity.displayName, selfIdentity.realName]
-          .map((s) => String(s || '').trim())
-          .filter(Boolean)
-      )
-    );
-    for (const h of handles) {
-      if (hasAtHandle(text, h)) {
-        return { matched: true, rule: `self_mention:@${h}` };
-      }
-    }
-  }
-
-  if (cfg.wakeup.triggerOnDirectMessage !== false && channel?.kind === 'im') {
-    return { matched: true, rule: 'direct_message' };
-  }
-
-  for (const kw of cfg.wakeup.triggerKeywords || []) {
-    const clean = String(kw || '').trim();
-    if (clean && lower.includes(clean.toLowerCase())) {
-      return { matched: true, rule: `keyword:${clean}` };
-    }
-  }
-
-  if (cfg.wakeup.triggerOnAllMessages) {
-    return { matched: true, rule: 'all_messages' };
-  }
-
-  return { matched: false, reason: 'no_rule_matched' };
 }
 
 export function evaluateIdentityWakeupMatch(
@@ -136,6 +75,9 @@ export function evaluateIdentityWakeupMatch(
   }
   if (!msg || !msg.channel_id || !msg.ts) {
     return { matched: false, reason: 'invalid_message' };
+  }
+  if (!supportsConversation(identity, channel?.kind ?? membership?.kind)) {
+    return { matched: false, reason: 'unsupported_conversation' };
   }
   if (membership?.muted) {
     return { matched: false, reason: 'channel_muted' };
@@ -274,32 +216,6 @@ function formatWakeupChannelLabel(channel, channelId) {
   return rawName.startsWith('#') ? rawName : `#${rawName}`;
 }
 
-export function buildWakeupPrompt(msg, channel, rule) {
-  const channelLabel = formatWakeupChannelLabel(channel, msg.channel_id);
-  const sender = msg.user_name || msg.user_id || 'Unknown';
-  const isThreadReply = Boolean(msg.thread_ts && String(msg.thread_ts) !== String(msg.ts));
-  const clock = formatWakeupClock(msg.ts);
-
-  const leftPart = isThreadReply
-    ? `[Slack] ${channelLabel} (线程回复)`
-    : `[Slack] ${channelLabel}`;
-  const rightPart = clock ? `${sender} (${clock})` : sender;
-
-  let keywordBadge = '';
-  if (String(rule || '').startsWith('keyword:')) {
-    const kw = String(rule).slice('keyword:'.length).trim();
-    if (kw) keywordBadge = ` [关键词: ${kw}]`;
-  }
-
-  const header = `${leftPart} | ${rightPart}${keywordBadge}`;
-  const body = cleanSlackWakeupText(msg.text);
-  const refParts = [`channel=${msg.channel_id}`];
-  if (isThreadReply) refParts.push(`thread=${msg.thread_ts}`);
-  refParts.push(`ts=${msg.ts}`);
-
-  return `${header}\n${body}\n\nref: ${refParts.join(' ')}`;
-}
-
 export function buildIdentityWakeupPrompt(
   identity,
   msg,
@@ -325,7 +241,11 @@ export function buildIdentityWakeupPrompt(
   }
 
   const header = `${leftPart} | ${rightPart}${keywordBadge}`;
-  const body = cleanSlackWakeupText(msg.text);
+  const files = Array.isArray(msg.files) ? msg.files : [];
+  // The files go to the model by ID; slack_read_file fetches one.
+  const attached = files.length > 0 ? `附件：${files.map(describeFile).join('；')}` : '';
+  const text = isFilePlaceholder(msg.text, files) ? '' : cleanSlackWakeupText(msg.text);
+  const body = [text, attached].filter(Boolean).join('\n');
   const refParts = [`identity=${identity.id}`, `channel=${msg.channel_id}`];
   if (isThreadReply) refParts.push(`thread=${msg.thread_ts}`);
   refParts.push(`ts=${msg.ts}`);
@@ -334,15 +254,4 @@ export function buildIdentityWakeupPrompt(
   }
 
   return `${header}\n${body}\n\nref: ${refParts.join(' ')}`;
-}
-
-export function buildIdentityHandshakePrompt(identity) {
-  const name = identity?.name || identity?.handle || identity?.id || 'Slack Agent';
-  const team = identity?.teamName || identity?.teamId || 'unknown';
-  return [
-    `[Slack Identity Bound] 本对话右侧 Slack 侧边栏已绑定身份：@${name} (identityId=${identity.id}, kind=${identity.kind}, workspace=${team})。`,
-    `请记住在后续调用 Slack 工具（如 slack_list_channels / slack_read_messages / slack_send_message）时传入 identityId="${identity.id}"。`,
-    `请立即检查当前运行环境中的 ANTIGRAVITY_CONVERSATION_ID（若在 shell 环境变量中可用），并调用一次 slack_bind_conversation(identityId="${identity.id}", conversationId="<值>") 登记本会话 ID，以便切走标签页后仍可通过后台唤醒收到消息。`,
-    '注意：这是本地握手登记，不要向 Slack 频道发送任何消息。',
-  ].join('\n');
 }

@@ -1,7 +1,30 @@
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { getDbPath } from './paths.mjs';
+import { filesFromRawJson } from './slack-files.mjs';
 
 let sharedDb = null;
+
+export function readKvStateReadOnly(dbPath, key, fallback = null) {
+  if (!dbPath || !fs.existsSync(dbPath)) return fallback;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare('SELECT value_json FROM kv_state WHERE key = ?')
+      .get(String(key));
+    if (!row?.value_json) return fallback;
+    return JSON.parse(String(row.value_json));
+  } catch {
+    return fallback;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
 
 export function openDatabase(dbPath = getDbPath()) {
   const db = new DatabaseSync(dbPath);
@@ -16,9 +39,7 @@ export function openDatabase(dbPath = getDbPath()) {
       kind TEXT NOT NULL,
       topic TEXT DEFAULT '',
       is_member INTEGER DEFAULT 1,
-      unread_count INTEGER DEFAULT 0,
       last_ts TEXT DEFAULT '0',
-      watched INTEGER DEFAULT 0,
       team_id TEXT DEFAULT '',
       updated_at INTEGER NOT NULL
     );
@@ -57,37 +78,6 @@ export function openDatabase(dbPath = getDbPath()) {
       key TEXT PRIMARY KEY,
       value_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS wakeup_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      channel_id TEXT NOT NULL,
-      ts TEXT NOT NULL,
-      matched_rule TEXT NOT NULL,
-      command_mode TEXT NOT NULL,
-      target_conversation_id TEXT DEFAULT '',
-      status TEXT NOT NULL,
-      detail TEXT DEFAULT '',
-      created_at INTEGER NOT NULL,
-      UNIQUE (channel_id, ts)
-    );
-
-    CREATE TABLE IF NOT EXISTS pane_sessions (
-      pane_id TEXT PRIMARY KEY,
-      channel_id TEXT NOT NULL,
-      thread_ts TEXT,
-      last_seen_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS pane_wakeup_log (
-      pane_id TEXT NOT NULL,
-      channel_id TEXT NOT NULL,
-      ts TEXT NOT NULL,
-      matched_rule TEXT NOT NULL,
-      status TEXT NOT NULL,
-      detail TEXT DEFAULT '',
-      created_at INTEGER NOT NULL,
-      PRIMARY KEY (pane_id, channel_id, ts)
     );
 
     CREATE TABLE IF NOT EXISTS identity_channels (
@@ -139,11 +129,6 @@ export function openDatabase(dbPath = getDbPath()) {
     CREATE INDEX IF NOT EXISTS idx_identity_inbox_status
       ON identity_inbox (identity_id, status, created_at ASC);
   `);
-
-  const channelCols = db.prepare('PRAGMA table_info(channels)').all();
-  if (!channelCols.some((c) => c.name === 'team_id')) {
-    db.exec("ALTER TABLE channels ADD COLUMN team_id TEXT DEFAULT ''");
-  }
 
   return wrapDb(db);
 }
@@ -205,8 +190,8 @@ function wrapDb(db) {
   `);
 
   const upsertChannelStmt = db.prepare(`
-    INSERT INTO channels (id, name, kind, topic, is_member, unread_count, last_ts, watched, team_id, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO channels (id, name, kind, topic, is_member, last_ts, team_id, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -238,20 +223,13 @@ function wrapDb(db) {
       text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
       reply_count = MAX(messages.reply_count, excluded.reply_count),
       reactions_json = CASE WHEN excluded.reactions_json != '[]' THEN excluded.reactions_json ELSE messages.reactions_json END,
-      source = CASE WHEN messages.source IN ('sent', 'agent_sent', 'ui_sent', 'bot_sent') THEN messages.source ELSE excluded.source END,
+      source = CASE WHEN messages.source IN ('agent_sent', 'ui_sent') THEN messages.source ELSE excluded.source END,
       raw_json = COALESCE(excluded.raw_json, messages.raw_json)
   `);
 
   const bumpChannelLastTsStmt = db.prepare(`
     UPDATE channels
     SET last_ts = CASE WHEN ? > last_ts THEN ? ELSE last_ts END,
-        updated_at = ?
-    WHERE id = ?
-  `);
-
-  const incrUnreadStmt = db.prepare(`
-    UPDATE channels
-    SET unread_count = unread_count + ?,
         updated_at = ?
     WHERE id = ?
   `);
@@ -279,20 +257,6 @@ function wrapDb(db) {
     return next;
   }
 
-  function getActiveView() {
-    return getKv('active_view', { channelId: null, threadTs: null, updatedAt: 0 });
-  }
-
-  function setActiveView(channelId, threadTs = null) {
-    const view = {
-      channelId: channelId || null,
-      threadTs: threadTs || null,
-      updatedAt: Date.now(),
-    };
-    setKv('active_view', view);
-    return view;
-  }
-
   function upsertChannels(channels) {
     if (!Array.isArray(channels) || channels.length === 0) return;
     const now = Date.now();
@@ -305,9 +269,7 @@ function wrapDb(db) {
           String(ch.kind || 'public_channel'),
           String(ch.topic || ''),
           ch.is_member === false ? 0 : 1,
-          Number(ch.unread_count || 0),
           String(ch.last_ts || '0'),
-          ch.watched ? 1 : 0,
           String(ch.team_id || ''),
           now
         );
@@ -320,81 +282,18 @@ function wrapDb(db) {
     bumpSyncSeq();
   }
 
-  function listChannels({ kind = 'all', query = '' } = {}) {
-    const clauses = [];
-    const params = [];
-    if (kind && kind !== 'all') {
-      clauses.push('kind = ?');
-      params.push(kind);
-    }
-    if (query && query.trim()) {
-      clauses.push('LOWER(name) LIKE ?');
-      params.push(`%${query.trim().toLowerCase()}%`);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = db
-      .prepare(
-        `SELECT id, name, kind, topic, is_member, unread_count, last_ts, watched, team_id, updated_at
-         FROM channels
-         ${where}
-         ORDER BY watched DESC, unread_count DESC, last_ts DESC, name ASC`
-      )
-      .all(...params);
-    return rows.map((r) => ({
-      ...r,
-      is_member: Boolean(r.is_member),
-      watched: Boolean(r.watched),
-    }));
-  }
-
   function getChannel(channelId) {
     if (!channelId) return null;
     const row = db
       .prepare(
-        'SELECT id, name, kind, topic, is_member, unread_count, last_ts, watched, team_id, updated_at FROM channels WHERE id = ?'
+        'SELECT id, name, kind, topic, is_member, last_ts, team_id, updated_at FROM channels WHERE id = ?'
       )
       .get(String(channelId));
     if (!row) return null;
     return {
       ...row,
       is_member: Boolean(row.is_member),
-      watched: Boolean(row.watched),
     };
-  }
-
-  function findChannelByName(name) {
-    if (!name) return null;
-    const cleaned = String(name).replace(/^#/, '').trim().toLowerCase();
-    const row = db
-      .prepare(
-        'SELECT id, name, kind, topic, is_member, unread_count, last_ts, watched, team_id, updated_at FROM channels WHERE LOWER(name) = ? LIMIT 1'
-      )
-      .get(cleaned);
-    if (!row) return null;
-    return {
-      ...row,
-      is_member: Boolean(row.is_member),
-      watched: Boolean(row.watched),
-    };
-  }
-
-  function setChannelWatched(channelId, watched) {
-    db.prepare('UPDATE channels SET watched = ?, updated_at = ? WHERE id = ?').run(
-      watched ? 1 : 0,
-      Date.now(),
-      String(channelId)
-    );
-    bumpSyncSeq();
-    return getChannel(channelId);
-  }
-
-  function markChannelRead(channelId) {
-    if (!channelId) return;
-    db.prepare('UPDATE channels SET unread_count = 0, updated_at = ? WHERE id = ?').run(
-      Date.now(),
-      String(channelId)
-    );
-    bumpSyncSeq();
   }
 
   function upsertUsers(users) {
@@ -450,10 +349,9 @@ function wrapDb(db) {
     return Boolean(row);
   }
 
-  function upsertMessages(messages, { incrementUnreadForInactive = false } = {}) {
+  function upsertMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) return { inserted: 0, messages: [] };
     const now = Date.now();
-    const active = getActiveView();
     const insertedList = [];
 
     db.exec('BEGIN IMMEDIATE');
@@ -481,9 +379,6 @@ function wrapDb(db) {
 
         if (!existed) {
           insertedList.push({ ...m, channel_id: channelId, ts });
-          if (incrementUnreadForInactive && active?.channelId !== channelId) {
-            incrUnreadStmt.run(1, now, channelId);
-          }
         }
       }
       db.exec('COMMIT');
@@ -497,7 +392,7 @@ function wrapDb(db) {
   }
 
   function mapMessageRow(r) {
-    return {
+    const row = {
       channel_id: r.channel_id,
       ts: r.ts,
       thread_ts: r.thread_ts,
@@ -509,6 +404,25 @@ function wrapDb(db) {
       source: r.source,
       created_at: r.created_at,
     };
+    // Slack sends the attached files' metadata with the message.
+    const files = filesFromRawJson(r.raw_json);
+    if (files.length > 0) row.files = files;
+    return row;
+  }
+
+  // The cached copy of a file's Slack metadata, from the message that shared it.
+  function findCachedFile(fileId) {
+    const id = String(fileId || '').trim();
+    if (!/^F[A-Z0-9]+$/.test(id)) return null;
+    const rows = db
+      .prepare('SELECT channel_id, ts, raw_json FROM messages WHERE raw_json LIKE ? ORDER BY ts DESC LIMIT 5')
+      .all(`%"id":"${id}"%`);
+    for (const row of rows) {
+      const raw = parseJsonSafe(row.raw_json, null);
+      const file = Array.isArray(raw?.files) ? raw.files.find((f) => f?.id === id) : null;
+      if (file) return { channel_id: row.channel_id, ts: row.ts, file };
+    }
+    return null;
   }
 
   function listMessages(channelId, { limit = 50, sinceTs = null } = {}) {
@@ -518,7 +432,7 @@ function wrapDb(db) {
     if (sinceTs) {
       rows = db
         .prepare(
-          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
            FROM messages
            WHERE channel_id = ? AND (thread_ts IS NULL OR thread_ts = ts) AND ts > ?
            ORDER BY ts ASC
@@ -528,7 +442,7 @@ function wrapDb(db) {
     } else {
       rows = db
         .prepare(
-          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
            FROM messages
            WHERE channel_id = ? AND (thread_ts IS NULL OR thread_ts = ts)
            ORDER BY ts DESC
@@ -545,7 +459,7 @@ function wrapDb(db) {
     const lim = Math.max(1, Math.min(200, Number(limit) || 100));
     const rows = db
       .prepare(
-        `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+        `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
          FROM messages
          WHERE channel_id = ? AND (ts = ? OR thread_ts = ?)
          ORDER BY ts ASC
@@ -575,7 +489,7 @@ function wrapDb(db) {
     params.push(lim);
     const rows = db
       .prepare(
-        `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.created_at
+        `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.raw_json, m.created_at
          FROM messages m
          LEFT JOIN channels c ON c.id = m.channel_id
          WHERE ${clauses.join(' AND ')}
@@ -587,107 +501,6 @@ function wrapDb(db) {
       ...mapMessageRow(r),
       channel_name: r.channel_name || r.channel_id,
     }));
-  }
-
-  function getLastWakeupAtForChannel(channelId) {
-    const row = db
-      .prepare(
-        `SELECT MAX(created_at) AS last_at FROM wakeup_log WHERE channel_id = ? AND status = 'sent'`
-      )
-      .get(String(channelId));
-    return Number(row?.last_at || 0);
-  }
-
-  function tryInsertWakeupClaim({ channelId, ts, matchedRule, mode, targetConversationId }) {
-    const res = db
-      .prepare(
-        `INSERT OR IGNORE INTO wakeup_log (channel_id, ts, matched_rule, command_mode, target_conversation_id, status, detail, created_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', '', ?)`
-      )
-      .run(
-        String(channelId),
-        String(ts),
-        String(matchedRule),
-        String(mode),
-        String(targetConversationId || ''),
-        Date.now()
-      );
-    return Number(res.changes || 0) > 0;
-  }
-
-  function updateWakeupStatus(channelId, ts, status, detail = '') {
-    db.prepare(
-      `UPDATE wakeup_log SET status = ?, detail = ? WHERE channel_id = ? AND ts = ?`
-    ).run(String(status), String(detail).slice(0, 1000), String(channelId), String(ts));
-    bumpSyncSeq();
-  }
-
-  function listWakeupLogs(limit = 15) {
-    const lim = Math.max(1, Math.min(50, Number(limit) || 15));
-    const sidecarLogs = db
-      .prepare(
-        `SELECT id, channel_id, ts, matched_rule, command_mode, target_conversation_id, status, detail, created_at
-         FROM wakeup_log
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?`
-      )
-      .all(lim);
-    const paneLogs = db
-      .prepare(
-        `SELECT 0 AS id, channel_id, ts, matched_rule, 'active-pane' AS command_mode, pane_id AS target_conversation_id, status, detail, created_at
-         FROM pane_wakeup_log
-         ORDER BY created_at DESC
-         LIMIT ?`
-      )
-      .all(lim);
-    return [...sidecarLogs, ...paneLogs]
-      .sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0))
-      .slice(0, lim);
-  }
-
-  function clearWakeupLogs() {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const r1 = db.prepare('DELETE FROM wakeup_log').run();
-      const r2 = db.prepare('DELETE FROM pane_wakeup_log').run();
-      db.exec('COMMIT');
-      bumpSyncSeq();
-      return {
-        clearedWakeupLog: Number(r1.changes || 0),
-        clearedPaneWakeupLog: Number(r2.changes || 0),
-      };
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  function touchPaneSession(paneId, channelId, threadTs = null) {
-    if (!paneId || !channelId) return;
-    db.prepare(`
-      INSERT INTO pane_sessions (pane_id, channel_id, thread_ts, last_seen_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(pane_id) DO UPDATE SET
-        channel_id = excluded.channel_id,
-        thread_ts = excluded.thread_ts,
-        last_seen_at = excluded.last_seen_at
-    `).run(String(paneId), String(channelId), threadTs ? String(threadTs) : null, Date.now());
-  }
-
-  function listActivePaneChannelIds(maxAgeMs = 30000) {
-    const cutoff = Date.now() - Math.max(1000, Number(maxAgeMs) || 30000);
-    return db
-      .prepare('SELECT DISTINCT channel_id FROM pane_sessions WHERE last_seen_at >= ?')
-      .all(cutoff)
-      .map((r) => r.channel_id);
-  }
-
-  function getLatestChannelTs(channelId) {
-    if (!channelId) return '0';
-    const row = db
-      .prepare("SELECT MAX(ts) AS max_ts FROM messages WHERE channel_id = ? AND source != 'sent'")
-      .get(String(channelId));
-    return String(row?.max_ts || '0');
   }
 
   function getMessage(channelId, ts) {
@@ -750,14 +563,6 @@ function wrapDb(db) {
     return { deleted, wasThreadReply, parentTs };
   }
 
-  function hasPaneWakeup(paneId, channelId, ts) {
-    if (!paneId || !channelId || !ts) return false;
-    const row = db
-      .prepare('SELECT 1 FROM pane_wakeup_log WHERE pane_id = ? AND channel_id = ? AND ts = ? LIMIT 1')
-      .get(String(paneId), String(channelId), String(ts));
-    return Boolean(row);
-  }
-
   function bumpParentReplyCount(channelId, parentTs) {
     if (!channelId || !parentTs) return;
     const res = db
@@ -793,32 +598,6 @@ function wrapDb(db) {
       ...mapMessageRow(r),
       raw_json: r.raw_json || '',
     }));
-  }
-
-  function getLastPaneWakeupAt(paneId, channelId) {
-    const row = db
-      .prepare(
-        `SELECT MAX(created_at) AS last_at FROM pane_wakeup_log WHERE pane_id = ? AND channel_id = ? AND status = 'sent'`
-      )
-      .get(String(paneId), String(channelId));
-    return Number(row?.last_at || 0);
-  }
-
-  function tryClaimPaneWakeup({ paneId, channelId, ts, matchedRule }) {
-    const res = db
-      .prepare(
-        `INSERT OR IGNORE INTO pane_wakeup_log (pane_id, channel_id, ts, matched_rule, status, detail, created_at)
-         VALUES (?, ?, ?, ?, 'pending', '', ?)`
-      )
-      .run(String(paneId), String(channelId), String(ts), String(matchedRule), Date.now());
-    return Number(res.changes || 0) > 0;
-  }
-
-  function updatePaneWakeupStatus(paneId, channelId, ts, status, detail = '') {
-    db.prepare(
-      `UPDATE pane_wakeup_log SET status = ?, detail = ? WHERE pane_id = ? AND channel_id = ? AND ts = ?`
-    ).run(String(status), String(detail).slice(0, 1000), String(paneId), String(channelId), String(ts));
-    bumpSyncSeq();
   }
 
   function getUserDisplayMap() {
@@ -1082,6 +861,19 @@ function wrapDb(db) {
       bumpSyncSeq();
     }
     return { newlyJoined, removed, total: joinedList.length };
+  }
+
+  // Drops one channel from an identity after it left the channel.
+  function removeIdentityChannel(identityId, channelId) {
+    if (!identityId || !channelId) return false;
+    const res = db
+      .prepare('DELETE FROM identity_channels WHERE identity_id = ? AND channel_id = ?')
+      .run(String(identityId), String(channelId));
+    if (Number(res.changes) > 0) {
+      bumpSyncSeq();
+      return true;
+    }
+    return false;
   }
 
   function ensureIdentityChannel(
@@ -1457,7 +1249,17 @@ function wrapDb(db) {
     };
   }
 
-  function listIdentityInbox(identityId, { statuses = null, limit = 25 } = {}) {
+  // Scope before LIMIT so a backlog from other conversations cannot hide valid events.
+  function inboxScope(channelKinds) {
+    if (!channelKinds) return '';
+    return ` AND EXISTS (
+      SELECT 1 FROM identity_channels ic JOIN channels c ON c.id = ic.channel_id
+      WHERE ic.identity_id = identity_inbox.identity_id AND ic.channel_id = identity_inbox.channel_id
+        AND c.kind IN (${channelKinds.map(() => '?').join(', ')})
+    )`;
+  }
+
+  function listIdentityInbox(identityId, { statuses = null, limit = 25, channelKinds = null } = {}) {
     if (!identityId) return [];
     const lim = Math.max(1, Math.min(100, Number(limit) || 25));
     const clauses = ['identity_id = ?'];
@@ -1466,13 +1268,13 @@ function wrapDb(db) {
       clauses.push(`status IN (${statuses.map(() => '?').join(', ')})`);
       params.push(...statuses.map((s) => String(s)));
     }
-    params.push(lim);
+    params.push(...(channelKinds || []), lim);
     return db
       .prepare(
         `SELECT id, identity_id, channel_id, ts, thread_ts, sender_name, matched_rule, prompt,
                 status, delivery_mode, target_conversation_id, claimed_by_pane, claimed_at, detail, created_at, updated_at
          FROM identity_inbox
-         WHERE ${clauses.join(' AND ')}
+         WHERE ${clauses.join(' AND ')}${inboxScope(channelKinds)}
          ORDER BY created_at DESC, id DESC
          LIMIT ?`
       )
@@ -1481,7 +1283,7 @@ function wrapDb(db) {
 
   function listPendingInboxItems(
     identityId = null,
-    { statuses = ['pending', 'pending_pane'], limit = 30 } = {}
+    { statuses = ['pending', 'pending_pane'], limit = 30, channelKinds = null } = {}
   ) {
     if (!Array.isArray(statuses) || statuses.length === 0) return [];
     const lim = Math.max(1, Math.min(100, Number(limit) || 30));
@@ -1491,13 +1293,13 @@ function wrapDb(db) {
       clauses.push('identity_id = ?');
       params.push(String(identityId));
     }
-    params.push(lim);
+    params.push(...(channelKinds || []), lim);
     return db
       .prepare(
         `SELECT id, identity_id, channel_id, ts, thread_ts, sender_name, matched_rule, prompt,
                 status, delivery_mode, target_conversation_id, claimed_by_pane, claimed_at, detail, created_at, updated_at
          FROM identity_inbox
-         WHERE ${clauses.join(' AND ')}
+         WHERE ${clauses.join(' AND ')}${inboxScope(channelKinds)}
          ORDER BY created_at ASC, id ASC
          LIMIT ?`
       )
@@ -1516,6 +1318,43 @@ function wrapDb(db) {
         WHERE status = 'claimed' AND claimed_at > 0 AND claimed_at <= ?
       `)
       .run(nowMs, cutoff);
+    const count = Number(res.changes || 0);
+    if (count > 0) bumpSyncSeq();
+    return count;
+  }
+
+  function touchInboxClaim(id, nowMs = Date.now()) {
+    if (!id) return false;
+    const res = db
+      .prepare(`
+        UPDATE identity_inbox
+        SET claimed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'claimed'
+      `)
+      .run(nowMs, nowMs, Number(id));
+    return Number(res.changes || 0) > 0;
+  }
+
+  function releaseInboxClaims(
+    ids = [],
+    { detail = 'sidecar interrupted before completion', nowMs = Date.now() } = {}
+  ) {
+    const cleanIds = Array.isArray(ids)
+      ? Array.from(new Set(ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)))
+      : [];
+    if (cleanIds.length === 0) return 0;
+    const placeholders = cleanIds.map(() => '?').join(', ');
+    const res = db
+      .prepare(`
+        UPDATE identity_inbox
+        SET status = CASE WHEN delivery_mode = 'pane' THEN 'pending_pane' ELSE 'pending' END,
+            claimed_by_pane = '',
+            claimed_at = 0,
+            detail = ?,
+            updated_at = ?
+        WHERE id IN (${placeholders}) AND status = 'claimed'
+      `)
+      .run(String(detail || '').slice(0, 1000), nowMs, ...cleanIds);
     const count = Number(res.changes || 0);
     if (count > 0) bumpSyncSeq();
     return count;
@@ -1586,19 +1425,19 @@ function wrapDb(db) {
     if (!identityId || !channelId) return 0;
     const row = db
       .prepare(
-        "SELECT MAX(updated_at) AS last_at FROM identity_inbox WHERE identity_id = ? AND channel_id = ? AND status = 'sent'"
+        "SELECT MAX(updated_at) AS last_at FROM identity_inbox WHERE identity_id = ? AND channel_id = ? AND status IN ('sent', 'queued', 'started')"
       )
       .get(String(identityId), String(channelId));
     return Number(row?.last_at || 0);
   }
 
-  function countPendingInbox(identityId) {
+  function countPendingInbox(identityId, channelKinds = null) {
     if (!identityId) return 0;
     const row = db
       .prepare(
-        "SELECT COUNT(*) AS cnt FROM identity_inbox WHERE identity_id = ? AND status IN ('pending', 'pending_pane')"
+        `SELECT COUNT(*) AS cnt FROM identity_inbox WHERE identity_id = ? AND status IN ('pending', 'pending_pane')${inboxScope(channelKinds)}`
       )
-      .get(String(identityId));
+      .get(String(identityId), ...(channelKinds || []));
     return Number(row?.cnt || 0);
   }
 
@@ -1672,7 +1511,6 @@ function wrapDb(db) {
       const rawBotId = raw?.bot_id ? String(raw.bot_id) : '';
       const isAuto =
         row.source === 'agent_sent' ||
-        row.source === 'bot_sent' ||
         Boolean(rawBotId) ||
         raw?.subtype === 'bot_message' ||
         Boolean(row.user_is_bot) ||
@@ -1692,9 +1530,10 @@ function wrapDb(db) {
       db.prepare('DELETE FROM identity_channels WHERE identity_id = ?').run(cleanId);
       db.prepare('DELETE FROM identity_leases WHERE identity_id = ?').run(cleanId);
       db.prepare('DELETE FROM identity_inbox WHERE identity_id = ?').run(cleanId);
-      db.prepare('DELETE FROM kv_state WHERE key IN (?, ?)').run(
+      db.prepare('DELETE FROM kv_state WHERE key IN (?, ?, ?)').run(
         `identity_view:${cleanId}`,
-        `identity_auth_notice:${cleanId}`
+        `identity_auth_notice:${cleanId}`,
+        `bot_scope_gap:${cleanId}`
       );
       db.exec('COMMIT');
     } catch (err) {
@@ -1711,39 +1550,22 @@ function wrapDb(db) {
     setKv,
     getSyncSeq,
     bumpSyncSeq,
-    getActiveView,
-    setActiveView,
     upsertChannels,
-    listChannels,
     getChannel,
-    findChannelByName,
-    setChannelWatched,
-    markChannelRead,
     upsertUsers,
     getUser,
     listUsers,
     hasMessage,
     upsertMessages,
     listMessages,
+    findCachedFile,
     listThreadMessages,
     searchMessages,
-    getLastWakeupAtForChannel,
-    tryInsertWakeupClaim,
-    updateWakeupStatus,
-    listWakeupLogs,
-    clearWakeupLogs,
-    touchPaneSession,
-    listActivePaneChannelIds,
-    getLatestChannelTs,
     getMessage,
     deleteMessage,
-    hasPaneWakeup,
     bumpParentReplyCount,
     getThreadLatestTs,
     listMessagesAfter,
-    getLastPaneWakeupAt,
-    tryClaimPaneWakeup,
-    updatePaneWakeupStatus,
     getUserDisplayMap,
     propagateUserUpdates,
     reconcileAllCachedUserNames,
@@ -1752,6 +1574,7 @@ function wrapDb(db) {
     getLatestAnyChannelTs,
     reconcileIdentityChannels,
     ensureIdentityChannel,
+    removeIdentityChannel,
     listIdentityChannels,
     getIdentityChannel,
     findIdentityChannelByName,
@@ -1773,6 +1596,8 @@ function wrapDb(db) {
     listIdentityInbox,
     listPendingInboxItems,
     reclaimStaleInboxClaims,
+    touchInboxClaim,
+    releaseInboxClaims,
     tryClaimInboxItem,
     finishInboxItem,
     getLastIdentityWakeupAt,

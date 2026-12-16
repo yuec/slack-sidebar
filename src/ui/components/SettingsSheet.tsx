@@ -10,6 +10,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { BotScopeNotice, type BotScopeActions } from '@/components/BotScopeNotice';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -31,9 +32,10 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { avatarColor, avatarInitials, cn } from '@/lib/utils';
 import type {
-  AgentApiInfo,
   AuthNotice,
+  HostAdapterInfo,
   HostCapabilities,
+  HostOption,
   InboxItem,
   ListenScope,
   OAuthStatus,
@@ -41,6 +43,22 @@ import type {
   SafeConfig,
   SafeIdentity,
 } from '@/types';
+import { classifySlackToken, isOAuthPending, type PanelToolArgs } from '../../client/panel-client';
+
+type SaveSettingsPatch = Omit<PanelToolArgs['app_save_identity_settings'], 'paneId'>;
+type TargetPatch = NonNullable<SaveSettingsPatch['target']>;
+type OptionValue = string | boolean | string[];
+
+// Each host profile declares its own delivery options (src/hosts); a target
+// keeps every host's under its key.
+function optionValuesOf(target: SafeIdentity['target'] | undefined, adapters: HostAdapterInfo[]) {
+  const stored = (target ?? {}) as unknown as Record<string, OptionValue | undefined>;
+  const values: Record<string, OptionValue> = {};
+  for (const option of adapters.flatMap((a) => a.options)) {
+    values[option.key] = stored[option.key] ?? option.default;
+  }
+  return values;
+}
 
 interface SettingsSheetProps {
   open: boolean;
@@ -48,7 +66,8 @@ interface SettingsSheetProps {
   boundIdentity: SafeIdentity | null;
   config: SafeConfig | null;
   appFactory: SafeAppFactory | null;
-  agentApi: AgentApiInfo | null;
+  threadManaged?: boolean;
+  hostAdapters?: HostAdapterInfo[];
   oauthStatus: OAuthStatus | null;
   authNotice: AuthNotice | null;
   inboxItems: InboxItem[];
@@ -58,36 +77,19 @@ interface SettingsSheetProps {
   onSendHandshake: (identityId: string) => Promise<void>;
   onReauthIdentity: (identityId: string) => Promise<void>;
   onReplaceBotToken: (identityId: string, name: string, botToken: string) => Promise<void>;
+  scopeActions: BotScopeActions;
   onRemoveIdentity: (identityId: string) => Promise<void>;
   onSaveAppFactory: (payload: {
     configToken?: string;
     configRefreshToken?: string;
     clear?: boolean;
   }) => Promise<void>;
-  onSaveSettings: (patch: {
-    identityId?: string;
-    name?: string;
-    aliases?: string;
-    enabled?: boolean;
-    listenScope?: ListenScope;
-    pollIntervalSec: number;
-    clearBoundConversation?: boolean;
-    wakeup?: {
-      enabled: boolean;
-      triggerOnMention: boolean;
-      triggerOnDirectMessage: boolean;
-      triggerOnAllMessages: boolean;
-      triggerKeywords: string;
-      maxAutomatedHops: number;
-      cooldownSec: number;
-      autoHandshake: boolean;
-    };
-  }) => Promise<string>;
+  onSaveSettings: (patch: SaveSettingsPatch) => Promise<string>;
   onClearLogs: (identityId: string) => Promise<void>;
 }
 
 const LISTEN_SCOPE_DESC: Record<ListenScope, string> = {
-  all_joined: '监听该身份已加入的所有未静音频道及私信（Bot 多群协作推荐）。',
+  all_joined: '监听所有未静音的已加入频道。',
   active_only: '仅监听当前侧边栏正在查看的频道及加星标（★）的频道（真人账号推荐）。',
 };
 
@@ -97,7 +99,8 @@ export function SettingsSheet({
   boundIdentity,
   config,
   appFactory,
-  agentApi,
+  threadManaged,
+  hostAdapters,
   oauthStatus,
   authNotice,
   inboxItems,
@@ -107,6 +110,7 @@ export function SettingsSheet({
   onSendHandshake,
   onReauthIdentity,
   onReplaceBotToken,
+  scopeActions,
   onRemoveIdentity,
   onSaveAppFactory,
   onSaveSettings,
@@ -115,6 +119,11 @@ export function SettingsSheet({
   const [identName, setIdentName] = useState('');
   const [aliases, setAliases] = useState('');
   const [listenScope, setListenScope] = useState<ListenScope>('all_joined');
+  const [targetAdapter, setTargetAdapter] = useState('');
+  const [targetSessionId, setTargetSessionId] = useState('');
+  const [targetCwd, setTargetCwd] = useState('');
+  const [targetAutoCreateSession, setTargetAutoCreateSession] = useState(false);
+  const [targetOptions, setTargetOptions] = useState<Record<string, OptionValue>>({});
   const [wakeEnabled, setWakeEnabled] = useState(true);
   const [wakeMention, setWakeMention] = useState(true);
   const [wakeDm, setWakeDm] = useState(true);
@@ -135,6 +144,10 @@ export function SettingsSheet({
   const [syncMsg, setSyncMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // The server always sends the hosts this one can wake.
+  const availableAdapters = hostAdapters || [];
+  const singleHostMode = availableAdapters.length === 1;
+
   useEffect(() => {
     if (!open) return;
     setPollSec(String(config?.pollIntervalSec || 3));
@@ -142,9 +155,15 @@ export function SettingsSheet({
       setIdentName(boundIdentity.name || '');
       setAliases((boundIdentity.aliases || []).join(', '));
       setListenScope(boundIdentity.listenScope || 'all_joined');
+      const curTarget = boundIdentity.target;
+      setTargetAdapter(curTarget?.adapter || availableAdapters[0]?.id || '');
+      setTargetSessionId(curTarget?.sessionId ?? '');
+      setTargetCwd(curTarget?.cwd || '');
+      setTargetAutoCreateSession(Boolean(curTarget?.autoCreateSession));
+      setTargetOptions(optionValuesOf(curTarget, availableAdapters));
       setWakeEnabled(Boolean(boundIdentity.wakeup?.enabled));
       setWakeMention(boundIdentity.wakeup?.triggerOnMention !== false);
-      setWakeDm(boundIdentity.wakeup?.triggerOnDirectMessage !== false);
+      setWakeDm(boundIdentity.kind === 'user' && boundIdentity.wakeup?.triggerOnDirectMessage !== false);
       setWakeAll(Boolean(boundIdentity.wakeup?.triggerOnAllMessages));
       setWakeKeywords((boundIdentity.wakeup?.triggerKeywords || []).join(', '));
       setMaxHops(String(Number(boundIdentity.wakeup?.maxAutomatedHops ?? 10)));
@@ -161,7 +180,18 @@ export function SettingsSheet({
 
   const isRealIdentity = Boolean(boundIdentity);
   const isBot = boundIdentity?.kind === 'bot';
-  const oauthWaiting = oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
+  const oauthWaiting = isOAuthPending(oauthStatus?.status);
+  const selectedAdapterInfo =
+    availableAdapters.find((a) => a.id === targetAdapter) || availableAdapters[0];
+  // A lone host with no working folder and no new sessions has no CLI options.
+  const hideCliSettings =
+    singleHostMode &&
+    !selectedAdapterInfo?.capabilities?.customCwd &&
+    !selectedAdapterInfo?.capabilities?.autoCreateSession;
+  const selectedAdapterFound = Boolean(selectedAdapterInfo?.found);
+  const panelOptions: HostOption[] = (selectedAdapterInfo?.options || []).filter((o) => o.panel);
+  const setOption = (key: string, value: OptionValue) =>
+    setTargetOptions((prev) => ({ ...prev, [key]: value }));
 
   const parsedKwList = wakeKeywords
     .split(/[,，\n]/)
@@ -190,10 +220,21 @@ export function SettingsSheet({
         aliases,
         listenScope,
         pollIntervalSec: Math.max(3, Math.min(60, Number(pollSec) || 3)),
+        ...(isRealIdentity && !hideCliSettings
+          ? {
+              target: {
+                adapter: selectedAdapterInfo?.id || targetAdapter,
+                sessionId: targetSessionId.trim(),
+                cwd: targetCwd.trim(),
+                autoCreateSession: targetAutoCreateSession,
+                ...Object.fromEntries(panelOptions.map((o) => [o.key, targetOptions[o.key] ?? o.default])),
+              } as TargetPatch,
+            }
+          : {}),
         wakeup: {
           enabled: wakeEnabled,
           triggerOnMention: wakeMention,
-          triggerOnDirectMessage: wakeDm,
+          triggerOnDirectMessage: boundIdentity?.kind === 'user' && wakeDm,
           triggerOnAllMessages: wakeAll,
           triggerKeywords: wakeKeywords,
           maxAutomatedHops:
@@ -279,13 +320,21 @@ export function SettingsSheet({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">后台对话绑定</span>
                     <span className="font-mono text-foreground">
-                      {boundIdentity.boundConversationId || '未登记'}
+                      {boundIdentity.target.sessionId ||
+                        (boundIdentity.target?.autoCreateSession
+                          ? '未登记 (首次唤醒自动创建)'
+                          : '未登记')}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-muted-foreground">agentapi 离线唤醒</span>
-                    <span className="text-foreground">
-                      {agentApi?.found ? '可用' : '未检测到可执行文件'}
+                    <span className="text-muted-foreground">
+                      {`${selectedAdapterInfo?.label || boundIdentity.target.adapter || '宿主'} 离线唤醒`}
+                    </span>
+                    <span
+                      className="text-foreground"
+                      title={selectedAdapterInfo?.bin || ''}
+                    >
+                      {selectedAdapterFound ? '可用' : '未检测到可执行文件'}
                     </span>
                   </div>
                 </div>
@@ -297,13 +346,17 @@ export function SettingsSheet({
                 </div>
               ) : null}
 
+              {boundIdentity.scopeGap ? (
+                <BotScopeNotice gap={boundIdentity.scopeGap} {...scopeActions} />
+              ) : null}
+
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button variant="outline" size="xs" onClick={() => void onSwitchIdentity()}>
                   <ArrowLeftRight className="h-3 w-3" />
                   <span>切换身份</span>
                 </Button>
 
-                {isRealIdentity && boundIdentity.boundConversationId ? (
+                {isRealIdentity && boundIdentity.target.sessionId ? (
                   <Button
                     id="btn-unbind-clear-bg"
                     variant="outline"
@@ -314,7 +367,7 @@ export function SettingsSheet({
                   </Button>
                 ) : null}
 
-                {isRealIdentity && capabilities?.message ? (
+                {isRealIdentity && !threadManaged && capabilities?.message ? (
                   <Button
                     id="btn-sync-handshake"
                     variant="outline"
@@ -326,7 +379,7 @@ export function SettingsSheet({
                   </Button>
                 ) : null}
 
-                {isRealIdentity && boundIdentity.boundConversationId ? (
+                {isRealIdentity && !threadManaged && boundIdentity.target.sessionId ? (
                   <Button
                     variant="ghost"
                     size="xs"
@@ -396,7 +449,7 @@ export function SettingsSheet({
                     />
                     <Button
                       size="xs"
-                      disabled={!newBotToken.trim().startsWith('xoxb-')}
+                      disabled={classifySlackToken(newBotToken) !== 'bot'}
                       onClick={async () => {
                         await onReplaceBotToken(boundIdentity.id, identName, newBotToken.trim());
                         setReplaceTokenOpen(false);
@@ -449,8 +502,104 @@ export function SettingsSheet({
                     </Select>
                   </div>
                   <div className="rounded-md border border-border bg-secondary/45 px-2.5 py-2 text-[11px] text-muted-foreground">
-                    {LISTEN_SCOPE_DESC[listenScope]}
+                    {listenScope === 'all_joined' && boundIdentity.kind === 'user'
+                      ? '监听所有未静音的已加入频道和私信。'
+                      : LISTEN_SCOPE_DESC[listenScope]}
                   </div>
+
+                  {!hideCliSettings ? (
+                    <div className="space-y-2.5 border-t border-border/70 pt-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label
+                          htmlFor={singleHostMode ? 'set-target-session' : 'set-target-adapter'}
+                          className="text-xs font-semibold"
+                        >
+                          {singleHostMode
+                            ? `离线唤醒配置 (${selectedAdapterInfo?.label || targetAdapter})`
+                            : '离线唤醒客户端'}
+                        </Label>
+                        <span className="text-[11px] text-muted-foreground">
+                          {selectedAdapterFound ? 'CLI 已就绪' : '未检测到 CLI'}
+                        </span>
+                      </div>
+
+                      {!singleHostMode && !threadManaged ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-adapter">目标客户端适配器</Label>
+                          <Select
+                            value={targetAdapter}
+                            onValueChange={(nextId) => {
+                              setTargetAdapter(nextId);
+                              const info = availableAdapters.find((a) => a.id === nextId);
+                              setTargetAutoCreateSession(Boolean(info?.capabilities?.autoCreateSession));
+                            }}
+                          >
+                            <SelectTrigger id="set-target-adapter">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {availableAdapters.map((a) => (
+                                <SelectItem key={a.id} value={a.id}>
+                                  {`${a.label}${a.found ? '' : ' (未检测到)'}`}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : null}
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor="set-target-session">
+                          {threadManaged ? '当前对话 ID（自动绑定）' : '会话 / Thread ID（留空时由自动创建或握手填写）'}
+                        </Label>
+                        <Input
+                          id="set-target-session"
+                          readOnly={threadManaged}
+                          value={targetSessionId}
+                          onChange={(e) => setTargetSessionId(e.target.value)}
+                          placeholder={
+                            targetAutoCreateSession
+                              ? '留空：首次唤醒自动创建并回写'
+                              : '填写目标会话 ID'
+                          }
+                        />
+                      </div>
+
+                      {!threadManaged && selectedAdapterInfo?.capabilities?.autoCreateSession ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor="set-target-autocreate" className="font-normal cursor-pointer">
+                            首次无 ID 时自动创建会话
+                          </Label>
+                          <Switch
+                            id="set-target-autocreate"
+                            checked={targetAutoCreateSession}
+                            onCheckedChange={setTargetAutoCreateSession}
+                          />
+                        </div>
+                      ) : null}
+
+                      {selectedAdapterInfo?.capabilities?.customCwd ? (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="set-target-cwd">工作目录 (cwd，可选)</Label>
+                          <Input
+                            id="set-target-cwd"
+                            value={targetCwd}
+                            onChange={(e) => setTargetCwd(e.target.value)}
+                            placeholder="/path/to/repo"
+                          />
+                        </div>
+                      ) : null}
+
+                      {panelOptions.map((option) => (
+                        <HostOptionField
+                          key={option.key}
+                          option={option}
+                          value={targetOptions[option.key] ?? option.default}
+                          onChange={(value) => setOption(option.key, value)}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               </CardContent>
             </Card>
@@ -478,17 +627,19 @@ export function SettingsSheet({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
-                        收到私信 (1:1 DM) 时触发
-                      </Label>
-                      <p className="text-[11px] text-muted-foreground">
-                        私聊发送消息时无需 @ 直接唤醒
-                      </p>
+                  {boundIdentity.kind === 'user' ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <Label htmlFor="set-wake-dm" className="font-semibold cursor-pointer">
+                          收到私信 (1:1 DM) 时触发
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground">
+                          私聊发送消息时无需 @ 直接唤醒
+                        </p>
+                      </div>
+                      <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
                     </div>
-                    <Switch id="set-wake-dm" checked={wakeDm} onCheckedChange={setWakeDm} />
-                  </div>
+                  ) : null}
 
                   <div className="flex items-center justify-between gap-2">
                     <div>
@@ -502,7 +653,7 @@ export function SettingsSheet({
                     <Switch id="set-wake-all" checked={wakeAll} onCheckedChange={setWakeAll} />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2">
+                  {!threadManaged && <div className="flex items-center justify-between gap-2">
                     <Label htmlFor="set-auto-handshake" className="font-normal cursor-pointer">
                       绑定侧边栏时自动同步 Conversation ID
                     </Label>
@@ -511,7 +662,7 @@ export function SettingsSheet({
                       checked={autoHandshake}
                       onCheckedChange={setAutoHandshake}
                     />
-                  </div>
+                  </div>}
                 </div>
 
                 <Collapsible
@@ -750,5 +901,60 @@ export function SettingsSheet({
         ) : null}
       </div>
     </section>
+  );
+}
+
+// One delivery option a host profile declares, drawn by its type.
+function HostOptionField({
+  option,
+  value,
+  onChange,
+}: {
+  option: HostOption;
+  value: OptionValue;
+  onChange: (value: OptionValue) => void;
+}) {
+  const id = `set-target-option-${option.key}`;
+  if (option.type === 'boolean') {
+    return (
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor={id} className="font-normal cursor-pointer">
+          {option.label}
+        </Label>
+        <Switch id={id} checked={value === true} onCheckedChange={onChange} />
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>{option.label}</Label>
+      {option.type === 'enum' ? (
+        <Select value={String(value)} onValueChange={onChange}>
+          <SelectTrigger id={id}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {(option.values || []).map((v) => (
+              <SelectItem key={v.value} value={v.value}>
+                {v.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <Input
+          id={id}
+          value={Array.isArray(value) ? value.join(', ') : String(value)}
+          onChange={(e) =>
+            onChange(
+              option.type === 'list'
+                ? e.target.value.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean)
+                : e.target.value
+            )
+          }
+          placeholder={option.placeholder}
+        />
+      )}
+    </div>
   );
 }

@@ -1,24 +1,24 @@
 display_information:
-  name: "Antigravity Agent"
-  description: "Antigravity Slack Sidebar Agent"
+  name: "Sidebar Agent"
+  description: "Lets an AI agent read and reply in this workspace"
   background_color: "#4A154B"
 features:
   bot_user:
-    display_name: "Antigravity Agent"
+    display_name: "Sidebar Agent"
     always_online: true
 oauth_config:
   scopes:
     bot:
       - "channels:history"
       - "channels:join"
+      - "channels:manage"
       - "channels:read"
       - "chat:write"
+      - "files:read"
+      - "files:write"
       - "groups:history"
       - "groups:read"
-      - "im:history"
-      - "im:read"
-      - "mpim:history"
-      - "mpim:read"
+      - "groups:write"
       - "users:read"
 settings:
   interactivity:

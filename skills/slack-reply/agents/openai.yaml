@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Reply"
+  short_description: "Draft, post, quote or recall a Slack message"

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Slack Settings"
+  short_description: "Adjust watched channels, mute and wakeup rules"

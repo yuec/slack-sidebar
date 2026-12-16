@@ -1,5 +1,6 @@
 import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { APP_TITLE } from '../../client/panel-client';
 import type { AuthNotice, InboxItem } from '@/types';
 
 interface BannersProps {
@@ -30,7 +31,7 @@ export function Banners({
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" />
           <span id="version-banner-text">
-            {`插件已升级至 v${serverPluginVersion}（当前标签页为 v${clientUiVersion} 缓存），请点右侧 Slack 标签上的 × 关闭，再点 + → Slack 重新打开以启用最新界面与功能。`}
+            {`插件已升级至 v${serverPluginVersion}（当前标签页为 v${clientUiVersion} 缓存），请关闭右侧的 ${APP_TITLE} 标签页，再重新打开它，以启用最新界面与功能。`}
           </span>
         </div>
       ) : null}

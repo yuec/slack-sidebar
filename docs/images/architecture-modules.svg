@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <title>Slack Sidebar 代码分层</title>
+  <desc>两个面板引用同一个共用客户端，它的类型由面板协议生成。MCP 服务和后台轮询器只通过宿主注册表读取宿主档案。宿主之间的差异都写在宿主档案里，最下面是服务端模块共用的共享库。</desc>
+  <!-- 边表
+       React 面板 -> 共用客户端 : 引用
+       原生面板 -> 共用客户端 : 引用
+       面板协议 -> 共用客户端 : 生成类型
+       MCP 服务 -> 面板协议 : 测试时校验
+       MCP 服务 -> 后台轮询器 : 托管或内嵌
+       MCP 服务 -> 宿主注册表 : 取档案
+       后台轮询器 -> 宿主注册表 : 取投递命令
+       宿主档案 -> 宿主注册表 : 注册
+  -->
+  <rect x="0" y="0" width="960" height="672" fill="#F3F5F7"/>
+  <defs>
+    <marker id="md-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5B6B7A"/></marker>
+  </defs>
+
+  <!-- panels use the shared client -->
+  <path d="M152 96 V160" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="164" y="132" font-size="14" fill="#5B6B7A">引用</text>
+  <path d="M440 96 V160" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="452" y="132" font-size="14" fill="#5B6B7A">引用</text>
+
+  <!-- the protocol -->
+  <path d="M648 192 H568" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="608" y="184" text-anchor="middle" font-size="14" fill="#5B6B7A">生成类型</text>
+  <path d="M792 288 V224" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="804" y="260" font-size="14" fill="#5B6B7A">测试时校验</text>
+
+  <!-- processes -->
+  <path d="M648 320 H568" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="608" y="312" text-anchor="middle" font-size="14" fill="#5B6B7A">托管或内嵌</text>
+  <path d="M792 352 V416" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="804" y="388" font-size="14" fill="#5B6B7A">取档案</text>
+  <path d="M424 352 V384 H704 V416" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="564" y="376" text-anchor="middle" font-size="14" fill="#5B6B7A">取投递命令</text>
+
+  <!-- host profiles -->
+  <path d="M568 448 H648" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#md-arrow)"/>
+  <text x="608" y="440" text-anchor="middle" font-size="14" fill="#5B6B7A">注册</text>
+
+  <!-- row 1: panels -->
+  <rect x="24" y="32" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="152" y="60" text-anchor="middle" font-size="18" fill="#14202B">React 面板 src/ui/</text>
+  <text x="152" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">ChatGPT · Antigravity</text>
+  <rect x="312" y="32" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="440" y="60" text-anchor="middle" font-size="18" fill="#14202B">原生面板 hooks/pane.tsx</text>
+  <text x="440" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude Code mod</text>
+
+  <!-- row 2: the contract -->
+  <rect x="24" y="160" width="544" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="296" y="188" text-anchor="middle" font-size="18" fill="#14202B">共用客户端 src/client/</text>
+  <text x="296" y="212" text-anchor="middle" font-size="14" fill="#5B6B7A">生成的协议类型 · 调用签名 · 辅助函数</text>
+  <rect x="648" y="160" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="792" y="188" text-anchor="middle" font-size="18" fill="#14202B">面板协议 src/protocol/</text>
+  <text x="792" y="212" text-anchor="middle" font-size="14" fill="#5B6B7A">zod 定义 app_* 的返回值</text>
+
+  <!-- row 3: processes -->
+  <rect x="280" y="288" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="424" y="316" text-anchor="middle" font-size="18" fill="#14202B">后台轮询器 src/sidecar/</text>
+  <text x="424" y="340" text-anchor="middle" font-size="14" fill="#5B6B7A">拉取 · 匹配规则 · 投递</text>
+  <rect x="648" y="288" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="792" y="316" text-anchor="middle" font-size="18" fill="#14202B">MCP 服务 src/server/</text>
+  <text x="792" y="340" text-anchor="middle" font-size="14" fill="#5B6B7A">tools/ 按领域分文件</text>
+
+  <!-- row 4: hosts -->
+  <rect x="24" y="416" width="544" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="296" y="444" text-anchor="middle" font-size="18" fill="#14202B">宿主档案 src/hosts/*.mjs</text>
+  <text x="296" y="468" text-anchor="middle" font-size="14" fill="#5B6B7A">codex · claude-code · antigravity，新宿主加一个文件</text>
+  <rect x="648" y="416" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="792" y="444" text-anchor="middle" font-size="18" fill="#14202B">宿主注册表 registry.mjs</text>
+  <text x="792" y="468" text-anchor="middle" font-size="14" fill="#5B6B7A">校验档案 · 按档案投递</text>
+
+  <!-- row 5: shared library -->
+  <rect x="24" y="544" width="912" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="480" y="572" text-anchor="middle" font-size="18" fill="#14202B">共享库 src/shared/：服务、轮询器和宿主层都用</text>
+  <text x="480" y="596" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">config / db / oauth / slack-api / wakeup-matcher / paths</text>
+
+  <!-- legend -->
+  <rect x="24" y="632" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="60" y="644" font-size="14" fill="#5B6B7A">在宿主界面里运行的面板</text>
+  <rect x="304" y="632" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="340" y="644" font-size="14" fill="#5B6B7A">Node 进程里的共用代码</text>
+  <rect x="568" y="632" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="604" y="644" font-size="14" fill="#5B6B7A">宿主差异集中在这里</text>
+</svg>

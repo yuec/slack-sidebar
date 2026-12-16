@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 608" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <title>Slack Sidebar 唤醒投递路径</title>
+  <desc>轮询器把命中规则的 Slack 消息写进 identity_inbox。面板在线并且宿主允许时，由面板认领并送进对话。否则由宿主适配器构造命令，调用宿主 CLI 送进绑定的对话。</desc>
+  <!-- 边表
+       Slack 新消息 -> 轮询器拉取
+       轮询器拉取 -> 规则匹配
+       规则匹配 -> 入队 : 命中
+       入队 -> 判断
+       判断 -> 面板认领 : 是
+       判断 -> 宿主适配器 : 否
+       面板认领 -> React 面板
+       面板认领 -> 原生面板
+       宿主适配器 -> codex exec
+       宿主适配器 -> claude -p
+       宿主适配器 -> agentapi
+  -->
+  <rect x="0" y="0" width="960" height="608" fill="#F3F5F7"/>
+  <defs>
+    <marker id="wk-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5B6B7A"/></marker>
+  </defs>
+
+  <!-- row 1: from Slack to the queue -->
+  <path d="M216 64 H264" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <path d="M456 64 H504" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <path d="M696 64 H744" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <text x="720" y="56" text-anchor="middle" font-size="14" fill="#5B6B7A">命中</text>
+  <path d="M840 96 V176" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+
+  <!-- the decision -->
+  <path d="M520 208 H456" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <text x="488" y="200" text-anchor="middle" font-size="14" fill="#5B6B7A">是</text>
+  <path d="M728 240 V320" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <text x="740" y="284" font-size="14" fill="#5B6B7A">否</text>
+
+  <!-- live panels -->
+  <path d="M128 240 V320" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <path d="M352 240 V320" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+
+  <!-- host CLIs -->
+  <path d="M600 384 L168 464" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <path d="M728 384 L480 464" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+  <path d="M856 384 L792 464" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#wk-arrow)"/>
+
+  <!-- row 1 boxes -->
+  <rect x="24" y="32" width="192" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="120" y="60" text-anchor="middle" font-size="18" fill="#14202B">Slack 新消息</text>
+  <text x="120" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">有人 @ 绑定的身份</text>
+  <rect x="264" y="32" width="192" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="360" y="60" text-anchor="middle" font-size="18" fill="#14202B">轮询器拉取</text>
+  <text x="360" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">默认每 3 秒一轮</text>
+  <rect x="504" y="32" width="192" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="600" y="60" text-anchor="middle" font-size="18" fill="#14202B">规则匹配</text>
+  <text x="600" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">@ 提及 · 别名 · 关键词</text>
+  <rect x="744" y="32" width="192" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="840" y="60" text-anchor="middle" font-size="18" fill="#14202B">入队</text>
+  <text x="840" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">identity_inbox</text>
+
+  <!-- row 2 boxes -->
+  <rect x="24" y="176" width="432" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="240" y="204" text-anchor="middle" font-size="18" fill="#14202B">面板认领</text>
+  <text x="240" y="228" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">app_claim_inbox_wakeup</text>
+  <rect x="520" y="176" width="416" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="728" y="204" text-anchor="middle" font-size="18" fill="#14202B">面板在线，并且宿主允许面板接收？</text>
+  <text x="728" y="228" text-anchor="middle" font-size="14" fill="#5B6B7A">Codex 已绑定的对话总走后台</text>
+
+  <!-- row 3 boxes -->
+  <rect x="24" y="320" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="128" y="348" text-anchor="middle" font-size="18" fill="#14202B">React 面板</text>
+  <text x="128" y="372" text-anchor="middle" font-size="14" fill="#5B6B7A">Antigravity · ui/message</text>
+  <rect x="248" y="320" width="208" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="352" y="348" text-anchor="middle" font-size="18" fill="#14202B">原生面板</text>
+  <text x="352" y="372" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude Code · 提交一轮</text>
+  <rect x="520" y="320" width="416" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="728" y="348" text-anchor="middle" font-size="18" fill="#14202B">宿主适配器</text>
+  <text x="728" y="372" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">binary / buildInvocation</text>
+
+  <!-- row 4 boxes -->
+  <rect x="24" y="464" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="168" y="492" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">codex exec --json resume</text>
+  <text x="168" y="516" text-anchor="middle" font-size="14" fill="#5B6B7A">ChatGPT / Codex · 忙时进队列</text>
+  <rect x="336" y="464" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="480" y="492" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">claude -p --resume</text>
+  <text x="480" y="516" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude Code · 会话关闭后</text>
+  <rect x="648" y="464" width="288" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="792" y="492" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">agentapi send-message</text>
+  <text x="792" y="516" text-anchor="middle" font-size="14" fill="#5B6B7A">Antigravity · 面板关闭后</text>
+
+  <!-- legend -->
+  <rect x="24" y="564" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="60" y="576" font-size="14" fill="#5B6B7A">宿主界面里的面板</text>
+  <rect x="272" y="564" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="308" y="576" font-size="14" fill="#5B6B7A">本仓库的程序</text>
+  <rect x="488" y="564" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="524" y="576" font-size="14" fill="#5B6B7A">本仓库之外的程序</text>
+</svg>

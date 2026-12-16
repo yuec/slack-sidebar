@@ -1,10 +1,24 @@
-import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-import { getIdentityById, loadConfig } from '../shared/config.mjs';
+import {
+  deliversInBackgroundWhenBound,
+  getHostProfile,
+  dispatchToHostTarget,
+  getHostAdapter,
+  normalizeIdentityTarget,
+  resolveAllHostBinaries,
+  resolveHostBinaryForId,
+} from '../hosts/index.mjs';
+import { getIdentityById, loadConfig, upsertIdentityConfig } from '../shared/config.mjs';
+import { getJoinedChannel, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
 import { ensureFreshConfigToken, ensureFreshIdentityToken } from '../shared/oauth.mjs';
-import { getAgentApiResolution } from '../shared/paths.mjs';
+import {
+  getActiveHostId,
+  getDaemonLockPath,
+  getDataDir,
+} from '../shared/paths.mjs';
 import {
   syncIdentityChannelHistory,
   syncIdentityChannels,
@@ -13,102 +27,247 @@ import {
 } from '../shared/slack-api.mjs';
 import {
   buildIdentityWakeupPrompt,
-  buildWakeupPrompt,
   evaluateIdentityWakeupMatch,
-  evaluateWakeupMatch,
   isMessageFromIdentity,
 } from '../shared/wakeup-matcher.mjs';
 
-export { buildWakeupPrompt, evaluateWakeupMatch };
+export function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
 
-const execFileAsync = promisify(execFile);
+export function inspectSidecarLock(
+  lockPath = getDaemonLockPath({ ensure: false }),
+  { isPidAlive = isProcessAlive } = {}
+) {
+  const resolved = path.resolve(lockPath);
+  if (!fs.existsSync(resolved)) {
+    return {
+      locked: false,
+      alive: false,
+      stale: false,
+      pid: 0,
+      source: '',
+      hostId: '',
+      dataDir: '',
+      startedAt: 0,
+      lockPath: resolved,
+    };
+  }
+  let parsed = null;
+  try {
+    const raw = fs.readFileSync(resolved, 'utf8').trim();
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    parsed = null;
+  }
+  const pid = Number(parsed?.pid || 0);
+  const alive = isPidAlive(pid);
+  return {
+    locked: true,
+    alive,
+    stale: !alive,
+    pid: Number.isInteger(pid) && pid > 0 ? pid : 0,
+    source: typeof parsed?.source === 'string' ? parsed.source : '',
+    hostId: typeof parsed?.hostId === 'string' ? parsed.hostId : '',
+    dataDir: typeof parsed?.dataDir === 'string' ? parsed.dataDir : '',
+    startedAt: Number(parsed?.startedAt || 0),
+    lockPath: resolved,
+  };
+}
+
+export function acquireSidecarLock({
+  source = 'sidecar',
+  hostId = getActiveHostId(),
+  lockPath = undefined,
+  dataDir = undefined,
+} = {}) {
+  const resolvedHost = getActiveHostId({ hostId });
+  const resolved = path.resolve(
+    lockPath || getDaemonLockPath({ ensure: true, hostId: resolvedHost })
+  );
+  const cleanDataDir = String(
+    dataDir !== undefined ? dataDir : getDataDir({ hostId: resolvedHost })
+  ).trim();
+  const dir = path.dirname(resolved);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const payload = JSON.stringify({
+      pid: process.pid,
+      source: String(source || 'sidecar'),
+      hostId: resolvedHost,
+      dataDir: cleanDataDir,
+      startedAt: Date.now(),
+    });
+    const tmpPath = `${resolved}.claim.${process.pid}.${Date.now()}.${attempt}`;
+    try {
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.linkSync(tmpPath, resolved);
+      return {
+        acquired: true,
+        lockPath: resolved,
+        pid: process.pid,
+        source: String(source || 'sidecar'),
+        hostId: resolvedHost,
+        dataDir: cleanDataDir,
+        holder: null,
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+      const holder = inspectSidecarLock(resolved);
+      if (holder.alive && holder.pid !== process.pid) {
+        return {
+          acquired: false,
+          lockPath: resolved,
+          pid: 0,
+          source: '',
+          hostId: resolvedHost,
+          dataDir: '',
+          holder,
+        };
+      }
+      if (holder.pid === process.pid) {
+        return {
+          acquired: true,
+          lockPath: resolved,
+          pid: process.pid,
+          source: String(source || 'sidecar'),
+          hostId: resolvedHost,
+          dataDir: cleanDataDir,
+          holder: null,
+        };
+      }
+      // Stale lock (dead PID or malformed empty file older than safe window) -> remove & retry
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // another competitor may have unlinked it simultaneously
+      }
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  const holder = inspectSidecarLock(resolved);
+  return {
+    acquired: false,
+    lockPath: resolved,
+    pid: 0,
+    source: '',
+    holder,
+  };
+}
+
+export function releaseSidecarLock(lockHandle) {
+  const lockPath = typeof lockHandle === 'string' ? lockHandle : lockHandle?.lockPath;
+  if (!lockPath || !fs.existsSync(lockPath)) return false;
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (Number(parsed?.pid) !== process.pid) {
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createDispatchCoordinator() {
+  const inFlightByIdentity = new Map();
+  const inFlightBySession = new Map();
+  const activeRuns = new Map();
+
+  return {
+    isBusy(identityId, sessionKey = '') {
+      if (identityId && inFlightByIdentity.has(identityId)) return true;
+      if (sessionKey && inFlightBySession.has(sessionKey)) return true;
+      return false;
+    },
+    begin(itemId, identityId, sessionKey = '', { abortController } = {}) {
+      activeRuns.set(itemId, {
+        itemId,
+        identityId,
+        sessionKey,
+        abortController: abortController || new AbortController(),
+        child: null,
+      });
+      if (identityId) inFlightByIdentity.set(identityId, itemId);
+      if (sessionKey) inFlightBySession.set(sessionKey, itemId);
+    },
+    attachChild(itemId, child) {
+      const run = activeRuns.get(itemId);
+      if (run) run.child = child;
+    },
+    end(itemId, identityId, sessionKey = '') {
+      activeRuns.delete(itemId);
+      if (identityId && inFlightByIdentity.get(identityId) === itemId) {
+        inFlightByIdentity.delete(identityId);
+      }
+      if (sessionKey && inFlightBySession.get(sessionKey) === itemId) {
+        inFlightBySession.delete(sessionKey);
+      }
+    },
+    activeItemIds() {
+      return Array.from(activeRuns.keys());
+    },
+    activeCount() {
+      return activeRuns.size;
+    },
+    abortAll() {
+      for (const run of activeRuns.values()) {
+        try {
+          run.abortController?.abort();
+        } catch {
+          // ignore
+        }
+        try {
+          run.child?.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    },
+  };
+}
 
 function logSidecar(level, msg, extra = '') {
   const line = `[slack-sidecar ${new Date().toISOString()}] [${level}] ${msg}${extra ? ` ${extra}` : ''}`;
   process.stderr.write(`${line}\n`);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export async function maybeWakeAgent(
-  db,
-  cfg,
-  msg,
-  { selfIdentity = null, selfUserId = '', execFn = execFileAsync } = {}
-) {
-  const effectiveSelf =
-    selfIdentity ||
-    db.getKv('self_identity', null) ||
-    (selfUserId ? { userId: selfUserId, name: '', displayName: '', realName: '' } : null);
-
-  if (cfg?.wakeup?.mode === 'active-pane') {
-    return { triggered: false, reason: 'handled_by_active_pane' };
-  }
-
-  const channel = db.getChannel(msg.channel_id);
-  const verdict = evaluateWakeupMatch(cfg, msg, {
-    channel,
-    selfIdentity: effectiveSelf,
-  });
-  if (!verdict.matched) {
-    return { triggered: false, reason: verdict.reason };
-  }
-
-  const mode =
-    cfg.wakeup.mode === 'send-message' && cfg.wakeup.targetConversationId
-      ? 'send-message'
-      : 'new-conversation';
-
-  if (mode === 'send-message' && cfg.wakeup.activeChannelOnly !== false) {
-    const activePaneChannels = new Set(db.listActivePaneChannelIds(30000));
-    const fallbackActive = db.getActiveView()?.channelId;
-    if (fallbackActive) activePaneChannels.add(fallbackActive);
-    if (!activePaneChannels.has(msg.channel_id)) {
-      return { triggered: false, reason: 'not_active_channel' };
+function sleepInterruptible(ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    // A standalone worker must remain alive even with no identities or open sockets.
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
     }
-  }
-
-  const cooldownMs = Math.max(0, Number(cfg.wakeup.cooldownSec || 0)) * 1000;
-  if (cooldownMs > 0) {
-    const lastAt = db.getLastWakeupAtForChannel(msg.channel_id);
-    if (lastAt && Date.now() - lastAt < cooldownMs) {
-      return { triggered: false, reason: 'cooldown_active' };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
     }
-  }
-
-  const targetId = mode === 'send-message' ? cfg.wakeup.targetConversationId : '';
-
-  const claimed = db.tryInsertWakeupClaim({
-    channelId: msg.channel_id,
-    ts: msg.ts,
-    matchedRule: verdict.rule,
-    mode,
-    targetConversationId: targetId,
   });
-  if (!claimed) {
-    return { triggered: false, reason: 'already_processed' };
-  }
-
-  const prompt = buildWakeupPrompt(msg, channel, verdict.rule);
-  const bin = process.env.SLACK_SIDEBAR_AGENTAPI_BIN || getAgentApiResolution().bin;
-  const args =
-    mode === 'send-message'
-      ? ['send-message', '--as-user', targetId, prompt]
-      : ['new-conversation', prompt];
-
-  try {
-    const result = await execFn(bin, args, { timeout: 30000 });
-    const out = String(result?.stdout || result?.stderr || 'ok').trim();
-    db.updateWakeupStatus(msg.channel_id, msg.ts, 'sent', out || 'dispatched');
-    return { triggered: true, mode, rule: verdict.rule, detail: out };
-  } catch (err) {
-    const detail = err?.stderr || err?.message || String(err);
-    db.updateWakeupStatus(msg.channel_id, msg.ts, 'failed', detail);
-    logSidecar('WARN', 'agentapi dispatch failed', detail);
-    return { triggered: false, reason: 'exec_failed', detail };
-  }
 }
 
 export function evaluateAndEnqueueIdentityInbox(
@@ -145,7 +304,7 @@ export function evaluateAndEnqueueIdentityInbox(
     const activeChannelId = lease?.active
       ? lease.active_channel_id
       : db.getLastIdentityView(identity.id)?.channelId || null;
-    const memberships = db.listIdentityChannels(identity.id);
+    const memberships = listJoinedChannels(db, identity);
 
     for (const membership of memberships) {
       const rows = db.listMessagesAfter(membership.id, membership.cursor_ts || '0', { limit: 50 });
@@ -224,15 +383,49 @@ export function evaluateAndEnqueueIdentityInbox(
   return { enqueued, blocked };
 }
 
+// The queue belongs to Codex after acknowledgement. Only look for receipts,
+// including after a worker restart. Never reclaim or resend a queued event.
+export async function refreshQueuedReceipts(db, cfg, { signal, nowMs = Date.now() } = {}) {
+  const items = db.listPendingInboxItems(null, { statuses: ['queued', 'started'], limit: 30 });
+  for (const item of items) {
+    if (signal?.aborted) return;
+    const identity = getIdentityById(cfg, item.identity_id);
+    const target = identity?.target;
+    const adapter = target && getHostAdapter(target.adapter);
+    if (!identity?.enabled || !target?.sessionId || target.sessionId !== item.target_conversation_id ||
+        !adapter?.checkReceipt || nowMs - item.updated_at > (target.timeoutSec || adapter.defaultTimeoutSec) * 1000) {
+      db.finishInboxItem(item.id, 'unconfirmed', { detail: '已提交到对话队列，未确认完成，不重复投递', nowMs });
+      continue;
+    }
+    try {
+      const { bin, found } = adapter.resolveBinary(target.bin);
+      if (!found) continue;
+      const result = await adapter.checkReceipt(bin, target.sessionId, item, signal);
+      if (signal?.aborted) return;
+      if (result && result.status !== item.status) {
+        db.finishInboxItem(item.id, result.status, { detail: result.detail, nowMs });
+      }
+    } catch {
+      // A temporary read error must not turn a queued message back into a send.
+    }
+  }
+}
+
 export async function dispatchOfflineInboxItems(
   db,
   cfg,
-  { leaseTtlMs = 15000, nowMs = Date.now(), execFn = null } = {}
+  {
+    leaseTtlMs = 15000,
+    nowMs = Date.now(),
+    execFn = null,
+    coordinator = null,
+    awaitCompletion = true,
+    claimHeartbeatMs = 15000,
+    onCompleted = null,
+  } = {}
 ) {
   db.reclaimStaleInboxClaims(45000, nowMs);
-  const agentApi = execFn
-    ? { bin: process.env.SLACK_SIDEBAR_AGENTAPI_BIN || getAgentApiResolution().bin, found: true }
-    : getAgentApiResolution();
+  const coord = coordinator || createDispatchCoordinator();
 
   const items = db.listPendingInboxItems(null, {
     statuses: ['pending', 'pending_pane'],
@@ -241,6 +434,7 @@ export async function dispatchOfflineInboxItems(
 
   let dispatched = 0;
   let deferred = 0;
+  const launchedPromises = [];
 
   for (const item of items) {
     const identity = getIdentityById(cfg, item.identity_id);
@@ -253,6 +447,11 @@ export async function dispatchOfflineInboxItems(
       continue;
     }
 
+    if (identity.kind === 'bot' && !getJoinedChannel(db, identity, item.channel_id)) {
+      db.finishInboxItem(item.id, 'dismissed', { detail: 'Bot 仅接收已加入频道的通知', nowMs });
+      continue;
+    }
+
     const cooldownMs = Math.max(0, Number(identity.wakeup?.cooldownSec || 0)) * 1000;
     if (cooldownMs > 0) {
       const lastAt = db.getLastIdentityWakeupAt(identity.id, item.channel_id);
@@ -262,8 +461,11 @@ export async function dispatchOfflineInboxItems(
       }
     }
 
+    const target = normalizeIdentityTarget(identity.target);
     const lease = db.getIdentityLease(identity.id, { ttlMs: leaseTtlMs, nowMs });
-    if (lease?.active) {
+    // Some hosts keep a hidden pane alive that rejects unsolicited UI messages:
+    // a session bound there always has one delivery route, even with a live pane.
+    if (lease?.active && !deliversInBackgroundWhenBound(target)) {
       if (item.status === 'pending') {
         db.finishInboxItem(item.id, 'pending_pane', {
           deliveryMode: 'pane',
@@ -274,63 +476,145 @@ export async function dispatchOfflineInboxItems(
       continue;
     }
 
-    if (identity.boundConversationId) {
-      if (!execFn && !agentApi.found) {
-        if (item.status !== 'pending_pane') {
-          db.finishInboxItem(item.id, 'pending_pane', {
-            detail: '侧栏离线且未检测到 agentapi，打开对应会话后将立即投递',
-            nowMs,
-          });
-        }
-        continue;
+    const adapter = getHostAdapter(target.adapter);
+    if (!adapter) {
+      if (item.status !== 'pending_pane') {
+        db.finishInboxItem(item.id, 'pending_pane', {
+          detail: `未注册宿主适配器: ${target.adapter}`,
+          nowMs,
+        });
       }
+      continue;
+    }
 
-      const claimed = db.tryClaimInboxItem(item.id, {
-        deliveryMode: 'agentapi',
-        targetConversationId: identity.boundConversationId,
-        allowedStatuses: ['pending', 'pending_pane'],
-        nowMs,
-      });
-      if (!claimed) continue;
+    if (!target.sessionId && (!target.autoCreateSession || !adapter.capabilities?.autoCreateSession)) {
+      if (item.status !== 'pending_pane') {
+        db.finishInboxItem(item.id, 'pending_pane', {
+          detail: `侧栏离线且未绑定 ${adapter.label} Session ID，打开对应会话或配置 target 后将自动投递`,
+          nowMs,
+        });
+      }
+      continue;
+    }
+
+    const binInfo = execFn
+      ? { found: true, bin: target.bin || adapter.id }
+      : adapter.resolveBinary(target.bin);
+
+    if (!binInfo.found) {
+      if (item.status !== 'pending_pane') {
+        db.finishInboxItem(item.id, 'pending_pane', {
+          detail: `侧栏离线且未检测到 ${adapter.label} CLI (${binInfo.bin})，请检查安装或运行 slack-sidebar doctor`,
+          nowMs,
+        });
+      }
+      continue;
+    }
+
+    const sessionKey = target.sessionId ? `${adapter.id}:${target.sessionId}` : '';
+    if (coord.isBusy(identity.id, sessionKey)) {
+      deferred += 1;
+      continue;
+    }
+
+    const claimed = db.tryClaimInboxItem(item.id, {
+      deliveryMode: adapter.deliveryMode || adapter.id,
+      targetConversationId: target.sessionId || '',
+      allowedStatuses: ['pending', 'pending_pane'],
+      nowMs,
+    });
+    if (!claimed) continue;
+
+    const abortController = new AbortController();
+    coord.begin(item.id, identity.id, sessionKey, { abortController });
+
+    const runPromise = (async () => {
+      const hbMs = Math.max(25, Number(claimHeartbeatMs) || 15000);
+      const hb = setInterval(() => {
+        try {
+          db.touchInboxClaim(item.id, Date.now());
+        } catch {
+          // ignore if db closed
+        }
+      }, hbMs);
+      hb.unref?.();
 
       try {
-        const runner = execFn || execFileAsync;
-        const result = await runner(
-          agentApi.bin,
-          ['send-message', '--as-user', identity.boundConversationId, item.prompt],
-          { timeout: 30000 }
+        const res = await dispatchToHostTarget(
+          { ...identity, target },
+          item,
+          {
+            execFn,
+            signal: abortController.signal,
+            onSpawn: (child) => coord.attachChild(item.id, child),
+          }
         );
-        const out = String(result?.stdout || result?.stderr || 'dispatched via agentapi').trim();
-        db.finishInboxItem(item.id, 'sent', {
-          deliveryMode: 'agentapi',
-          targetConversationId: identity.boundConversationId,
-          detail: out || 'dispatched via agentapi',
+
+        const resolvedSessionId = res.sessionId || target.sessionId || '';
+        if (resolvedSessionId && resolvedSessionId !== (target.sessionId || '')) {
+          try {
+            upsertIdentityConfig({
+              id: identity.id,
+              target: { sessionId: resolvedSessionId },
+            });
+          } catch (persistErr) {
+            logSidecar(
+              'WARN',
+              `failed to persist sessionId (${identity.id}): ${persistErr.message}`
+            );
+          }
+        }
+
+        const status = res.status || 'sent';
+        db.finishInboxItem(item.id, status, {
+          deliveryMode: res.deliveryMode || adapter.deliveryMode || adapter.id,
+          targetConversationId: resolvedSessionId,
+          detail: res.detail || `dispatched via ${adapter.id}`,
           nowMs: Date.now(),
         });
         dispatched += 1;
+        if (typeof onCompleted === 'function') {
+          try {
+            onCompleted({ itemId: item.id, status, sessionId: resolvedSessionId });
+          } catch {
+            // ignore
+          }
+        }
       } catch (err) {
-        const detail = err?.stderr || err?.message || String(err);
-        db.finishInboxItem(item.id, 'failed', {
-          deliveryMode: 'agentapi',
-          targetConversationId: identity.boundConversationId,
-          detail,
-          nowMs: Date.now(),
-        });
-        logSidecar('WARN', `agentapi dispatch failed (${identity.id})`, detail);
+        if (!err?.aborted) {
+          const detail = String(err?.stderr || err?.message || err).trim();
+          db.finishInboxItem(item.id, 'failed', {
+            deliveryMode: adapter.deliveryMode || adapter.id,
+            targetConversationId: target.sessionId || '',
+            detail,
+            nowMs: Date.now(),
+          });
+          logSidecar('WARN', `${adapter.id} dispatch failed (${identity.id})`, detail);
+        }
+      } finally {
+        clearInterval(hb);
+        coord.end(item.id, identity.id, sessionKey);
       }
-    } else if (item.status !== 'pending_pane') {
-      db.finishInboxItem(item.id, 'pending_pane', {
-        detail: '侧栏离线且未绑定 Conversation ID，打开对应会话后将自动投递',
-        nowMs,
-      });
-    }
+    })();
+
+    launchedPromises.push(runPromise);
   }
 
-  return { dispatched, deferred };
+  if (awaitCompletion && launchedPromises.length > 0) {
+    await Promise.allSettled(launchedPromises);
+  }
+
+  return { dispatched, deferred, launched: launchedPromises.length };
 }
 
-export async function runRealtimeSidecar() {
-  const db = getDb();
+export function startRealtimePoller({
+  source = 'sidecar',
+  hostId = getActiveHostId(),
+  db = null,
+  closeDbOnStop = false,
+} = {}) {
+  const resolvedHost = getActiveHostId({ hostId });
+  const activeDb = db || getDb();
   let cfg = loadConfig();
 
   let stopped = false;
@@ -341,8 +625,15 @@ export async function runRealtimeSidecar() {
   let didReconcileStartup = false;
   let lastFactoryRefreshAt = 0;
   let lastBgPollAt = 0;
+  let lastReceiptCheck = 0;
+  let checkingReceipts = false;
+  let backgroundOffset = 0;
   let roundRobinTick = 0;
+  let lockHandle = null;
+  let heartbeatTimer = null;
 
+  const stopController = new AbortController();
+  const coordinator = createDispatchCoordinator();
   const lastUserSyncByTeam = new Map();
   const lastChannelSyncByIdentity = new Map();
 
@@ -350,27 +641,71 @@ export async function runRealtimeSidecar() {
     currentStatus = status;
     const latestCfg = cfg || loadConfig();
     const activeIdentities = (latestCfg.identities || []).filter((i) => i.enabled && i.accessToken);
-    const activeChannelIds = new Set(
-      db.listAllIdentityChannelMemberships().map((m) => m.channel_id)
-    );
-    db.setKv('sidecar_heartbeat', {
+    const activeChannelIds = new Set();
+    for (const identity of activeIdentities) {
+      for (const channel of listJoinedChannels(activeDb, identity)) activeChannelIds.add(channel.id);
+    }
+    const scopedAdapters =
+      getHostProfile(resolvedHost).servesAllHosts
+        ? resolveAllHostBinaries()
+        : [resolveHostBinaryForId(resolvedHost)].filter(Boolean);
+    activeDb.setKv('sidecar_heartbeat', {
       pid: process.pid,
+      ownerSource: source,
+      pollMode: source,
+      hostId: resolvedHost,
+      dataDir: getDataDir({ hostId: resolvedHost }),
+      lockPath: getDaemonLockPath({ ensure: false, hostId: resolvedHost }),
       status: currentStatus,
       mode: 'live',
       userPollerActive,
       identityCount: (latestCfg.identities || []).length,
       activeIdentityCount: activeIdentities.length,
       activeChannelCount: activeChannelIds.size,
-      agentApi: getAgentApiResolution(),
+      inFlightCount: coordinator.activeCount(),
+      hostAdapters: scopedAdapters,
       lastEventAt,
       lastError,
       updatedAt: Date.now(),
     });
   }
 
-  writeHeartbeat('starting');
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    stopController.abort();
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    try {
+      const activeIds = coordinator.activeItemIds();
+      coordinator.abortAll();
+      if (activeIds.length > 0) {
+        activeDb.releaseInboxClaims(activeIds);
+      }
+      if (lockHandle?.acquired) {
+        writeHeartbeat('stopped');
+        releaseSidecarLock(lockHandle);
+      }
+    } catch {
+      // ignore cleanup errors on shutdown
+    }
+    if (closeDbOnStop) {
+      try {
+        if (db && typeof db.close === 'function') {
+          db.close();
+        } else {
+          closeDb();
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   async function pollTick() {
+    if (stopped) return;
     cfg = loadConfig();
     const now = Date.now();
 
@@ -384,7 +719,7 @@ export async function runRealtimeSidecar() {
     if (cfg.appFactory?.configRefreshToken && now - lastFactoryRefreshAt >= 60 * 1000) {
       lastFactoryRefreshAt = now;
       try {
-        await ensureFreshConfigToken(db, { bufferMs: 30 * 60 * 1000 });
+        await ensureFreshConfigToken(activeDb, { bufferMs: 30 * 60 * 1000 });
       } catch (err) {
         lastError = `appFactory token refresh failed: ${err.message}`;
         logSidecar('WARN', lastError);
@@ -399,7 +734,7 @@ export async function runRealtimeSidecar() {
       let activeIdent = ident;
       try {
         if (ident.refreshToken) {
-          activeIdent = (await ensureFreshIdentityToken(db, ident.id)) || ident;
+          activeIdent = (await ensureFreshIdentityToken(activeDb, ident.id)) || ident;
         }
         if (!activeIdent.userId) {
           const verified = await verifyIdentityToken(activeIdent.accessToken).catch(() => null);
@@ -423,10 +758,10 @@ export async function runRealtimeSidecar() {
       const prevUserSync = lastUserSyncByTeam.get(tKey) || 0;
       if (now - prevUserSync >= 60 * 1000) {
         try {
-          const userSyncRes = await syncIdentityWorkspaceUsers(db, ident);
+          const userSyncRes = await syncIdentityWorkspaceUsers(activeDb, ident);
           lastUserSyncByTeam.set(tKey, now);
           if (!didReconcileStartup) {
-            db.reconcileAllCachedUserNames();
+            activeDb.reconcileAllCachedUserNames();
             didReconcileStartup = true;
           }
           if (userSyncRes.changed.length > 0) {
@@ -439,16 +774,12 @@ export async function runRealtimeSidecar() {
         }
       }
 
-      const currentMemberships = db.listIdentityChannels(ident.id);
-      const awaitingChannel =
-        ident.kind === 'bot'
-          ? !currentMemberships.some((c) => c.kind !== 'im')
-          : currentMemberships.length === 0;
+      const awaitingChannel = listJoinedChannels(activeDb, ident).length === 0;
       const syncIntervalMs = awaitingChannel ? 6000 : 30000;
       const prevChSync = lastChannelSyncByIdentity.get(ident.id) || 0;
       if (now - prevChSync >= syncIntervalMs) {
         try {
-          await syncIdentityChannels(db, ident);
+          await syncIdentityChannels(activeDb, ident);
           lastChannelSyncByIdentity.set(ident.id, now);
         } catch (err) {
           lastError = `syncIdentityChannels(${ident.id}): ${err.message}`;
@@ -460,18 +791,20 @@ export async function runRealtimeSidecar() {
     const identityById = new Map(usableIdentities.map((i) => [i.id, i]));
     const liveLeases = new Map();
     for (const ident of usableIdentities) {
-      const lease = db.getIdentityLease(ident.id, { ttlMs: 15000, nowMs: now });
+      const lease = activeDb.getIdentityLease(ident.id, { ttlMs: 15000, nowMs: now });
       liveLeases.set(
         ident.id,
-        lease?.active ? lease.active_channel_id : db.getLastIdentityView(ident.id)?.channelId || null
+        lease?.active
+          ? lease.active_channel_id
+          : activeDb.getLastIdentityView(ident.id)?.channelId || null
       );
     }
 
-    const allMemberships = db.listAllIdentityChannelMemberships();
+    const allMemberships = activeDb.listAllIdentityChannelMemberships();
     const channelGroups = new Map();
     for (const m of allMemberships) {
       const ident = identityById.get(m.identity_id);
-      if (!ident) continue;
+      if (!ident || !supportsConversation(ident, m.channel_kind)) continue;
       if (m.channel_name === 'DM: Slackbot') continue;
       const key = `${m.team_id || ident.teamId || ''}:${m.channel_id}`;
       let group = channelGroups.get(key);
@@ -506,9 +839,16 @@ export async function runRealtimeSidecar() {
       const len = grp.members.length;
       const startIdx = roundRobinTick % len;
       for (let offset = 0; offset < len; offset += 1) {
+        if (stopped) return;
         const member = grp.members[(startIdx + offset) % len];
         try {
-          const res = await syncIdentityChannelHistory(db, cfg, member.identity, grp.channelId, opts);
+          const res = await syncIdentityChannelHistory(
+            activeDb,
+            cfg,
+            member.identity,
+            grp.channelId,
+            opts
+          );
           if (res.inserted > 0) {
             lastEventAt = Date.now();
           }
@@ -538,9 +878,11 @@ export async function runRealtimeSidecar() {
       });
     }
 
-    if (now - lastBgPollAt >= 20000 && bgGroups.length > 0) {
+    if (!stopped && now - lastBgPollAt >= 20000 && bgGroups.length > 0) {
       lastBgPollAt = now;
-      for (const grp of bgGroups.slice(0, 5)) {
+      const count = Math.min(bgGroups.length, 5);
+      for (let i = 0; i < count; i++) {
+        const grp = bgGroups[(backgroundOffset + i) % bgGroups.length];
         if (stopped) break;
         const oldest = grp.channelLastTs && grp.channelLastTs !== '0' ? grp.channelLastTs : undefined;
         await syncGroupWithRotation(grp, {
@@ -551,51 +893,143 @@ export async function runRealtimeSidecar() {
           timeoutMs: 8000,
         });
       }
+      backgroundOffset = (backgroundOffset + count) % bgGroups.length;
     }
 
+    if (stopped) return;
     const latestCfg = loadConfig();
-    const { enqueued } = evaluateAndEnqueueIdentityInbox(db, latestCfg, { nowMs: Date.now() });
-    const { dispatched } = await dispatchOfflineInboxItems(db, latestCfg, { nowMs: Date.now() });
-    if (enqueued > 0 || dispatched > 0) {
+    if (!checkingReceipts && Date.now() - lastReceiptCheck >= 10000) {
+      checkingReceipts = true;
+      lastReceiptCheck = Date.now();
+      refreshQueuedReceipts(activeDb, latestCfg, { signal: stopController.signal })
+        .catch((err) => logSidecar('WARN', 'Receipt check failed', err.message))
+        .finally(() => { checkingReceipts = false; });
+    }
+    const { enqueued } = evaluateAndEnqueueIdentityInbox(activeDb, latestCfg, {
+      nowMs: Date.now(),
+    });
+    const { dispatched, launched } = await dispatchOfflineInboxItems(activeDb, latestCfg, {
+      nowMs: Date.now(),
+      coordinator,
+      awaitCompletion: false,
+      onCompleted: () => {
+        lastEventAt = Date.now();
+      },
+    });
+    if (enqueued > 0 || dispatched > 0 || launched > 0) {
       lastEventAt = Date.now();
     }
 
-    writeHeartbeat('running');
+    if (!stopped) {
+      writeHeartbeat('running');
+    }
   }
 
-  const heartbeatTimer = setInterval(() => {
-    if (!stopped) writeHeartbeat(currentStatus);
-  }, 5000);
+  const readyPromise = (async () => {
+    lockHandle = acquireSidecarLock({ source, hostId: resolvedHost });
+    // Multiple new threads can start at once. Only the winner needs to stay alive.
+    if (source === 'managed' && !lockHandle.acquired) {
+      stop();
+      return;
+    }
+    let standbyLogged = false;
+    while (!stopped && !lockHandle.acquired) {
+      if (!standbyLogged) {
+        standbyLogged = true;
+        logSidecar(
+          'INFO',
+          `Another ${resolvedHost} poller is active (pid=${lockHandle.holder?.pid || 'unknown'}, source=${lockHandle.holder?.source || 'unknown'}); standby waiting`
+        );
+      }
+      await sleepInterruptible(10000, stopController.signal);
+      if (!stopped) {
+        lockHandle = acquireSidecarLock({ source, hostId: resolvedHost });
+      }
+    }
+    if (stopped) return;
+
+    heartbeatTimer = setInterval(() => {
+      if (!stopped) writeHeartbeat(currentStatus);
+    }, 5000);
+    heartbeatTimer.unref?.();
+
+    writeHeartbeat('starting');
+
+    while (!stopped) {
+      await pollTick();
+      if (stopped) break;
+      const waitSec = Math.max(3, Math.min(60, cfg.pollIntervalSec || 3));
+      await sleepInterruptible(waitSec * 1000, stopController.signal);
+    }
+  })().catch((err) => {
+    if (!stopped) {
+      logSidecar('ERROR', `Poller fatal error (${resolvedHost}/${source})`, err?.stack || err?.message);
+    }
+    throw err;
+  });
+
+  return {
+    stop,
+    isActive: () => Boolean(lockHandle?.acquired && !stopped),
+    getCoordinator: () => coordinator,
+    readyPromise,
+  };
+}
+
+async function runRealtimeSidecar({
+  source = 'sidecar',
+  hostId = getActiveHostId(),
+  ownerPid = 0,
+} = {}) {
+  const guard = source === 'managed' ? getHostProfile(hostId).createPollingGuard : null;
+  const enabled = guard ? guard() : () => true;
+  if (source === 'managed' && (ownerPid <= 1 || !isProcessAlive(ownerPid) || !enabled())) return;
+  const poller = startRealtimePoller({ source, hostId, closeDbOnStop: true });
 
   const shutdown = (signal) => {
-    if (stopped) return;
-    stopped = true;
     logSidecar('INFO', `Received ${signal}, shutting down`);
-    clearInterval(heartbeatTimer);
-    try {
-      writeHeartbeat('stopped');
-      closeDb();
-    } catch {
-      // ignore
-    }
+    poller.stop();
     process.exit(0);
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  while (!stopped) {
-    await pollTick();
-    const waitSec = Math.max(3, Math.min(60, cfg.pollIntervalSec || 3));
-    await sleep(waitSec * 1000);
+  const ownerCheck = source === 'managed' && setInterval(() => {
+    if (!isProcessAlive(ownerPid)) shutdown('desktop closed');
+    if (!enabled()) shutdown('registration disabled');
+  }, 3000);
+  try {
+    await poller.readyPromise;
+  } finally {
+    if (ownerCheck) clearInterval(ownerCheck);
   }
+}
+
+function parseFlagValue(argv, flag) {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === flag && argv[i + 1]) {
+      return String(argv[i + 1]).trim();
+    }
+    if (argv[i].startsWith(`${flag}=`)) {
+      return String(argv[i].slice(flag.length + 1)).trim();
+    }
+  }
+  return '';
 }
 
 const isDirectRun =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isDirectRun) {
-  runRealtimeSidecar().catch((err) => {
+  const cliArgs = process.argv.slice(2);
+  const hostArg = parseFlagValue(cliArgs, '--host');
+  if (hostArg) {
+    process.env.SLACK_SIDEBAR_HOST = hostArg;
+  }
+  const sourceArg = parseFlagValue(cliArgs, '--source') || 'sidecar';
+  const ownerPid = Number(parseFlagValue(cliArgs, '--owner-pid'));
+  runRealtimeSidecar({ source: sourceArg, hostId: getActiveHostId(), ownerPid }).catch((err) => {
     logSidecar('ERROR', 'Fatal sidecar error', err?.stack || err?.message);
     process.exit(1);
   });

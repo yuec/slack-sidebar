@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 584" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <title>Slack Sidebar 打包与分发</title>
+  <desc>build-plugin.mjs 按宿主档案声明的目录和文件，把同一份程序、React 面板和 7 个技能打成三个插件包。gen-docs.mjs 也读宿主档案，生成 README 的三端表格。</desc>
+  <!-- 边表
+       共享程序 -> build-plugin.mjs
+       React 面板 -> build-plugin.mjs
+       7 个共享技能 -> build-plugin.mjs
+       宿主档案 -> build-plugin.mjs : 声明包
+       build-plugin.mjs -> plugins/slack-sidebar
+       build-plugin.mjs -> plugins/claude/slack-sidebar
+       build-plugin.mjs -> plugins/antigravity/slack-sidebar
+       宿主档案 -> gen-docs.mjs
+       gen-docs.mjs -> README.md : 生成表格
+  -->
+  <rect x="0" y="0" width="960" height="584" fill="#F3F5F7"/>
+  <defs>
+    <marker id="pk-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5B6B7A"/></marker>
+  </defs>
+
+  <!-- inputs to the build -->
+  <path d="M280 64 L344 200" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M280 168 L344 212" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M280 272 L344 228" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M280 376 L344 240" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <text x="320" y="336" font-size="14" fill="#5B6B7A">声明包</text>
+
+  <!-- outputs -->
+  <path d="M568 204 L632 116" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M568 220 H632" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M568 236 L632 324" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+
+  <!-- the README tables -->
+  <path d="M152 408 V472 H344" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <path d="M568 472 H632" fill="none" stroke="#5B6B7A" stroke-width="1.5" marker-end="url(#pk-arrow)"/>
+  <text x="600" y="464" text-anchor="middle" font-size="14" fill="#5B6B7A">生成</text>
+
+  <!-- inputs -->
+  <rect x="24" y="32" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="152" y="60" text-anchor="middle" font-size="18" fill="#14202B">共享程序 src/</text>
+  <text x="152" y="84" text-anchor="middle" font-size="14" fill="#5B6B7A">esbuild 打成两个入口</text>
+  <rect x="24" y="136" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="152" y="164" text-anchor="middle" font-size="18" fill="#14202B">React 面板</text>
+  <text x="152" y="188" text-anchor="middle" font-size="14" fill="#5B6B7A" font-family="Monaco, Menlo, monospace">dist/app.html</text>
+  <rect x="24" y="240" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="152" y="268" text-anchor="middle" font-size="18" fill="#14202B">7 个共享技能 skills/</text>
+  <text x="152" y="292" text-anchor="middle" font-size="14" fill="#5B6B7A">三端用同一份</text>
+  <rect x="24" y="344" width="256" height="64" rx="8" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="152" y="372" text-anchor="middle" font-size="18" fill="#14202B">宿主档案 src/hosts/</text>
+  <text x="152" y="396" text-anchor="middle" font-size="14" fill="#5B6B7A">包目录 · 文件 · 复制清单</text>
+
+  <!-- scripts -->
+  <rect x="344" y="188" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="456" y="216" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">build-plugin.mjs</text>
+  <text x="456" y="240" text-anchor="middle" font-size="14" fill="#5B6B7A">打包 · 校验 · 查技能覆盖</text>
+  <rect x="344" y="440" width="224" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="456" y="468" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">gen-docs.mjs</text>
+  <text x="456" y="492" text-anchor="middle" font-size="14" fill="#5B6B7A">按档案写表格</text>
+
+  <!-- packages -->
+  <rect x="632" y="84" width="304" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="784" y="112" text-anchor="middle" font-size="14" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/slack-sidebar</text>
+  <text x="784" y="136" text-anchor="middle" font-size="14" fill="#5B6B7A">ChatGPT / Codex 插件包</text>
+  <rect x="632" y="188" width="304" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="784" y="216" text-anchor="middle" font-size="14" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/claude/slack-sidebar</text>
+  <text x="784" y="240" text-anchor="middle" font-size="14" fill="#5B6B7A">Claude Code 插件包 + 原生面板</text>
+  <rect x="632" y="292" width="304" height="64" rx="8" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="784" y="320" text-anchor="middle" font-size="14" fill="#14202B" font-family="Monaco, Menlo, monospace">plugins/antigravity/slack-sidebar</text>
+  <text x="784" y="344" text-anchor="middle" font-size="14" fill="#5B6B7A">Antigravity 插件包 + Sidecar</text>
+  <rect x="632" y="440" width="304" height="64" rx="8" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="784" y="468" text-anchor="middle" font-size="16" fill="#14202B" font-family="Monaco, Menlo, monospace">README.md</text>
+  <text x="784" y="492" text-anchor="middle" font-size="14" fill="#5B6B7A">三端一览表格</text>
+
+  <!-- legend -->
+  <rect x="24" y="544" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#9AA7B4" stroke-width="1.5"/>
+  <text x="60" y="556" font-size="14" fill="#5B6B7A">仓库里的源码、脚本和文档</text>
+  <rect x="304" y="544" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#D9480F" stroke-width="1.5"/>
+  <text x="340" y="556" font-size="14" fill="#5B6B7A">宿主差异集中在这里</text>
+  <rect x="568" y="544" width="24" height="16" rx="4" fill="#FFFFFF" stroke="#1F6FB2" stroke-width="1.5"/>
+  <text x="604" y="556" font-size="14" fill="#5B6B7A">交给宿主安装的插件包</text>
+</svg>
