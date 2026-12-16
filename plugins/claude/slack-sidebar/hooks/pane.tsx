@@ -12,7 +12,7 @@
 import { atom, read, update } from 'claude-code'
 import type { BoxProps, ElementTable, EngineInterface, Register, Space } from 'claude-code'
 
-import type { PaneChannel, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
+import type { PaneChannel, PaneFile, PaneIdentity, PaneMessage, PanePublicChannel, PaneSettings, PaneView } from '../types'
 // Shared with the React panel: the protocol's types and the panel helpers.
 import { APP_TITLE, classifySlackToken, isOAuthPending } from '../client/panel-client'
 import type {
@@ -23,6 +23,7 @@ import type {
   PublicChannelOption,
   SafeIdentity,
   SlackChannel,
+  SlackFile,
   SlackMessage,
 } from '../client/protocol'
 
@@ -45,6 +46,19 @@ const PANE_ROWS = 14
 const FOLLOW_DELAY_MS = 150
 // Where the person makes the Slack App configuration token, once.
 const SLACK_APPS_URL = 'https://api.slack.com/apps'
+// Image thumbnails: Slack's 360px one, for the newest images only, within
+// what one drawing may carry (2 MiB of pictures in all).
+const PREVIEW_WIDTH = 360
+const PREVIEW_LIMIT = 6
+const PREVIEW_BUDGET = 1_800_000
+const IMAGE_COLUMNS = 30
+// The text the cache gives a message that has files and no words.
+const FILE_PLACEHOLDER = /^(\s*\[File: [^\]]*\])+\s*$/
+const UNAVAILABLE_FILE: Record<string, string> = {
+  hidden_by_limit: '超出工作区历史期限',
+  deleted: '已删除',
+  external: '外部文件',
+}
 
 const DEFAULT_SETTINGS: PaneSettings = {
   displayName: '',
@@ -83,13 +97,20 @@ const INITIAL: PaneView = {
   formKey: 0,
   isPaneOpen: false,
   screen: 'main',
+  addMode: null,
   settings: DEFAULT_SETTINGS,
   isConfirmingUnbind: false,
+  leavingId: null,
+  leaveHint: '',
+  leaveNeedsAuth: false,
 }
 
 // Change the tag whenever PaneView changes: it declines what an earlier
 // version stored, which outlives a reload.
-const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-5' })
+const view = atom({ plugin: 'slack-sidebar', key: 'view' } as const, INITIAL, { shape: 'view-8' })
+// Counts the thumbnails loaded; their bytes stay in previewCache, which a
+// reload empties and the next payload fills again.
+const previews = atom({ plugin: 'slack-sidebar', key: 'previews' } as const, 0)
 
 // $ is never stored: each helper takes the $ of the hook or timer that calls
 // it. session.start leaves two closures over its own $, so the long-lived work
@@ -111,6 +132,12 @@ let isDelivering = false
 let shownLatestTs = ''
 const userNames = new Map<string, string>()
 const channelNames = new Map<string, string>()
+// Thumbnails by boundStamp and file ID. A new authorization changes the
+// stamp, so what the old token could not read is asked for again.
+type Preview = { png: string; bytes: number } | 'missing_scope' | 'none'
+const previewCache = new Map<string, Preview>()
+const previewLoading = new Set<string>()
+let boundStamp = ''
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
@@ -341,19 +368,82 @@ function toSettings(raw: SafeIdentity, pollSec: number): PaneSettings {
   }
 }
 
+function sizeText(bytes: number) {
+  if (!bytes) return ''
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB'
+  return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+}
+
+function toFile(raw: SlackFile): PaneFile {
+  const why = raw.unavailable ? UNAVAILABLE_FILE[raw.unavailable] || '无法访问' : ''
+  return {
+    id: String(raw.id),
+    name: String(raw.name || raw.id),
+    detail: why || sizeText(Number(raw.size) || 0),
+    permalink: why ? '' : String(raw.permalink || ''),
+    isImage: Boolean(raw.is_image) && !why,
+    width: Number(raw.width) || 0,
+    height: Number(raw.height) || 0,
+  }
+}
+
 function toMessage(raw: SlackMessage): PaneMessage {
+  const files = Array.isArray(raw.files) ? raw.files.map(toFile) : []
+  const text = String(raw.text || '')
   return {
     ts: String(raw.ts),
     author: String(raw.user_name || (raw.user_id && userNames.get(raw.user_id)) || raw.user_id || 'Slack'),
     authorId: String(raw.user_id || raw.bot_id || raw.user_name || 'slack'),
     time: timeOf(String(raw.ts)),
-    text: slackText(String(raw.text || '')),
+    text: files.length > 0 && FILE_PLACEHOLDER.test(text) ? '' : slackText(text),
     replies: Number(raw.reply_count) || 0,
+    files,
+  }
+}
+
+// What a message shows in one line: its text, or its files.
+function messageLine(m: PaneMessage) {
+  return m.text || m.files.map((f) => '[附件] ' + f.name).join(' ')
+}
+
+// Asks for the thumbnails of the newest images on screen, one at a time; each
+// one loaded redraws the pane. PNG only: the pane's Image draws no other kind.
+async function loadPreviews($: Engine) {
+  const v = await read($, view)
+  const identityId = v.bound?.id
+  if (!identityId || !boundStamp) return
+  const list = v.threadTs ? v.threadMessages : v.messages
+  const wanted: string[] = []
+  for (const m of [...list].reverse()) {
+    for (const f of m.files) if (f.isImage && wanted.length < PREVIEW_LIMIT) wanted.push(f.id)
+    if (wanted.length >= PREVIEW_LIMIT) break
+  }
+  for (const fileId of wanted) {
+    const key = boundStamp + ':' + fileId
+    if (previewCache.has(key) || previewLoading.has(key)) continue
+    previewLoading.add(key)
+    let got: Preview = 'none'
+    try {
+      const res = await callTool($, 'app_get_file_preview', { identityId, fileId, width: PREVIEW_WIDTH })
+      const p = res.filePreview
+      if (p?.data && p.mimetype === 'image/png') got = { png: p.data, bytes: Math.floor((p.data.length * 3) / 4) }
+      else if (res.missingScope) got = 'missing_scope'
+    } catch {
+      got = 'none'
+    } finally {
+      previewLoading.delete(key)
+    }
+    previewCache.set(key, got)
+    await update($, previews, (n) => (n ?? 0) + 1)
+    // Every other file would fail the same way until the person authorizes.
+    if (got === 'missing_scope') return
   }
 }
 
 async function applyPayload($: Engine, data: PanelPayload) {
   rememberUsers(data.users)
+  if (data.boundIdentity) boundStamp = data.boundIdentity.id + ':' + (data.boundIdentity.updatedAt || 0)
   if (typeof data.seq === 'number') lastSeq = data.seq
   const channels = Array.isArray(data.channels) ? data.channels.map(toChannel) : null
   const identities = Array.isArray(data.identities) ? data.identities.map(toIdentity) : null
@@ -371,6 +461,9 @@ async function applyPayload($: Engine, data: PanelPayload) {
     else out.settings = { ...out.settings, pollSec }
     // Settings belong to a bound identity: with none, the pane shows the rest.
     if (!out.bound) out.screen = 'main'
+    // An identity bound while the pane is live, whether created, imported or
+    // logged in, goes to step 3 first: it picks or joins its channel there.
+    else if (!v.bound && v.phase === 'ready') out.screen = 'channels'
     if (identities) out.identities = identities
     if (channels) out.channels = channels
     if (data.activeView) {
@@ -401,6 +494,7 @@ async function applyPayload($: Engine, data: PanelPayload) {
     shownLatestTs = latest
     void $.ui.scroll({ in: PANE, to: 'end' }).catch(() => {})
   }
+  if (messages || threadMessages) void loadPreviews($).catch(() => {})
 }
 
 function patch($: Engine, fn: (v: PaneView) => PaneView) {
@@ -488,6 +582,9 @@ async function pollOnce($: Engine) {
         threadMessages: [],
         publicChannels: null,
         joinHint: '',
+        leavingId: null,
+        leaveHint: '',
+        leaveNeedsAuth: false,
         notice: '这个身份已被其他会话接管。',
       }))
       await applyPayload($, { ...res, boundIdentity: null })
@@ -603,7 +700,7 @@ async function paneClosed($: Engine) {
 
 async function refresh($: Engine) {
   const v = await read($, view)
-  if (v.stage === 'wait_channel' && v.bound) {
+  if ((v.stage === 'wait_channel' || v.screen === 'channels') && v.bound) {
     await applyPayload($, await callTool($, 'app_refresh_channels', { paneId, identityId: v.bound.id }))
   }
   await applyPayload($, await callTool($, 'app_get_bootstrap', { paneId, refresh: true }))
@@ -684,7 +781,8 @@ async function submitToken($: Engine, raw: string) {
   }
   const args = kind === 'refresh' ? { configRefreshToken: token } : { configToken: token }
   await applyPayload($, await callTool($, 'app_save_app_factory', args))
-  await patch($, (v) => ({ ...v, notice: '已授权自动创建 Bot。下一步：填 Bot 英文名。' }))
+  // Step 1 done: step 2 turns to creating, the one thing the token is for.
+  await patch($, (v) => ({ ...v, addMode: 'create', notice: '已授权。下一步：填 Bot 英文名。' }))
 }
 
 // Each submit mounts a new, empty field: a token never stays in one.
@@ -741,11 +839,23 @@ async function loadPublicChannels($: Engine) {
   }))
 }
 
-// A Bot that joined no channel yet gets the public ones to pick from.
+// Step 3 offers a Bot the public channels it can join. A person joins
+// channels in Slack itself.
 async function offerChannels($: Engine) {
   const v = await read($, view)
-  if (v.stage !== 'wait_channel' || !v.bound || v.publicChannels !== null) return
+  const isPicking = v.screen === 'channels' || v.stage === 'wait_channel'
+  if (!isPicking || v.bound?.kind !== 'bot' || v.publicChannels !== null) return
   await loadPublicChannels($).catch(() => {})
+}
+
+// Step 3 ends here: the channel picked or just joined opens.
+async function pickChannel($: Engine, channelId: string) {
+  await patch($, (v) => ({ ...v, screen: 'main', publicChannels: null, joinHint: '', notice: '' }))
+  await selectChannel($, channelId)
+}
+
+async function setAddMode($: Engine, addMode: 'create' | 'import') {
+  await patch($, (v) => ({ ...v, addMode, duplicate: null, conflictId: null, notice: '', error: '' }))
 }
 
 async function joinChannel($: Engine, channelId: string) {
@@ -761,6 +871,8 @@ async function joinChannel($: Engine, channelId: string) {
   }
   await applyPayload($, res)
   await patch($, (cur) => ({ ...cur, publicChannels: null, joinHint: '' }))
+  // Joined from step 3: go straight into the channel. Settings stay open.
+  if (v.screen !== 'settings') await pickChannel($, channelId)
 }
 
 async function selectChannel($: Engine, channelId: string) {
@@ -840,7 +952,16 @@ type SettingsChange = {
 }
 
 async function showScreen($: Engine, screen: PaneView['screen']) {
-  await patch($, (v) => ({ ...v, screen, isConfirmingUnbind: false, notice: '', error: '' }))
+  await patch($, (v) => ({
+    ...v,
+    screen,
+    isConfirmingUnbind: false,
+    leavingId: null,
+    leaveHint: '',
+    leaveNeedsAuth: false,
+    notice: '',
+    error: '',
+  }))
   if (screen === 'settings') await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => {})
 }
 
@@ -854,6 +975,38 @@ async function setChannelWatched($: Engine, channelId: string, watched: boolean)
   const v = await read($, view)
   if (!v.bound) return
   await applyPayload($, await callTool($, 'app_toggle_watch_channel', { identityId: v.bound.id, channelId, watched }))
+}
+
+// The first press asks, the second leaves. A person leaves in Slack: their
+// login does not ask for the scope that leaving needs.
+async function askLeave($: Engine, channelId: string | null) {
+  await patch($, (cur) => ({ ...cur, leavingId: channelId, leaveHint: '', leaveNeedsAuth: false }))
+}
+
+async function leaveChannel($: Engine, channelId: string) {
+  const v = await read($, view)
+  if (!v.bound) return
+  const res = await callTool($, 'app_leave_channel', { paneId, identityId: v.bound.id, channelId })
+  if (!res.left) {
+    const canReauth = v.bound.canReauth
+    const hint = !res.missingScope
+      ? String(res.apiError || '退出频道失败')
+      : canReauth
+        ? '退出频道需要新的权限。重新授权一次，再点退出。'
+        : '这个 Bot 没有退出频道的权限。在它的 Slack App 后台加上 channels:manage 和 groups:write，重新安装后在设置里换上新 Token。'
+    await patch($, (cur) => ({ ...cur, leaveHint: hint, leaveNeedsAuth: Boolean(res.missingScope) && canReauth }))
+    return
+  }
+  const label = v.channels.find((c) => c.id === channelId)?.label || '频道'
+  await applyPayload($, res)
+  await patch($, (cur) => ({
+    ...cur,
+    leavingId: null,
+    leaveHint: '',
+    leaveNeedsAuth: false,
+    publicChannels: null,
+    notice: '已退出 ' + label,
+  }))
 }
 
 // Saves one change. Wakeup rules go whole, so one switch never resets another.
@@ -904,6 +1057,9 @@ async function unbindIdentity($: Engine) {
     ...cur,
     screen: 'main',
     isConfirmingUnbind: false,
+    leavingId: null,
+    leaveHint: '',
+    leaveNeedsAuth: false,
     channelId: null,
     threadTs: null,
     messages: [],
@@ -944,6 +1100,8 @@ const ICONS = {
   bell: '<path d="M4 11.5V7.2a4 4 0 0 1 8 0v4.3l1 1H3z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/>',
   bellOff: '<path d="M4 11.5V7.2a4 4 0 0 1 8 0v4.3l1 1H3z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/><path d="M2.5 2.5l11 11"/>',
   reply: '<path d="M6 4 2.5 7.5 6 11"/><path d="M2.5 7.5H9a4.5 4.5 0 0 1 4.5 4.5v.5"/>',
+  file: '<path d="M4 1.5h5l3 3v10H4z"/><path d="M9 1.5v3h3"/>',
+  leave: '<path d="M6.5 2.5h-3v11h3"/><path d="M10 5l3 3-3 3"/><path d="M13 8H6.5"/>',
 } as const
 type IconName = keyof typeof ICONS
 
@@ -1064,8 +1222,9 @@ function switchRow(ui: Ui, isRich: boolean, key: string, label: string, hint: st
   )
 }
 
-// A joined channel with its star and its bell: a muted channel is drawn dim.
-function channelRow(ui: Ui, isRich: boolean, c: PaneChannel, onWatch: () => void, onMute: () => void) {
+// A joined channel with its star, its bell and a way out: a muted channel is
+// drawn dim.
+function channelRow(ui: Ui, isRich: boolean, c: PaneChannel, onWatch: () => void, onMute: () => void, onLeave: () => void) {
   const { Box, Text } = ui
   const star = c.isWatched
     ? sourceButton(ui, isRich, 'watch-' + c.id, iconSource('star', 16, STAR_FILL, STAR_FILL), '取消星标 ' + c.label, '★', onWatch)
@@ -1082,6 +1241,7 @@ function channelRow(ui: Ui, isRich: boolean, c: PaneChannel, onWatch: () => void
       </Box>
       {star}
       {bell}
+      {iconButton(ui, isRich, 'leave-' + c.id, 'leave', '退出 ' + c.label, '退出', onLeave)}
     </Box>
   )
 }
@@ -1105,7 +1265,107 @@ function startsGroup(before: PaneMessage | undefined, current: PaneMessage) {
   return before.authorId !== current.authorId || Number(current.ts) - Number(before.ts) > GROUP_SECONDS
 }
 
-function messageRow(ui: Ui, isRich: boolean, m: PaneMessage, before: PaneMessage | undefined, onThread: ((ts: string) => void) | null) {
+// What a drawing needs to show files: the thumbnails it may draw, and the
+// presses.
+type Attachments = {
+  pictures: Map<string, string>
+  // The message under which to ask for a new authorization, if previews lack it.
+  scopeNoteTs: string
+  open: (url: string) => void
+  reauth: (() => void) | null
+}
+
+// Fits the thumbnail in IMAGE_COLUMNS columns; a row is about twice as tall
+// as a column is wide.
+function imageRows(f: PaneFile) {
+  const ratio = f.width > 0 && f.height > 0 ? f.height / f.width : 0.75
+  return Math.max(3, Math.min(16, Math.round((IMAGE_COLUMNS * ratio) / 2.2)))
+}
+
+function attachmentsOf(v: PaneView, list: PaneMessage[], reauth: (() => void) | null, open: (url: string) => void): Attachments {
+  const pictures = new Map<string, string>()
+  let budget = PREVIEW_BUDGET
+  let scopeNoteTs = ''
+  for (const m of [...list].reverse()) {
+    for (const f of m.files) {
+      if (!f.isImage || !v.bound) continue
+      const p = previewCache.get(boundStamp + ':' + f.id)
+      if (p === 'missing_scope' && !scopeNoteTs) scopeNoteTs = m.ts
+      if (p && typeof p === 'object' && pictures.size < PREVIEW_LIMIT && p.bytes <= budget) {
+        pictures.set(f.id, p.png)
+        budget -= p.bytes
+      }
+    }
+  }
+  return { pictures, scopeNoteTs, open, reauth }
+}
+
+function fileRows(ui: Ui, isRich: boolean, m: PaneMessage, att: Attachments) {
+  if (m.files.length === 0) return null
+  const { Box, Text, Button, Image } = ui
+  const hasSvg = isRich && 'Svg' in ui
+  const rows = m.files.map((f) => {
+    const label = f.name + (f.detail ? ' · ' + f.detail : '')
+    const open = f.permalink ? () => att.open(f.permalink) : null
+    const png = isRich ? att.pictures.get(f.id) : undefined
+    if (png) {
+      const picture = <Image key={'img-' + m.ts + '-' + f.id} source={{ png }} columns={IMAGE_COLUMNS} rows={imageRows(f)} alt={'[图片] ' + label} />
+      return (
+        <Box key={'file-' + m.ts + '-' + f.id} flexDirection="row">
+          {open ? (
+            <Button key={'file-open-' + m.ts + '-' + f.id} plain label={'在浏览器中打开 ' + f.name} onPress={open}>
+              {picture}
+            </Button>
+          ) : (
+            picture
+          )}
+        </Box>
+      )
+    }
+    if (!hasSvg) {
+      return open ? (
+        <Button key={'file-' + m.ts + '-' + f.id} plain label={'📎 ' + label} onPress={open} />
+      ) : (
+        <Text key={'file-' + m.ts + '-' + f.id} dimColor wrap="truncate-end">{'📎 ' + label}</Text>
+      )
+    }
+    const { Svg } = ui as Extract<Ui, { Svg: unknown }>
+    const face = (
+      <Box key={'file-face-' + m.ts + '-' + f.id} flexDirection="row" gap="xs" alignItems="center" paddingX="xs" paddingY="xs" hover={open ? { backgroundColor: HOVER_FILL } : undefined}>
+        <Svg source={iconSource('file', 14)} alt="附件" width={14} height={14} />
+        <Text size="footnote" color={open ? 'suggestion' : undefined} dimColor={!open} wrap="truncate-end">{label}</Text>
+      </Box>
+    )
+    return (
+      <Box key={'file-' + m.ts + '-' + f.id} flexDirection="row">
+        {open ? (
+          <Button key={'file-open-' + m.ts + '-' + f.id} plain label={'在浏览器中打开 ' + f.name} onPress={open}>
+            {face}
+          </Button>
+        ) : (
+          face
+        )}
+      </Box>
+    )
+  })
+  const note =
+    att.scopeNoteTs === m.ts ? (
+      <Box key={'file-scope-' + m.ts} flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap">
+        <Text size="caption" dimColor>
+          {att.reauth ? '预览附件需要重新授权一次' : '预览附件需要 files:read 权限：在 Slack 应用中添加后更新令牌'}
+        </Text>
+        {att.reauth ? <Button key={'file-reauth-' + m.ts} plain label="重新授权" onPress={att.reauth} /> : null}
+      </Box>
+    ) : null
+  return (
+    <Box key={'files-' + m.ts} flexDirection="column" gap="xs">
+      {rows}
+      {note}
+    </Box>
+  )
+}
+
+function messageRow(ui: Ui, isRich: boolean, m: PaneMessage, before: PaneMessage | undefined, onThread: ((ts: string) => void) | null, att: Attachments) {
   const { Box, Text, Button } = ui
   const isStart = startsGroup(before, m)
   const head = isStart ? (
@@ -1118,7 +1378,8 @@ function messageRow(ui: Ui, isRich: boolean, m: PaneMessage, before: PaneMessage
     return (
       <Box key={'m-' + m.ts} flexDirection="column">
         {head}
-        <Text wrap="wrap">{m.text}</Text>
+        {m.text ? <Text wrap="wrap">{m.text}</Text> : null}
+        {fileRows(ui, isRich, m, att)}
         {onThread && m.replies > 0 ? (
           <Button key={'thread-' + m.ts} plain label={'↳ ' + m.replies + ' 条回复'} onPress={() => onThread(m.ts)} />
         ) : null}
@@ -1131,7 +1392,8 @@ function messageRow(ui: Ui, isRich: boolean, m: PaneMessage, before: PaneMessage
       <Svg source={isStart ? avatarSource(m.author) : SPACER_SOURCE} alt={m.author} width={28} height={isStart ? 28 : 1} />
       <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
         {head}
-        <Text wrap="wrap">{m.text}</Text>
+        {m.text ? <Text wrap="wrap">{m.text}</Text> : null}
+        {fileRows(ui, isRich, m, att)}
         {onThread && m.replies > 0 ? (
           // A row holder keeps the button, and its hover, to the icon and text.
           <Box flexDirection="row">
@@ -1154,6 +1416,17 @@ function sectionTitle(ui: Ui, text: string) {
     <Text size="footnote" weight="semibold" dimColor>
       {text}
     </Text>
+  )
+}
+
+// A setup step's heading: its number and name, and a quiet note after them.
+function stepTitle(ui: Ui, n: number, text: string, note = '') {
+  const { Box, Text } = ui
+  return (
+    <Box flexDirection="row" gap="xs" alignItems="center">
+      <Text size="footnote" weight="semibold">{n + '. ' + text}</Text>
+      {note ? <Text size="caption" dimColor>{note}</Text> : null}
+    </Box>
   )
 }
 
@@ -1251,7 +1524,7 @@ export const register: Register = (on) => {
             <Text color={s.color}>●</Text>
             <Text weight="semibold" wrap="truncate-end">{'Slack · ' + s.detail}</Text>
           </Box>
-          {latest ? <Text dimColor wrap="truncate-end">{latest.author + '：' + latest.text}</Text> : null}
+          {latest ? <Text dimColor wrap="truncate-end">{latest.author + '：' + messageLine(latest)}</Text> : null}
         </Box>
       )
     }
@@ -1357,6 +1630,28 @@ export const register: Register = (on) => {
         />
       )
       const wakeOff = !st.wakeEnabled
+      // Under a channel whose leave button was pressed: a Bot confirms, a
+      // person is told how to leave in Slack.
+      const leaveConfirm = (c: PaneChannel) =>
+        me.kind === 'bot' ? (
+          <Box key={'leave-confirm-' + c.id} flexDirection="column" gap="xs">
+            <Text color="warning">{'退出 ' + c.label + '？@' + me.name + ' 会离开这个频道，之后不再收到这里的消息。'}</Text>
+            {v.leaveHint ? <Text color="error">{v.leaveHint}</Text> : null}
+            <Box flexDirection="row" gap="sm" flexWrap="wrap">
+              {v.leaveNeedsAuth ? (
+                <Button key="leave-reauth" variant="primary" label="重新授权" onPress={press(() => reauthIdentity($, me.id))} />
+              ) : (
+                <Button key="leave-confirm" variant="primary" label="确认退出" onPress={press(() => leaveChannel($, c.id))} />
+              )}
+              <Button key="leave-cancel" plain dimColor label="取消" onPress={press(() => askLeave($, null))} />
+            </Box>
+          </Box>
+        ) : (
+          <Box key={'leave-confirm-' + c.id} flexDirection="column" gap="xs">
+            <Text>{'真人账号要在 Slack 里退出：在 ' + c.label + ' 里发送 /leave。'}</Text>
+            <Button key="leave-cancel" plain dimColor label="知道了" onPress={press(() => askLeave($, null))} />
+          </Box>
+        )
       return (
         <Box flexDirection="column" gap={look.gap}>
           <Box flexDirection="row" alignItems="center" gap="xs" {...look.bar}>
@@ -1373,15 +1668,32 @@ export const register: Register = (on) => {
             {sectionTitle(ui, '频道')}
             <Text size="caption" dimColor>☆ 星标：置顶并始终监听。静音：不再唤醒这个对话。</Text>
             {v.channels.length === 0 ? <Text dimColor>还没有加入频道。</Text> : null}
-            {v.channels.map((c) =>
+            {v.channels.flatMap((c) => [
               channelRow(
                 ui,
                 isRich,
                 c,
                 press(() => setChannelWatched($, c.id, !c.isWatched)),
                 press(() => setChannelMuted($, c.id, !c.isMuted)),
+                press(() => askLeave($, v.leavingId === c.id ? null : c.id)),
               ),
-            )}
+              v.leavingId === c.id ? leaveConfirm(c) : null,
+            ])}
+            {me.kind === 'bot' ? (
+              v.publicChannels === null ? (
+                <Button key="settings-list-public" label="加入公开频道" onPress={press(() => loadPublicChannels($))} />
+              ) : (
+                <Box key="settings-public" flexDirection="column" gap="xs">
+                  <Text size="footnote" dimColor>
+                    {v.publicChannels.length === 0 ? '没有可加入的公开频道。' : '选一个公开频道加入：'}
+                  </Text>
+                  {v.publicChannels.map((c) => (
+                    <Button key={'settings-join-' + c.id} label={'加入 ' + c.label} onPress={press(() => joinChannel($, c.id))} />
+                  ))}
+                </Box>
+              )
+            ) : null}
+            {v.joinHint ? <Text color="warning">{v.joinHint}</Text> : null}
           </Box>
 
           <Box flexDirection="column" {...look.card}>
@@ -1447,17 +1759,47 @@ export const register: Register = (on) => {
     }
 
     if (v.stage === 'unbound' || !v.bound) {
+      // Setup in three steps: 1 authorize the config token, 2 create a Bot or
+      // bring in an identity that exists, 3 pick its channel. Step 3 opens by
+      // itself once step 2 binds one.
       const duplicate = v.duplicate
-      const botSection = v.factory.isReady ? (
+      const mode = v.addMode ?? (v.identities.length > 0 ? 'import' : 'create')
+      const step1 = (
         <Box flexDirection="column" {...look.card}>
-          {sectionTitle(ui, '创建 Bot')}
-          <Box flexDirection="row" gap="xs" alignItems="center">
-            <Text size="footnote" dimColor wrap="truncate-end">
-              {'已授权自动创建' + (v.factory.masked ? '（' + v.factory.masked + '）' : '')}
-            </Text>
-            <Button key="factory-clear" plain dimColor label="更换" onPress={press(() => clearFactory($))} />
-          </Box>
+          {stepTitle(ui, 1, '授权配置令牌', v.factory.isReady ? '已完成' : '新建 Bot 才需要')}
+          {v.factory.isReady ? (
+            <Box flexDirection="row" gap="xs" alignItems="center">
+              <Text size="footnote" dimColor wrap="truncate-end">
+                {'已授权' + (v.factory.masked ? '（' + v.factory.masked + '）' : '')}
+              </Text>
+              <Button key="factory-clear" plain dimColor label="更换" onPress={press(() => clearFactory($))} />
+            </Box>
+          ) : (
+            <Box flexDirection="column" gap="xs">
+              <Text size="footnote" dimColor>
+                授权一次 Slack 配置令牌，以后只填英文名就能新建 Bot。只导入已有身份或登录真人账号，可以跳过这一步。
+              </Text>
+              <Button key="factory-open" label="打开 Slack 获取配置令牌" onPress={press(() => openUrl($, SLACK_APPS_URL))} />
+              <Text size="footnote" dimColor>
+                在页面底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（xoxe-1- 开头）。
+              </Text>
+              <Button key="factory-paste" variant="primary" label="从剪贴板读取令牌" onPress={press(() => pasteToken($))} />
+              <Input
+                key={'factory-token-' + v.formKey}
+                placeholder="读不到剪贴板时，把令牌粘贴到这里"
+                submitLabel="提交"
+                onSubmit={(text) => {
+                  if (text.trim()) void act($, () => withFreshForm($, () => submitToken($, text)))
+                }}
+              />
+              <Text size="caption" dimColor>令牌只交给本机的插件服务，不会发到对话里。粘贴到输入框时，令牌会显示在面板上。</Text>
+            </Box>
+          )}
           {v.factory.notice ? <Text color="warning">{v.factory.notice}</Text> : null}
+        </Box>
+      )
+      const createPart = v.factory.isReady ? (
+        <Box flexDirection="column" gap="xs">
           <Input
             key={'bot-name-' + v.formKey}
             placeholder="Bot 英文名称，例如 PM、Lead、Coder"
@@ -1467,6 +1809,7 @@ export const register: Register = (on) => {
               if (name) void act($, () => createBot($, name, false))
             }}
           />
+          <Text size="caption" dimColor>创建后会在系统默认浏览器打开 Slack 授权页。</Text>
           {duplicate ? (
             <Box flexDirection="column" gap="xs">
               <Text>{'身份池里已有同名 Bot @' + duplicate.name + '。建议直接复用。'}</Text>
@@ -1485,25 +1828,72 @@ export const register: Register = (on) => {
           ) : null}
         </Box>
       ) : (
-        <Box flexDirection="column" {...look.card}>
-          {sectionTitle(ui, '创建 Bot')}
-          <Text size="footnote" dimColor>第一次创建 Bot 时，需要授权一次 Slack 配置令牌。以后只填英文名就能创建。</Text>
-          <Button key="factory-open" label="1. 打开 Slack 获取配置令牌" onPress={press(() => openUrl($, SLACK_APPS_URL))} />
-          <Text size="footnote" dimColor>
-            在页面底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token（xoxe-1- 开头）。
-          </Text>
-          <Button key="factory-paste" variant="primary" label="2. 从剪贴板读取令牌" onPress={press(() => pasteToken($))} />
+        <Text size="footnote" dimColor>先完成第 1 步授权，才能新建 Bot。</Text>
+      )
+      const importPart = (
+        <Box flexDirection="column" gap="xs">
+          {v.identities.length > 0 ? sectionTitle(ui, '已接入的身份') : null}
+          {v.identities.map((identity) => (
+            <Box key={'row-' + identity.id} flexDirection="column">
+              <Button
+                key={'bind-' + identity.id}
+                label={identity.label + (identity.isInUseElsewhere ? '（其他会话在用）' : '')}
+                onPress={press(() => bindIdentity($, identity.id, false))}
+              />
+              {identity.authNotice ? (
+                <Box flexDirection="row" gap="xs" alignItems="center">
+                  <Text size="footnote" color="warning">{identity.authNotice}</Text>
+                  {identity.canReauth ? (
+                    <Button key={'reauth-' + identity.id} plain label="重新授权" onPress={press(() => reauthIdentity($, identity.id))} />
+                  ) : null}
+                </Box>
+              ) : null}
+            </Box>
+          ))}
+          {v.conflictId ? (
+            <Button key="takeover" label="仍然接管这个身份" onPress={press(() => bindIdentity($, v.conflictId || '', true))} />
+          ) : null}
+          {sectionTitle(ui, '用 Bot Token 导入')}
+          <Button key="import-paste" label="从剪贴板读取 Bot Token" onPress={press(() => pasteToken($))} />
           <Input
-            key={'factory-token-' + v.formKey}
-            placeholder="读不到剪贴板时，把令牌粘贴到这里"
-            submitLabel="提交"
+            key={'import-token-' + v.formKey}
+            placeholder="读不到剪贴板时，把 xoxb- 开头的令牌粘贴到这里"
+            submitLabel="导入"
             onSubmit={(text) => {
               if (text.trim()) void act($, () => withFreshForm($, () => submitToken($, text)))
             }}
           />
-          <Text size="caption" dimColor>
-            令牌只交给本机的插件服务，不会发到对话里。粘贴到输入框时，令牌会显示在面板上。剪贴板里是 xoxb- 开头的 Bot Token 时，会直接绑定这个 Bot。
-          </Text>
+          {sectionTitle(ui, '真人账号')}
+          <Text size="footnote" dimColor>真人账号还能读写私信和群聊。</Text>
+          <Button key="login" label="用 Slack 账号登录" onPress={press(() => startLogin($))} />
+        </Box>
+      )
+      const step2 = (
+        <Box flexDirection="column" {...look.card}>
+          {stepTitle(ui, 2, '新建或导入身份')}
+          {isAuthorizing ? null : (
+            <Box flexDirection="row" gap="sm" flexWrap="wrap">
+              <Button
+                key="mode-create"
+                variant={mode === 'create' ? 'primary' : 'secondary'}
+                label="新建 Bot"
+                onPress={press(() => setAddMode($, 'create'))}
+              />
+              <Button
+                key="mode-import"
+                variant={mode === 'import' ? 'primary' : 'secondary'}
+                label="导入已有"
+                onPress={press(() => setAddMode($, 'import'))}
+              />
+            </Box>
+          )}
+          {isAuthorizing ? waiting : mode === 'create' ? createPart : importPart}
+        </Box>
+      )
+      const step3 = (
+        <Box flexDirection="column" {...look.card}>
+          {stepTitle(ui, 3, '选择频道')}
+          <Text size="footnote" dimColor>绑定身份后，在这里选择要进入或加入的频道。</Text>
         </Box>
       )
       return (
@@ -1511,40 +1901,9 @@ export const register: Register = (on) => {
           {header}
           {status}
           <Text dimColor>这个对话还没有绑定 Slack 身份。</Text>
-          {waiting}
-          {v.identities.length > 0 ? (
-            <Box flexDirection="column" {...look.card}>
-              {sectionTitle(ui, '已接入的身份')}
-              {v.identities.map((identity) => (
-                <Box key={'row-' + identity.id} flexDirection="column">
-                  <Button
-                    key={'bind-' + identity.id}
-                    label={identity.label + (identity.isInUseElsewhere ? '（其他会话在用）' : '')}
-                    onPress={press(() => bindIdentity($, identity.id, false))}
-                  />
-                  {identity.authNotice ? (
-                    <Box flexDirection="row" gap="xs" alignItems="center">
-                      <Text size="footnote" color="warning">{identity.authNotice}</Text>
-                      {identity.canReauth && !isAuthorizing ? (
-                        <Button key={'reauth-' + identity.id} plain label="重新授权" onPress={press(() => reauthIdentity($, identity.id))} />
-                      ) : null}
-                    </Box>
-                  ) : null}
-                </Box>
-              ))}
-              {v.conflictId ? (
-                <Button key="takeover" label="仍然接管这个身份" onPress={press(() => bindIdentity($, v.conflictId || '', true))} />
-              ) : null}
-            </Box>
-          ) : null}
-          {isAuthorizing ? null : botSection}
-          {isAuthorizing ? null : (
-            <Box flexDirection="column" {...look.card}>
-              {sectionTitle(ui, '真人账号')}
-              <Text size="footnote" dimColor>真人账号还能读写私信和群聊。</Text>
-              <Button key="login" label="用 Slack 账号登录" onPress={press(() => startLogin($))} />
-            </Box>
-          )}
+          {step1}
+          {step2}
+          {step3}
         </Box>
       )
     }
@@ -1558,9 +1917,28 @@ export const register: Register = (on) => {
         ) : null}
       </Box>
     ) : null
+    // Reading the count redraws the pane as each thumbnail arrives.
+    await read($, previews)
+    const att = attachmentsOf(
+      v,
+      v.threadTs ? v.threadMessages : v.messages,
+      bound.canReauth && !isAuthorizing ? press(() => reauthIdentity($, bound.id)) : null,
+      (url) => {
+        void act($, () => openUrl($, url))
+      },
+    )
 
-    if (v.stage === 'wait_channel' || v.channels.length === 0) {
+    // Step 3: a newly bound identity picks a channel it is in, or a Bot joins
+    // a public one. One that is in no channel yet waits here too.
+    if (v.screen === 'channels' || v.stage === 'wait_channel' || v.channels.length === 0) {
       const publicChannels = v.publicChannels
+      const isBot = bound.kind === 'bot'
+      const intro =
+        v.channels.length > 0
+          ? '选一个频道进入。'
+          : isBot
+            ? '它还没有加入任何频道。先加入一个。'
+            : '还没找到它加入的频道。点右上角刷新再找一次。'
       return (
         <Box flexDirection="column" gap={look.gap}>
           {header}
@@ -1568,20 +1946,32 @@ export const register: Register = (on) => {
           {waiting}
           {reauthRow}
           <Box flexDirection="column" {...look.card}>
-            {sectionTitle(ui, '加入频道')}
-            <Text>{bound.label} 还没有加入任何频道。</Text>
-            {publicChannels === null ? (
+            {stepTitle(ui, 3, '选择频道')}
+            <Text>{'已绑定 ' + bound.label + '。' + intro}</Text>
+            {v.channels.length > 0 ? sectionTitle(ui, '已加入的频道') : null}
+            {v.channels.map((c) => (
+              <Button
+                key={'open-' + c.id}
+                label={c.label + (c.unread ? '（' + c.unread + ' 条未读）' : '')}
+                onPress={press(() => pickChannel($, c.id))}
+              />
+            ))}
+            {isBot ? sectionTitle(ui, '加入公开频道') : null}
+            {!isBot ? null : publicChannels === null ? (
               <Button key="list-public" label="查看可加入的公开频道" onPress={press(() => loadPublicChannels($))} />
             ) : publicChannels.length === 0 ? (
-              <Text dimColor>没有可加入的公开频道。</Text>
-            ) : (
-              <Text size="footnote" dimColor>选一个公开频道加入：</Text>
-            )}
-            {(publicChannels ?? []).map((c) => (
+              <Text size="footnote" dimColor>没有可加入的公开频道。</Text>
+            ) : null}
+            {(isBot ? publicChannels ?? [] : []).map((c) => (
               <Button key={'join-' + c.id} label={'加入 ' + c.label} onPress={press(() => joinChannel($, c.id))} />
             ))}
             {v.joinHint ? <Text color="warning">{v.joinHint}</Text> : null}
-            <Text size="caption" dimColor>私有频道要先在 Slack 里邀请它，再点刷新。</Text>
+            {isBot ? (
+              <Text size="caption" dimColor>{'私有频道要先在 Slack 里发送 /invite @' + bound.name + ' 邀请它，再点刷新。'}</Text>
+            ) : null}
+          </Box>
+          <Box flexDirection="row">
+            <Button key="switch-identity" plain dimColor label="换个身份" onPress={press(() => unbindIdentity($))} />
           </Box>
         </Box>
       )
@@ -1645,10 +2035,10 @@ export const register: Register = (on) => {
               </Box>
               {iconButton(ui, isRich, 'back', 'close', '关闭 Thread', '关闭', press(() => closeThread($)))}
             </Box>
-            {parent ? messageRow(ui, isRich, parent, undefined, null) : null}
+            {parent ? messageRow(ui, isRich, parent, undefined, null, att) : null}
             <Text size="caption" dimColor>{replies.length > 0 ? replies.length + ' 条回复' : '还没有回复'}</Text>
             <Box flexDirection="column" overflowY="scroll">
-              {replies.map((m, index) => messageRow(ui, isRich, m, replies[index - 1], null))}
+              {replies.map((m, index) => messageRow(ui, isRich, m, replies[index - 1], null, att))}
             </Box>
             {replyField('回复这个 Thread', 'Thread · ' + (channel?.label || ''))}
           </Box>
@@ -1673,7 +2063,7 @@ export const register: Register = (on) => {
         ) : (
           // The terminal keeps the reply field in place and scrolls this alone.
           <Box flexDirection="column" overflowY="scroll" {...look.fill}>
-            {list.map((m, index) => messageRow(ui, isRich, m, list[index - 1], onThread))}
+            {list.map((m, index) => messageRow(ui, isRich, m, list[index - 1], onThread, att))}
           </Box>
         )}
         {v.channelId ? replyField('发消息到 ' + (channel?.label || '频道'), channel?.label || '') : null}

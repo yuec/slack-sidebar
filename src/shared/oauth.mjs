@@ -14,6 +14,7 @@ export const USER_OAUTH_SCOPES = [
   'channels:history',
   'channels:read',
   'chat:write',
+  'files:read',
   'groups:history',
   'groups:read',
   'im:history',
@@ -24,13 +25,18 @@ export const USER_OAUTH_SCOPES = [
   'users:read',
 ];
 
+// channels:manage and groups:write let a Bot leave a public or a private
+// channel (conversations.leave).
 export const BOT_OAUTH_SCOPES = [
   'channels:history',
   'channels:join',
+  'channels:manage',
   'channels:read',
   'chat:write',
+  'files:read',
   'groups:history',
   'groups:read',
+  'groups:write',
   'users:read',
 ];
 
@@ -548,6 +554,55 @@ export async function ensureFreshConfigToken(
         // ignore
       }
     }
+  }
+}
+
+// A Bot app the factory made before a scope joined BOT_OAUTH_SCOPES lacks it
+// in its manifest, and authorizing it again grants only what the manifest
+// holds. Adds the missing scopes through the factory, then answers the Bot
+// scopes to request: all of them, or, when the factory cannot change the app,
+// the list such a Bot was made with, so authorizing it still works.
+const SCOPES_ADDED_LATER = ['files:read', 'channels:manage', 'groups:write'];
+
+export async function ensureBotAppScopes(db, appId, { fetchFn = fetch } = {}) {
+  const earlier = BOT_OAUTH_SCOPES.filter((s) => !SCOPES_ADDED_LATER.includes(s));
+  if (!appId) return earlier;
+  const call = async (method, body) => {
+    let factory = await ensureFreshConfigToken(db, { fetchFn });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await fetchFn(`https://slack.com/api/${method}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${factory.configToken}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(12000),
+      });
+      const data = res.ok ? await res.json() : { ok: false, error: `http_${res.status}` };
+      if (data?.ok) return data;
+      if (data?.error === 'token_expired' && attempt === 0 && factory.configRefreshToken) {
+        factory = await ensureFreshConfigToken(db, { force: true, fetchFn });
+        continue;
+      }
+      const err = new Error(`Slack ${method} error: ${data?.error || 'unknown_error'}`);
+      err.slackError = data?.error || 'unknown_error';
+      throw err;
+    }
+    throw new Error(`Slack ${method} failed`);
+  };
+  try {
+    const { manifest } = await call('apps.manifest.export', { app_id: appId });
+    const have = manifest?.oauth_config?.scopes?.bot;
+    if (!Array.isArray(have)) return earlier;
+    const missing = BOT_OAUTH_SCOPES.filter((s) => !have.includes(s));
+    if (missing.length > 0) {
+      manifest.oauth_config.scopes.bot = [...have, ...missing];
+      await call('apps.manifest.update', { app_id: appId, manifest: JSON.stringify(manifest) });
+    }
+    return [...BOT_OAUTH_SCOPES];
+  } catch {
+    return earlier;
   }
 }
 

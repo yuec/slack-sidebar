@@ -285,6 +285,7 @@ export const SERVER_INSTRUCTIONS = [
   HOST.bindingInstruction,
   '2. Messages starting with `[Slack -> @Name]` and ending with `ref: identity=<id> channel=<channelId> [thread=<threadTs>] ts=<ts>` are Slack notifications:',
   '   - When full context is needed, call `slack_read_messages(identityId, channelId, refresh=true)` and, if `thread=` is present, `slack_read_thread(identityId, channelId, threadTs, refresh=true)`.',
+  '   - A message may list attached files with `file_id=`. Call `slack_read_file(identityId, fileId)` to read one: images and text come back inline, other files as a saved local path.',
   '   - The plugin never sends automatic replies to Slack. Decide whether, when, and what to reply based on context and user instructions, and confirm before posting to shared channels when unsure.',
   '   - When replying, pass `identityId` from `ref:`, `channelId`, and `threadTs` set to `thread=` if present (otherwise `ts=`) to `slack_send_message`.',
 ].join('\n');

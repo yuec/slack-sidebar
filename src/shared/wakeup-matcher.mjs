@@ -1,4 +1,5 @@
 import { supportsConversation } from './conversations.mjs';
+import { describeFile, isFilePlaceholder } from './slack-files.mjs';
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -240,7 +241,11 @@ export function buildIdentityWakeupPrompt(
   }
 
   const header = `${leftPart} | ${rightPart}${keywordBadge}`;
-  const body = cleanSlackWakeupText(msg.text);
+  const files = Array.isArray(msg.files) ? msg.files : [];
+  // The files go to the model by ID; slack_read_file fetches one.
+  const attached = files.length > 0 ? `附件：${files.map(describeFile).join('；')}` : '';
+  const text = isFilePlaceholder(msg.text, files) ? '' : cleanSlackWakeupText(msg.text);
+  const body = [text, attached].filter(Boolean).join('\n');
   const refParts = [`identity=${identity.id}`, `channel=${msg.channel_id}`];
   if (isThreadReply) refParts.push(`thread=${msg.thread_ts}`);
   refParts.push(`ts=${msg.ts}`);

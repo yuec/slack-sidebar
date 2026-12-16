@@ -18,7 +18,7 @@ import { listJoinedChannels } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
 import { syncIdentityChannels } from '../../shared/slack-api.mjs';
 import { HOST, LEASE_TTL_MS, oauthManager, saveBoundIdentity, threadTarget } from '../context.mjs';
-import { registerTool } from '../register-tool.mjs';
+import { READ_ONLY_TOOL, registerTool } from '../register-tool.mjs';
 import { buildRuntimeIdentities, buildUiState } from '../state.mjs';
 import { belongsToThread, currentThread, threadIdentity } from '../thread-context.mjs';
 
@@ -26,6 +26,7 @@ registerTool(
   'slack_list_identities',
   {
     title: 'List Slack Identities',
+    annotations: READ_ONLY_TOOL,
     description:
       'List all configured Slack Bot and human user identities in the local pool along with their bound conversations and lease status (never exposes secrets).',
     inputSchema: {},

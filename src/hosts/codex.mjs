@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import { checkCodexReceipt, queueIfCodexBusy, readCodexThreadDirectory } from './codex-thread.mjs';
 import { createCodexPollingGuard } from './codex-lifecycle.mjs';
 import { THREAD_BINDING_INSTRUCTION } from './registry.mjs';
@@ -20,6 +23,28 @@ function extractItemText(item) {
     if (parts.length > 0) return parts.join('\n');
   }
   return '';
+}
+
+// codex exec refuses a folder outside a Git repository unless told to skip
+// that check, even one the person marked trusted in Codex. A thread's folder
+// that Codex trusts (config.toml, [projects."<path>"] trust_level =
+// "trusted") is enough to resume it there.
+export function isTrustedCodexDirectory(dir, { env = process.env, home = os.homedir() } = {}) {
+  if (!dir) return false;
+  const codexHome = env.CODEX_HOME || path.join(home, '.codex');
+  let projects;
+  try {
+    projects = parseToml(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')).projects || {};
+  } catch {
+    return false;
+  }
+  const names = new Set([path.resolve(dir)]);
+  try {
+    names.add(fs.realpathSync(dir));
+  } catch {
+    // A folder that is gone is trusted by its name alone.
+  }
+  return [...names].some((name) => projects[name]?.trust_level === 'trusted');
 }
 
 export const codexAdapter = {
@@ -116,6 +141,7 @@ export const codexAdapter = {
     const sessionId = String(target.sessionId || '').trim();
     const resolvedCwd = target.cwd ? path.resolve(target.cwd) : '';
     const extraArgs = Array.isArray(target.extraArgs) ? target.extraArgs : [];
+    const skipGitRepoCheck = Boolean(target.skipGitRepoCheck) || isTrustedCodexDirectory(resolvedCwd);
 
     let args;
     if (!sessionId) {
@@ -133,7 +159,7 @@ export const codexAdapter = {
       if (target.trust) {
         args.push('--trust');
       }
-      if (target.skipGitRepoCheck) {
+      if (skipGitRepoCheck) {
         args.push('--skip-git-repo-check');
       }
       if (extraArgs.length > 0) {
@@ -149,7 +175,7 @@ export const codexAdapter = {
       if (target.trust) {
         args.push('--trust');
       }
-      if (target.skipGitRepoCheck) {
+      if (skipGitRepoCheck) {
         args.push('--skip-git-repo-check');
       }
       if (extraArgs.length > 0) {

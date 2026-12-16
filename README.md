@@ -14,7 +14,7 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 
 ## 三端介绍
 
-三端共用同一份 MCP 服务、15 个模型工具、7 个技能和同一套 Slack 授权流程。各端的差别有四点：面板怎么画，怎么认出当前对话，后台轮询器由谁启动，面板关闭后怎么把通知送进对话。这些差别都写在各自的宿主档案里（[`src/hosts/`](./src/hosts/)），共用代码不判断宿主名。
+三端共用同一份 MCP 服务、16 个模型工具、7 个技能和同一套 Slack 授权流程。各端的差别有四点：面板怎么画，怎么认出当前对话，后台轮询器由谁启动，面板关闭后怎么把通知送进对话。这些差别都写在各自的宿主档案里（[`src/hosts/`](./src/hosts/)），共用代码不判断宿主名。
 
 ### ChatGPT 桌面版 / Codex
 
@@ -39,6 +39,7 @@ Bot 只同步已加入的公开频道、私有频道及其线程。新建 Bot �
 | 引用和撤回 | 有 | 没有。撤回可以让 Claude 调用 `slack_delete_message` |
 | `@` 成员补全 | 有 | 没有 |
 | 把频道或消息附带到下次提问 | 有 | 没有。可以让 Claude 调用 `slack_read_messages` |
+| 消息附件 | 图片缩略图和文件卡片，点开在系统浏览器里打开 | 桌面版显示最新 6 张 PNG 缩略图，其他格式和终端只列文件名。都能点开 |
 
 <!-- hosts:begin -->
 <!-- 由 scripts/gen-docs.mjs 根据宿主档案（src/hosts/*.mjs）生成。改档案后运行 npm run gen:docs。 -->
@@ -151,7 +152,7 @@ npm run build:plugin
 | [slack-settings](./skills/slack-settings/SKILL.md) | 设置静音、关注、监听范围和唤醒规则 | 3 |
 | [slack-diagnostics](./skills/slack-diagnostics/SKILL.md) | 只读核实配置、监听和投递状态 | 2 |
 
-三个插件均提供 15 个模型工具。侧栏专用的 `app_*` 操作单独统计。
+三个插件均提供 16 个模型工具。侧栏专用的 `app_*` 操作单独统计。
 
 ## 在 ChatGPT 桌面版安装
 
@@ -192,7 +193,7 @@ node src/cli/index.mjs doctor --host codex
 - **首次授权**　选择已有身份，或在侧栏配置 App Factory 后创建 Bot。本人在系统默认浏览器中完成授权。中断后可在原对话用相同名称重试。启动浏览器失败时可手动复制链接。
 - **对话绑定**　使用宿主传入的 thread ID 保存身份和投递目标。其他对话可单独创建和授权 Bot。转移已绑定的身份需要确认接管。只有宿主提供 thread ID 时才会自动绑定。
 - **切换对话**　桌面服务运行期间，多个面板共享一个后台监听进程。关闭面板仍可同步。禁用本机插件或退出桌面服务会停止托管监听。另行启动的独立守护进程由启动者管理。
-- **后台唤醒**　已绑定的 Codex 对话由后台统一投递，关闭侧栏或切走对话也会继续监听。Sidecar 在绑定项目的目录中执行 `codex exec --json resume`，保留 Git 信任检查。设置中指定的工作目录优先，否则通过 `thread/read` 获取。
+- **后台唤醒**　已绑定的 Codex 对话由后台统一投递，关闭侧栏或切走对话也会继续监听。Sidecar 在绑定项目的目录中执行 `codex exec --json resume`。设置中指定的工作目录优先，否则通过 `thread/read` 获取。`codex exec` 默认只在 Git 仓库里运行。目录已在 Codex 里设为受信任（`~/.codex/config.toml` 的 `trust_level = "trusted"`）时自动加 `--skip-git-repo-check`，其他目录仍要求 Git 仓库，或在设置里打开「跳过 Git 仓库检查」。
 - **已有对话正在运行**　如果 Codex 在开始新回合前报告该对话已有写入进程，后台会通过本机 Codex 的 `thread/queue/add` 排队。对话空闲时会自动处理，忙碌时会等当前回合结束。无需重复发送。该路径依赖本机 Codex 支持实验性队列接口。
 - **投递记录**　`queued` 表示队列已接收，`started` 表示已在绑定对话中找到对应回合，`sent` 表示已确认回合完成。超过等待时间仍未确认会显示 `unconfirmed` 并保留原记录。唤醒不会自动向 Slack 发回执。
 - **配置**　插件管理本地 `slack-sidebar` MCP，ChatGPT 独立使用 `~/.slack-sidebar/hosts/codex/`。无需另外添加 MCP 服务。
@@ -261,7 +262,7 @@ node src/cli/index.mjs doctor --host claude-code
 - **顶部工具条**　显示当前频道和绑定的身份。Bot 加入多个频道时，工具条上出现频道切换。右侧是刷新和设置图标。
 - **消息**　同一个人连续发的消息合在一组。点“N 条回复”打开 Thread 卡片，在卡片里回复，点右上角的关闭图标返回频道。
 - **输入框**　固定在面板底部，按 `Enter` 发送。
-- **设置**　点工具条的设置图标。可以给频道加星标或静音，调整唤醒开关、监听范围、@ 别名、触发关键词、熔断跳数、冷却时间和轮询间隔，也可以解除绑定。
+- **设置**　点工具条的设置图标。可以给频道加星标或静音，让 Bot 加入其他公开频道或退出频道，调整唤醒开关、监听范围、@ 别名、触发关键词、熔断跳数、冷却时间和轮询间隔，也可以解除绑定。
 
 ### 会话和后台
 
@@ -326,9 +327,12 @@ node src/cli/index.mjs doctor --host antigravity
 
 1. 在 Antigravity 插件管理中确认启用 **Slack Sidebar App**。
 2. 点击 Antigravity 右侧边栏的 **`+`** 号选择 **Slack**（或让 Agent 调用 `open_slack_sidebar`）。
-3. 在引导页按 **1 一次性授权 -> 2 填英文名创建 -> 3 选群加入** 新建专用 Bot，或展开「已有 Bot 或其他接入方式」粘贴 `xoxb-` / 使用真人账号一键登录。
-4. 在打开的浏览器页面选择工作区并点击 **Allow**（如所在企业开启了应用审批，首次需工作区管理员批准一次）。
-5. 授权成功后，侧栏自动绑定身份并同步已加入的频道。Bot 还没有加入频道时，按面板提示选择公开频道或从 Slack 中邀请它加入私有频道。
+3. 引导页分三步，三个客户端都一样：
+   - **第 1 步 授权配置令牌**：只有新建 Bot 需要。保存一次，以后填英文名就能建。只导入已有身份或登录真人账号时，可以跳过。
+   - **第 2 步 新建或导入身份**：**新建 Bot** 填英文名。**导入已有** 可以绑定身份池里的身份、粘贴 `xoxb-` 开头的 Bot Token，或者用 Slack 账号登录真人账号。
+   - **第 3 步 选择频道**：绑定成功后自动进入这一步。点一个已加入的频道进入。Bot 也可以在这里加入公开频道，或者按提示在 Slack 里把它邀请进私有频道。
+4. 需要授权时，在打开的浏览器页面选择工作区并点击 **Allow**（如所在企业开启了应用审批，首次需工作区管理员批准一次）。
+5. 解除绑定后再绑定，不管是新建还是导入，都会回到第 3 步重新选频道。
 
 > **关于 Refresh Token 生命周期**：Slack 对开启 PKCE 的公开应用默认启用 Token Rotation（Access Token 约 12 小时自动无感刷新，Refresh Token 最长 30 天有效）。若连续超过 30 天未使用导致凭证失效，侧边栏账号卡片会弹出提示，点击一次 **「切换 / 重新登录」** 即可恢复。
 
@@ -355,6 +359,7 @@ node src/cli/index.mjs doctor --host antigravity
   - **输入法组合态防误触**：内置 `compositionstart` / `compositionend` 与 `isComposing` / `keyCode === 229` 防护，修复切换中英文或输入法候选上屏时按 `Enter` 误发送的问题。
 - **与对话协同**
   - **附带上下文**：React 面板的 **「附带」** 把当前频道、Thread 或单条消息附到下次提问里。
+  - **消息附件**　消息、读取结果和通知都列出附件的名称、类型、大小和 `file_id`。模型用 `slack_read_file` 读取内容，做法和 Slack 官方 MCP 服务一致。读取和缩略图需要 `files:read` 权限，见[附件权限](#附件权限)。
   - **消息通知**　按身份配置提及、关键词或全部消息规则。真人账号还可以开启私信提醒。面板在线并且宿主允许时，由面板把通知送进对话。否则由后台调用宿主 CLI：ChatGPT 用 `codex exec --json resume`，Claude Code 用 `claude -p --resume`，Antigravity 用 `agentapi send-message`。见[唤醒投递路径](#架构图)。收到通知后是否向 Slack 发消息由用户决定。
 
 ---
@@ -394,7 +399,7 @@ node src/cli/index.mjs doctor --host antigravity
 
 ## MCP 工具与资源总览
 
-### 对模型暴露的 MCP 工具（15 个）
+### 对模型暴露的 MCP 工具（16 个）
 
 | 工具名 | 作用 |
 | :--- | :--- |
@@ -406,6 +411,7 @@ node src/cli/index.mjs doctor --host antigravity
 | `slack_list_channels` | 列出或搜索公开和私有频道，真人账号还可查看一对一和多人私信（支持 `refresh`） |
 | `slack_read_messages` | 按频道 ID 或名称读取消息历史（支持 `refresh` 实时拉取） |
 | `slack_read_thread` | 读取指定消息的完整 Thread 讨论串（支持 `refresh` 实时拉取） |
+| `slack_read_file` | 按 `file_id` 读取消息附件：图片和文本直接返回，其他文件存到本机并返回路径，超过 10 MB 的不下载 |
 | `slack_search_messages` | 搜索本地 SQLite 实时缓存，或当 `useSlackApi=true` 时调用 Slack `search.messages` API |
 | `slack_send_message` | 以本人身份发送频道消息或 Thread 回复（支持 `@` 提及自动解析与可选 `quoteTs` 引用消息） |
 | `slack_delete_message` | 撤回或删除本人发送的 Slack 消息或 Thread 回复（调用 `chat.delete` 并同步本地缓存） |
@@ -422,6 +428,24 @@ node src/cli/index.mjs doctor --host antigravity
 | `slack://identity/{identityId}/active` | `text/plain` | 指定身份当前查看的频道或讨论串 |
 | `slack://channel/{channelId}` | `text/plain` | 指定频道 ID 的消息纯文本记录 |
 | `slack://config` | `application/json` | 非敏感配置值、Schema 说明、关注频道、Sidecar 状态与能力目录 JSON |
+
+### 附件权限
+
+读取附件内容和显示缩略图需要 `files:read`。新授权的身份自带这个权限。之前授权的身份要补一次：
+
+- 真人账号和 App Factory 创建的 Bot：在面板里点附件下方的 **重新授权**。Bot 的 Slack App 会先由 App Factory 补上 `files:read`，Slack 再按新权限授权。
+- 手动粘贴 `xoxb-` Token 的 Bot：在它的 Slack App 后台 **OAuth & Permissions** 加上 `files:read`，重新安装后到面板设置里粘贴新 Token。
+
+没有这个权限时，附件仍然列出名称和链接，只是读不到内容。
+
+### 退出频道
+
+在面板顶栏点 **退出频道**（Claude Code 面板在 **设置** 的频道列表里），确认后 Bot 会离开这个频道。Bot 退出公开频道需要 `channels:manage`，退出私有频道需要 `groups:write`。新建的 Bot 自带这两个权限。之前建的 Bot 第一次退出时，面板会提示补授权：
+
+- App Factory 创建的 Bot：点提示里的 **重新授权**。App Factory 会先给它的 Slack App 补上这两个权限。
+- 手动粘贴 `xoxb-` Token 的 Bot：在它的 Slack App 后台 **OAuth & Permissions** 加上这两个权限，重新安装后到面板设置里粘贴新 Token。
+
+真人账号不在面板里退出频道，因为登录时没有申请退出所需的权限。在 Slack 的这个频道里发送 `/leave` 即可。退出后，频道会从面板里消失。
 
 ---
 

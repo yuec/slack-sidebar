@@ -1,23 +1,25 @@
-// Channels: listing, joining, mute and watch.
+// Channels: listing, joining, leaving, mute and watch.
 import { z } from 'zod';
 import { getIdentityById, loadConfig } from '../../shared/config.mjs';
 import { listJoinedChannels } from '../../shared/conversations.mjs';
 import { getDb } from '../../shared/db.mjs';
 import {
   joinPublicChannelAsIdentity,
+  leaveChannelAsIdentity,
   listPublicChannelsForIdentity,
   syncIdentityChannelHistory,
   syncIdentityChannels,
   syncIdentityWorkspaceUsers,
 } from '../../shared/slack-api.mjs';
 import { LEASE_TTL_MS } from '../context.mjs';
-import { registerTool } from '../register-tool.mjs';
+import { READ_ONLY_TOOL, registerTool } from '../register-tool.mjs';
 import { buildUiState, resolveIdentityChannel, resolveModelIdentity } from '../state.mjs';
 
 registerTool(
   'slack_list_channels',
   {
     title: 'List Joined Slack Channels & DMs',
+    annotations: READ_ONLY_TOOL,
     description:
       'List joined public and private channels. Only human accounts also support 1:1 and group DMs. Set refresh=true to re-sync users.conversations from Slack.',
     inputSchema: {
@@ -330,6 +332,64 @@ registerTool(
         content: [{ type: 'text', text: 'error' }],
         structuredContent: {
           joined: false,
+          apiError: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+);
+
+registerTool(
+  'app_leave_channel',
+  {
+    title: 'App Leave Channel',
+    description:
+      'Leave a joined Slack channel via conversations.leave (returns missingScope when a Bot lacks channels:manage or groups:write).',
+    inputSchema: {
+      paneId: z.string().optional(),
+      identityId: z.string(),
+      channelId: z.string().min(1),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args) => {
+    const db = getDb();
+    const identity = getIdentityById(loadConfig(), args.identityId);
+    if (!identity) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `未找到身份 ${args.identityId}` }],
+      };
+    }
+
+    try {
+      const res = await leaveChannelAsIdentity(db, identity, args.channelId);
+      if (!res.ok) {
+        return {
+          content: [{ type: 'text', text: res.error || 'error' }],
+          structuredContent: {
+            left: false,
+            missingScope: Boolean(res.missingScope),
+            apiError: res.message || '退出频道失败',
+          },
+        };
+      }
+      const state = await buildUiState(db, loadConfig(), {
+        paneId: args.paneId || null,
+        identityId: identity.id,
+        limit: 60,
+      });
+      return {
+        content: [{ type: 'text', text: `left:${args.channelId}` }],
+        structuredContent: { ...state, left: true },
+      };
+    } catch (err) {
+      return {
+        content: [{ type: 'text', text: 'error' }],
+        structuredContent: {
+          left: false,
           apiError: err instanceof Error ? err.message : String(err),
         },
       };

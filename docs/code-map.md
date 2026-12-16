@@ -9,7 +9,7 @@
 | 要追踪的行为 | 从这里开始 | 下一步 |
 | --- | --- | --- |
 | 增改技能、检查模型工具覆盖率 | [共用技能](../skills/) 和 [技能清单](../src/shared/skills.mjs) | [覆盖检查](../scripts/check-skills.mjs) 读取各宿主 MCP 工具，见[技能维护说明](./plugin-architecture.md#维护共用技能) |
-| 打开侧栏、调用工具 | [mcp-server.mjs](../src/server/mcp-server.mjs) 按顺序加载[资源](../src/server/resources.mjs)和 [tools/](../src/server/tools/) 下的 7 个领域模块，再启动 stdio 和轮询器 | 工具通过 [register-tool.mjs](../src/server/register-tool.mjs) 的 `registerTool` 注册。`open_slack_sidebar` 在 [tools/sidebar.mjs](../src/server/tools/sidebar.mjs)，面板初始状态由 [state.mjs](../src/server/state.mjs) 的 `buildUiState` 组装 |
+| 打开侧栏、调用工具 | [mcp-server.mjs](../src/server/mcp-server.mjs) 按顺序加载[资源](../src/server/resources.mjs)和 [tools/](../src/server/tools/) 下的 8 个领域模块，再启动 stdio 和轮询器 | 工具通过 [register-tool.mjs](../src/server/register-tool.mjs) 的 `registerTool` 注册。`open_slack_sidebar` 在 [tools/sidebar.mjs](../src/server/tools/sidebar.mjs)，面板初始状态由 [state.mjs](../src/server/state.mjs) 的 `buildUiState` 组装 |
 | 面板协议 | [panel.mjs](../src/protocol/panel.mjs) | 用 zod 定义服务端返回给面板的每个字段。`npm run gen:protocol` 据此和服务端的 `tools/list` 生成 [protocol.d.ts](../src/client/protocol.d.ts)，两个面板的类型都从这里来。[panel-client.ts](../src/client/panel-client.ts) 提供带类型的调用签名和共用的辅助函数，构建时复制进 Claude 包给原生面板用。测试设置 `SLACK_SIDEBAR_CHECK_PROTOCOL=1`，`registerTool` 会严格校验每个面板结果，多出或写错的字段都会让测试失败 |
 | 渲染侧栏、响应交互 | [main.tsx](../src/ui/main.tsx) → [App.tsx](../src/ui/App.tsx) | `callAppTool` 发请求，`mergePayload` 合并返回值，字段类型见 [types.ts](../src/ui/types.ts)，由面板协议推导 |
 | Claude Code 原生面板 | [pane.tsx](../plugins/claude/slack-sidebar/hooks/pane.tsx) 的 `register` | `session.start` 读绑定，`callTool` 经子进程调用 `app_*`，`applyPayload` 写入 `view` 状态，`ui.render` 画状态栏（`AbovePrompt`）和面板（`Pane`） |
@@ -17,7 +17,7 @@
 | 诊断、绑定、后台进程 | [CLI](../src/cli/index.mjs) 的 `main` | `cmdDoctor`、`cmdIdentity`、`cmdDaemon` |
 | 接入宿主、投递到会话 | [hosts/index.mjs](../src/hosts/index.mjs) | [registry.mjs](../src/hosts/registry.mjs) 的 `getHostProfile` 取宿主档案。档案声明会话来源、轮询方式、系统浏览器、绑定说明、CLI 位置、投递选项和投递命令 |
 
-MCP Server 通过标准输入输出与宿主通信。当前注册了 15 个模型工具（`open_slack_sidebar` 和 14 个 `slack_*`）以及 28 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
+MCP Server 通过标准输入输出与宿主通信。当前注册了 16 个模型工具（`open_slack_sidebar` 和 15 个 `slack_*`）以及 30 个仅供侧栏调用的通用 `app_*` 工具。`codex`、`claude-code` 和 `all` 模式另有一个侧栏专用的 `app_open_external_url`。另有一个 UI 资源、两个固定的 `slack://` 资源和两个带参数的资源模板。核对接口时以 `registerTool` 和 `server.registerResource` 为准。
 
 ### 谁负责轮询
 
@@ -65,9 +65,9 @@ Antigravity 的 MCP 和 Sidecar 都预加载[原生进程生命周期检查](../
 
 ### 1. 接入身份并打开频道
 
-1. [IdentityOnboarding.tsx](../src/ui/components/IdentityOnboarding.tsx) 提供三条路径。App Factory 创建 Bot 走 `app_create_bot_via_factory`，已有 Bot 走 `app_add_bot_token`，真人账号走 `app_start_user_oauth`。
+1. [IdentityOnboarding.tsx](../src/ui/components/IdentityOnboarding.tsx) 分三步：第 1 步授权配置令牌，第 2 步新建或导入身份，第 3 步选频道。App Factory 创建 Bot 走 `app_create_bot_via_factory`，导入 Bot Token 走 `app_add_bot_token`，真人账号走 `app_start_user_oauth`。面板打开时新绑定的身份先进入第 3 步（React 面板的 `pickingChannel`，原生面板的 `screen: 'channels'`），选定频道后才进入消息页。
 2. [oauth.mjs](../src/shared/oauth.mjs) 处理授权和令牌续期。[回调页](./oauth-callback.html) 将浏览器带回本地监听地址。授权完成后，服务端用 `upsertIdentityConfig` 保存身份并同步用户与频道。手动添加 Bot Token 直接验证凭证。
-3. `buildUiState` 决定页面阶段。`unbound` 展示身份选择，`wait_channel` 展示[加入频道页](../src/ui/components/WaitChannelView.tsx)，`active` 展示消息。[会话类型规则](../src/shared/conversations.mjs) 限制 Bot 只处理已加入的公开频道和私有频道。真人账号还支持一对一和多人私信。
+3. `buildUiState` 决定页面阶段。`unbound` 展示身份选择，`wait_channel` 展示[加入频道页](../src/ui/components/WaitChannelView.tsx)，`active` 展示消息。[会话类型规则](../src/shared/conversations.mjs) 限制 Bot 只处理已加入的公开频道和私有频道。真人账号还支持一对一和多人私信。绑定后，`active` 阶段仍可加入公开频道（`app_join_public_channel`）。Bot 可以退出频道（`app_leave_channel`，见 [LeaveChannelBar.tsx](../src/ui/components/LeaveChannelBar.tsx)），真人账号在 Slack 里发送 `/leave` 退出。
 4. [App.tsx](../src/ui/App.tsx) 连接宿主后调用 `app_get_bootstrap`，再定期调用 `app_poll_updates` 续租。可见时每轮等待 2 秒。按对话绑定的面板隐藏时暂停续租，恢复可见时重新读取绑定和视图。其他模式隐藏时每轮等待 3 秒。服务端用 `lastSeq` 判断是否返回完整状态，序号没变时仍可带回待投递通知。
 
 ### 2. 新消息如何到达 Agent

@@ -16,6 +16,7 @@ import './tools/identities.mjs';
 import './tools/onboarding.mjs';
 import './tools/channels.mjs';
 import './tools/messages.mjs';
+import './tools/files.mjs';
 import './tools/inbox.mjs';
 import './tools/settings.mjs';
 

@@ -11,10 +11,13 @@ oauth_config:
     bot:
       - "channels:history"
       - "channels:join"
+      - "channels:manage"
       - "channels:read"
       - "chat:write"
+      - "files:read"
       - "groups:history"
       - "groups:read"
+      - "groups:write"
       - "users:read"
 settings:
   interactivity:

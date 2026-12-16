@@ -12,6 +12,12 @@ import { belongsToThread, currentThread, withToolContext } from './thread-contex
 
 const CHECK_PROTOCOL = process.env.SLACK_SIDEBAR_CHECK_PROTOCOL === '1';
 
+// Model tools that only read Slack declare this. They write only the plugin's own
+// cache (SQLite, saved attachments) and change nothing in Slack, so hosts that
+// read MCP annotations, such as Codex, run them without an approval prompt.
+// Tools that post, delete, bind or change settings leave it out and keep the prompt.
+export const READ_ONLY_TOOL = Object.freeze({ readOnlyHint: true, openWorldHint: true });
+
 export function registerTool(name, definition, handler) {
   server.registerTool(name, definition, (args, extra) => {
     return withToolContext(ACTIVE_HOST, args, extra, async () => {

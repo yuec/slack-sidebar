@@ -1,5 +1,6 @@
 import { ensureFreshIdentityToken } from './oauth.mjs';
 import { conversationTypes, getJoinedChannel, listJoinedChannels, supportsConversation } from './conversations.mjs';
+import { pickThumbnail } from './slack-files.mjs';
 
 const SLACK_API_BASE = 'https://slack.com/api';
 const TERMINAL_AUTH_ERRORS = new Set([
@@ -71,6 +72,9 @@ export async function slackCall(
       }
       const err = new Error(`Slack API error (${method}): ${data.error || 'unknown_error'}`);
       err.slackError = data.error;
+      // Some answers carry their meaning in a flag, not in error: conversations.leave
+      // says { ok: false, not_in_channel: true }.
+      err.slackData = data;
       throw err;
     }
     return data;
@@ -449,6 +453,53 @@ export async function joinPublicChannelAsIdentity(db, identity, channelId) {
   }
 }
 
+// conversations.leave errors a person can act on, in their words.
+const LEAVE_ERRORS = {
+  cant_leave_general: 'Slack 不允许退出全员频道。',
+  cant_leave_permission_denied: '工作区管理员设置了不允许退出这个频道。',
+  last_member: '它是这个频道最后一个成员，Slack 不允许退出。',
+  user_is_restricted: '访客账号不能退出频道。',
+  method_not_supported_for_channel_type: '这类会话不能退出。',
+};
+
+// Leaves a channel through conversations.leave and drops it from the
+// identity's channels. A Bot needs channels:manage for a public channel and
+// groups:write for a private one. Not being in the channel counts as left.
+export async function leaveChannelAsIdentity(db, identity, channelId) {
+  const cleanId = String(channelId || '').trim();
+  if (!cleanId) {
+    throw new Error('缺少 channelId');
+  }
+  if (!identity?.accessToken) {
+    return { ok: false, missingScope: false, error: 'missing_token', message: '当前身份缺少 Slack Token' };
+  }
+
+  try {
+    await runWithIdentityToken(db, identity, (token) =>
+      slackCall(
+        'conversations.leave',
+        token,
+        { channel: cleanId },
+        { httpMethod: 'POST', retries: 0, timeoutMs: 8000 }
+      )
+    );
+  } catch (err) {
+    const code = err?.slackError || '';
+    if (!err?.slackData?.not_in_channel) {
+      if (code === 'missing_scope' || code === 'not_allowed_token_type') {
+        return { ok: false, missingScope: true, error: code, message: '当前身份缺少退出频道的权限' };
+      }
+      if (LEAVE_ERRORS[code]) {
+        return { ok: false, missingScope: false, error: code, message: LEAVE_ERRORS[code] };
+      }
+      throw err;
+    }
+  }
+
+  db.removeIdentityChannel(identity.id, cleanId);
+  return { ok: true, channelId: cleanId };
+}
+
 function formatMessageText(rawMsg, resolvedNamesMap) {
   let text = typeof rawMsg.text === 'string' ? rawMsg.text : '';
   if (!text && Array.isArray(rawMsg.attachments) && rawMsg.attachments.length > 0) {
@@ -680,6 +731,59 @@ export async function syncIdentityThreadReplies(
     );
     db.upsertMessages(normalized);
     return db.listThreadMessages(channelId, threadTs, { limit });
+  });
+}
+
+// A Slack file the identity can see: files.info for its current metadata and
+// links (and the files:read check), then the original or a thumbnail. Slack
+// answers a download it refuses with its sign-in page, so HTML in place of a
+// file counts as a refusal.
+export async function fetchSlackFileAsIdentity(
+  db,
+  identity,
+  fileId,
+  { variant = 'original', maxBytes = 0, thumbWidth = 360, timeoutMs = 30000, local = null } = {}
+) {
+  return runWithIdentityToken(db, identity, async (token) => {
+    const info = await slackCall('files.info', token, { file: fileId }, { retries: 1, timeoutMs: 10000 });
+    const file = info.file || {};
+    let url = '';
+    if (variant === 'thumbnail') {
+      url = pickThumbnail(file, thumbWidth)?.url || '';
+    } else {
+      url = file.url_private_download || file.url_private || '';
+    }
+    if (!url) return { file, bytes: null, mimetype: '' };
+    if (variant === 'original' && maxBytes && Number(file.size) > maxBytes) {
+      return { file, bytes: null, mimetype: '', tooLarge: true };
+    }
+    // A copy saved earlier skips the download; files.info above still checks access.
+    const saved = local ? local(file) : null;
+    if (saved) {
+      const type = variant === 'thumbnail' ? '' : String(file.mimetype || '');
+      return { file, bytes: saved, mimetype: type, saved: true };
+    }
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: 'follow',
+      signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) {
+      const err = new Error(`Slack file download failed: HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const mimetype = String(res.headers.get('content-type') || file.mimetype || '').split(';')[0].trim();
+    if (mimetype === 'text/html' && !/html/i.test(String(file.mimetype || ''))) {
+      const err = new Error('Slack refused the file download');
+      err.slackError = 'download_refused';
+      throw err;
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (maxBytes && bytes.length > maxBytes) {
+      return { file, bytes: null, mimetype, tooLarge: true };
+    }
+    return { file, bytes, mimetype };
   });
 }
 

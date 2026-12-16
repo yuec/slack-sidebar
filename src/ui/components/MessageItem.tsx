@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/message';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { SlackRichText } from '@/lib/slack-rich-text';
+import { isFilePlaceholderText, MessageAttachments } from './MessageAttachments';
 import {
   avatarColor,
   avatarInitials,
@@ -128,6 +129,8 @@ function SingleBubbleTurn({
   }
 
   const hasReactions = Array.isArray(message.reactions) && message.reactions.length > 0;
+  const files = Array.isArray(message.files) ? message.files : [];
+  const showText = !isFilePlaceholderText(message.text, files);
   const showThreadPill = !isThreadView && (message.reply_count || 0) > 0 && Boolean(onOpenThread);
   const isActiveMatch = Boolean(activeMatchTs && activeMatchTs === message.ts);
 
@@ -146,12 +149,17 @@ function SingleBubbleTurn({
         )}
       >
         <BubbleContent className="px-3 py-2 text-[13px] leading-[1.48]">
-          <SlackRichText
-            text={message.text}
-            selfIdentity={selfIdentity}
-            highlightQuery={highlightQuery}
-            onOpenLink={onOpenLink}
-          />
+          {showText ? (
+            <SlackRichText
+              text={message.text}
+              selfIdentity={selfIdentity}
+              highlightQuery={highlightQuery}
+              onOpenLink={onOpenLink}
+            />
+          ) : null}
+          {files.length > 0 ? (
+            <MessageAttachments files={files} className={showText ? 'mt-1.5' : undefined} />
+          ) : null}
         </BubbleContent>
 
         {hasReactions ? (

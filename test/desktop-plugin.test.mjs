@@ -138,6 +138,10 @@ for (const [host, dir] of [['codex', gpt], ['claude-code', claude], ['antigravit
     const scope = { identityId, channelId: channel.id };
     const [parent] = (await call('slack_read_messages', { ...scope, refresh: true })).messages;
     assert.equal(parent.text, 'Local fixture');
+    const [file] = parent.files;
+    const read = await call('slack_read_file', { identityId, fileId: file.id });
+    assert.equal(read.file.name, 'notes.txt');
+    assert.equal(fs.readFileSync(read.path, 'utf8'), 'Local file');
     await call('slack_get_active_context', { identityId });
     const found = await call('slack_search_messages', { ...scope, query: 'fixture' });
     assert.equal(found.results[0].ts, parent.ts);

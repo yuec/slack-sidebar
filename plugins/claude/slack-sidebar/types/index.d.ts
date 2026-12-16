@@ -42,14 +42,31 @@ export type PaneSettings = {
   pollSec: number;
 };
 
+// A file attached to a message.
+export type PaneFile = {
+  id: string;
+  name: string;
+  // Its size, or why Slack will not serve it.
+  detail: string;
+  // Opens the file in Slack, in the system browser; empty when there is none.
+  permalink: string;
+  // An image Slack serves: the pane asks for its thumbnail.
+  isImage: boolean;
+  // The original's pixels, 0 when Slack did not say.
+  width: number;
+  height: number;
+};
+
 export type PaneMessage = {
   ts: string;
   author: string;
   // Who wrote it, stable across renames: groups messages and colors avatars.
   authorId: string;
   time: string;
+  // Empty when the message is its files alone.
   text: string;
   replies: number;
+  files: PaneFile[];
 };
 
 export type PaneOAuth = {
@@ -104,15 +121,27 @@ export type PaneView = {
   formKey: number;
   // Whether the pane is open; the band above the prompt offers to open it.
   isPaneOpen: boolean;
-  // Which screen the pane shows: the conversation, or the settings.
-  screen: 'main' | 'settings';
+  // Which screen the pane shows: the conversation, the settings, or step 3
+  // of setup, where a newly bound identity picks or joins its channel.
+  screen: 'main' | 'settings' | 'channels';
+  // Step 2 of setup: create a Bot, or bring in one that exists. null follows
+  // the pool: import when it holds an identity, create when it is empty.
+  addMode: 'create' | 'import' | null;
   settings: PaneSettings;
   // True after the first press of "unbind", until it is confirmed or dropped.
   isConfirmingUnbind: boolean;
+  // The channel whose leaving waits for a confirmation, or null.
+  leavingId: string | null;
+  // Why the last try to leave did not, empty when it did or none was made.
+  leaveHint: string;
+  // True when that try lacked the scope, so the settings offer to authorize again.
+  leaveNeedsAuth: boolean;
 };
 
 declare module 'claude-code' {
   interface PluginState {
-    'slack-sidebar': { view: Shaped<PaneView> };
+    // previews counts the thumbnails loaded: the pane holds their bytes in
+    // memory and redraws when it changes.
+    'slack-sidebar': { view: Shaped<PaneView>; previews: number };
   }
 }

@@ -13,7 +13,7 @@ import {
   syncIdentityWorkspaceUsers,
 } from '../../shared/slack-api.mjs';
 import { LEASE_TTL_MS } from '../context.mjs';
-import { registerTool } from '../register-tool.mjs';
+import { READ_ONLY_TOOL, registerTool } from '../register-tool.mjs';
 import {
   formatMessagesMarkdown,
   formatSlackTs,
@@ -26,6 +26,7 @@ registerTool(
   'slack_get_active_context',
   {
     title: 'Get Active Sidebar Slack Conversation',
+    annotations: READ_ONLY_TOOL,
     description:
       'Read the Slack channel/DM and optional thread currently active for the given identity, including recent messages and Sidecar health.',
     inputSchema: {
@@ -104,6 +105,7 @@ registerTool(
   'slack_read_messages',
   {
     title: 'Read Slack Channel Messages',
+    annotations: READ_ONLY_TOOL,
     description: 'Read messages from a Slack channel or DM joined by the specified identity.',
     inputSchema: {
       identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
@@ -157,6 +159,7 @@ registerTool(
   'slack_read_thread',
   {
     title: 'Read Slack Thread',
+    annotations: READ_ONLY_TOOL,
     description: 'Read all replies in a Slack thread within a channel joined by the specified identity.',
     inputSchema: {
       identityId: z.string().optional().describe('Slack identity ID. Omit for the current bound session.'),
@@ -210,6 +213,7 @@ registerTool(
   'slack_search_messages',
   {
     title: 'Search Slack Messages',
+    annotations: READ_ONLY_TOOL,
     description:
       'Search Slack messages within channels joined by the specified identity (or via Slack search.messages API when kind=user and useSlackApi=true).',
     inputSchema: {

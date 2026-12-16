@@ -11,6 +11,7 @@ import {
 import { getDb } from '../../shared/db.mjs';
 import {
   buildCreateBotAppUrl,
+  ensureBotAppScopes,
   formatBotManifestYaml,
   rotateSlackConfigToken,
   validateNewBotEnglishName,
@@ -358,7 +359,12 @@ registerTool(
     const oauthStatus = await oauthManager.start({
       kind: identity.kind,
       ...(identity.kind === 'bot'
-        ? { clientId: identity.clientId, clientSecret: identity.clientSecret, appId: identity.appId }
+        ? {
+            clientId: identity.clientId,
+            clientSecret: identity.clientSecret,
+            appId: identity.appId,
+            botScopes: await ensureBotAppScopes(db, identity.appId),
+          }
         : {}),
       paneId: args.paneId || '',
       requestedName: identity.name,

@@ -122,6 +122,28 @@ export const slackReaction = row({
   count: z.number(),
 });
 
+// A file attached to a message (src/shared/slack-files.mjs summarizeFile).
+export const slackFile = row({
+  id: z.string(),
+  name: z.string(),
+  mimetype: z.string(),
+  filetype: z.string().optional(),
+  size: z.number(),
+  permalink: z.string().optional(),
+  is_image: z.boolean().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
+  // Why Slack will not serve it: hidden_by_limit, deleted, external.
+  unavailable: z.string().optional(),
+});
+
+// A thumbnail for the panel, base64 (app_get_file_preview).
+export const filePreview = strict({
+  fileId: z.string(),
+  mimetype: z.string(),
+  data: z.string(),
+});
+
 export const slackMessage = row({
   channel_id: z.string(),
   ts: z.string(),
@@ -133,6 +155,7 @@ export const slackMessage = row({
   reactions: z.array(slackReaction).optional(),
   source: z.string().optional(),
   raw_json: z.string().optional(),
+  files: z.array(slackFile).optional(),
 });
 
 export const publicChannelOption = row({
@@ -385,7 +408,11 @@ export const panelPayload = strict({
   publicChannels: z.array(publicChannelOption).optional(),
   publicChannelsError: z.string().optional(),
   joined: z.boolean().optional(),
+  // app_leave_channel: whether the identity left the channel.
+  left: z.boolean().optional(),
   missingScope: z.boolean().optional(),
+  // app_get_file_preview: the thumbnail, or null when there is none to show.
+  filePreview: filePreview.nullish(),
   inviteCommand: z.string().optional(),
   usedSlackApi: z.boolean().optional(),
   apiError: z.string().optional(),

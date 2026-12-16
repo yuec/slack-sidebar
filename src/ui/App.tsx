@@ -11,7 +11,13 @@ import { Banners } from '@/components/Banners';
 import { CapabilitiesSheet } from '@/components/CapabilitiesSheet';
 import { ChannelSidebar } from '@/components/ChannelSidebar';
 import { IdentityOnboarding } from '@/components/IdentityOnboarding';
+import { LeaveChannelBar, type LeaveChannelResult } from '@/components/LeaveChannelBar';
 import { MessageComposer } from '@/components/MessageComposer';
+import {
+  AttachmentsProvider,
+  type AttachmentsApi,
+  type FilePreviewResult,
+} from '@/components/MessageAttachments';
 import { MessageList } from '@/components/MessageList';
 import { MessageSearchBar } from '@/components/MessageSearchBar';
 import { QuickStrip } from '@/components/QuickStrip';
@@ -24,7 +30,7 @@ import { WaitChannelView } from '@/components/WaitChannelView';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { buildQuotedPayload, buildTranscript } from '@/lib/utils';
+import { buildQuotedPayload, buildTranscript, displayChannelTitle } from '@/lib/utils';
 import type {
   ActiveView,
   AuthNotice,
@@ -54,6 +60,20 @@ import { isOAuthPending, type PanelCall } from '../client/panel-client';
 
 const CLIENT_UI_VERSION = __SLACK_SIDEBAR_UI_VERSION__;
 
+function PanelProviders({
+  attachments,
+  children,
+}: {
+  attachments: AttachmentsApi;
+  children: React.ReactNode;
+}) {
+  return (
+    <TooltipProvider delayDuration={300}>
+      <AttachmentsProvider value={attachments}>{children}</AttachmentsProvider>
+    </TooltipProvider>
+  );
+}
+
 export function App() {
   const paneId = useMemo(
     () =>
@@ -80,6 +100,7 @@ export function App() {
   const [users, setUsers] = useState<SlackUser[]>([]);
   const [activeView, setActiveView] = useState<ActiveView>({ channelId: null, threadTs: null });
   const [activeChannel, setActiveChannel] = useState<SlackChannel | null>(null);
+  const [leaveOpen, setLeaveOpen] = useState(false);
   const [messages, setMessages] = useState<SlackMessage[]>([]);
   const [threadMessages, setThreadMessages] = useState<SlackMessage[]>([]);
   const [composerQuote, setComposerQuote] = useState<QuoteItem | null>(null);
@@ -117,6 +138,10 @@ export function App() {
   const [capsOpen, setCapsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [bootstrapped, setBootstrapped] = useState(false);
+  // Step 3 of setup: an identity bound while the panel is open, whether
+  // created, imported or logged in, picks its channel before the chat opens.
+  const [pickingChannel, setPickingChannel] = useState(false);
+  const bootstrappedRef = useRef(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hostCapabilities, setHostCapabilities] = useState<HostCapabilities>(null);
 
@@ -158,6 +183,8 @@ export function App() {
     }
     if ('boundIdentity' in data) {
       const nextBound = data.boundIdentity ?? null;
+      if (!nextBound) setPickingChannel(false);
+      else if (bootstrappedRef.current && !boundIdentityIdRef.current) setPickingChannel(true);
       setBoundIdentity(nextBound);
       boundIdentityIdRef.current = nextBound?.id ?? null;
     }
@@ -497,6 +524,7 @@ export function App() {
     document.addEventListener('visibilitychange', resume);
     void bootstrap().then((ready) => {
       if (!cancelled && ready) {
+        bootstrappedRef.current = true;
         setBootstrapped(true);
         scheduleNext();
       }
@@ -1171,6 +1199,55 @@ export function App() {
     [callAppTool, mergePayload, openExternalUrl, paneId, showToast, startOAuthPolling]
   );
 
+  // Thumbnails for the files in the open messages, one request per file and
+  // identity. A new authorization changes updatedAt, which drops what the
+  // previous token could not read.
+  const previewCacheRef = useRef(new Map<string, Promise<FilePreviewResult>>());
+  const attachmentsApi = useMemo<AttachmentsApi>(() => {
+    const identityId = boundIdentity?.id || '';
+    const cachePrefix = `${identityId}:${boundIdentity?.updatedAt || 0}:`;
+    const canReauth =
+      Boolean(identityId) && (boundIdentity?.kind === 'user' || Boolean(boundIdentity?.hasClientCredentials));
+    return {
+      loadPreview: (fileId) => {
+        if (!identityId) return Promise.resolve({ status: 'none' });
+        const key = cachePrefix + fileId;
+        const cache = previewCacheRef.current;
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const pending = callAppTool(
+          'app_get_file_preview',
+          { identityId, fileId },
+          { applyPayload: false }
+        ).then(
+          (res): FilePreviewResult => {
+            const preview = res?.filePreview;
+            if (preview?.data) {
+              return { status: 'ok', mimetype: preview.mimetype, data: preview.data };
+            }
+            return { status: res?.missingScope ? 'missing_scope' : 'none' };
+          },
+          (): FilePreviewResult => {
+            cache.delete(key);
+            return { status: 'none' };
+          }
+        );
+        cache.set(key, pending);
+        return pending;
+      },
+      openLink: (href) => void openExternalUrl(href),
+      reauth: canReauth ? () => void handleReauthIdentity(identityId) : null,
+    };
+  }, [
+    boundIdentity?.id,
+    boundIdentity?.updatedAt,
+    boundIdentity?.kind,
+    boundIdentity?.hasClientCredentials,
+    callAppTool,
+    handleReauthIdentity,
+    openExternalUrl,
+  ]);
+
   const handleRefreshChannels = useCallback(async () => {
     const identId = boundIdentityIdRef.current;
     if (!identId) return;
@@ -1275,6 +1352,38 @@ export function App() {
     }
   }, [callAppTool, paneId, showToast]);
 
+  // The confirmation closes when another channel opens, as after leaving.
+  useEffect(() => {
+    setLeaveOpen(false);
+  }, [activeChannel?.id, boundIdentity?.id]);
+
+  const handleLeaveChannel = useCallback(
+    async (channel: SlackChannel): Promise<LeaveChannelResult> => {
+      const identId = boundIdentityIdRef.current;
+      if (!identId) return { left: false, error: '没有绑定身份' };
+      try {
+        const res = await callAppTool(
+          'app_leave_channel',
+          { paneId, identityId: identId, channelId: channel.id },
+          { applyPayload: false }
+        );
+        if (res?.left) {
+          mergePayload(res);
+          showToast(`已退出 #${displayChannelTitle(channel)}`);
+          return { left: true };
+        }
+        return {
+          left: false,
+          missingScope: Boolean(res?.missingScope),
+          error: res?.apiError || '退出频道失败',
+        };
+      } catch (err) {
+        return { left: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [callAppTool, mergePayload, paneId, showToast]
+  );
+
   const handleToggleMute = useCallback(async () => {
     const ch = activeChannelRef.current;
     const identId = boundIdentityIdRef.current;
@@ -1368,7 +1477,7 @@ export function App() {
   }
 
   return (
-    <TooltipProvider delayDuration={300}>
+    <PanelProviders attachments={attachmentsApi}>
       <div
         id="root-shell"
         className="app-shell flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
@@ -1387,6 +1496,7 @@ export function App() {
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
               onToggleMute={() => void handleToggleMute()}
               onToggleWatch={() => void handleToggleWatch()}
+              onLeaveChannel={() => setLeaveOpen((prev) => !prev)}
               onRefresh={() => void handleRefresh()}
               onToggleSearch={() => {
                 if (msgSearchOpen) {
@@ -1419,6 +1529,22 @@ export function App() {
                 setCapsOpen(true);
               }}
             />
+
+            {leaveOpen && activeChannel && boundIdentity ? (
+              <LeaveChannelBar
+                key={activeChannel.id}
+                channel={activeChannel}
+                identity={boundIdentity}
+                onLeave={handleLeaveChannel}
+                onReauth={
+                  boundIdentity.hasClientCredentials
+                    ? () => void handleReauthIdentity(boundIdentity.id)
+                    : null
+                }
+                onCopy={(text, msg) => void copyTextSafe(text, msg)}
+                onClose={() => setLeaveOpen(false)}
+              />
+            ) : null}
 
             <Banners
               serverPluginVersion={serverPluginVersion}
@@ -1469,9 +1595,14 @@ export function App() {
               onOpenExternalUrl={(url) => void openExternalUrl(url)}
               onOpenSettings={openSettings}
             />
-          ) : stage === 'wait_channel' && boundIdentity ? (
+          ) : (stage === 'wait_channel' || pickingChannel) && boundIdentity ? (
             <WaitChannelView
               identity={boundIdentity}
+              channels={stage === 'wait_channel' ? [] : channels}
+              onOpenChannel={(cid) => {
+                setPickingChannel(false);
+                void selectChannel(cid);
+              }}
               authNotice={authNotice}
               sidecar={sidecar}
               hostAdapters={hostAdapters}
@@ -1761,6 +1892,6 @@ export function App() {
         )}
         <ToastBanner message={toast} />
       </div>
-    </TooltipProvider>
+    </PanelProviders>
   );
 }

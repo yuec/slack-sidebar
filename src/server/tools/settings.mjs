@@ -18,7 +18,7 @@ import {
   getScopedHostAdapters,
   threadTarget,
 } from '../context.mjs';
-import { registerTool } from '../register-tool.mjs';
+import { READ_ONLY_TOOL, registerTool } from '../register-tool.mjs';
 import {
   buildRuntimeIdentities,
   buildUiState,
@@ -32,6 +32,7 @@ registerTool(
   'slack_sidecar_status',
   {
     title: 'Get Slack Sidecar Status & Inbox Logs',
+    annotations: READ_ONLY_TOOL,
     description:
       'Inspect the Slack Realtime Sidecar heartbeat, whether each host CLI that delivers wakeups is installed, identity pool health, and recent identity_inbox delivery logs (without exposing tokens).',
     inputSchema: {
@@ -83,6 +84,7 @@ registerTool(
   'slack_get_config',
   {
     title: 'Get Slack Sidebar Config & Capabilities',
+    annotations: READ_ONLY_TOOL,
     description:
       'Inspect all non-secret Slack Sidebar configuration options, schema definitions, identity summaries, masked token status, and full capabilities catalog.',
     inputSchema: {

@@ -28,6 +28,7 @@ export type {
   SelfIdentity,
   SidecarHealth,
   SlackChannel,
+  SlackFile,
   SlackMessage,
   SlackReaction,
   SlackUser,

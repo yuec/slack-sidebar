@@ -14,7 +14,7 @@ const app = { name: 'app_get_bootstrap', _meta: { ui: { visibility: ['app'] } } 
 
 test('coverage follows model visibility, including shared and previously unknown tools', () => {
   assert.deepEqual(checkCoverage('codex', skills, [...tools, app]),
-    { skills: 7, covered: 15, model: 15, appOnly: 1 });
+    { skills: 7, covered: 16, model: 16, appOnly: 1 });
   for (const extra of [{ name: 'new_action' }, { name: 'new_action', _meta: { ui: { visibility: ['app', 'model'] } } }]) {
     assert.throws(() => checkCoverage('codex', skills, [...tools, extra]), /missing skill guidance for new_action/);
   }

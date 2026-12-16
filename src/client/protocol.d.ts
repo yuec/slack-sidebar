@@ -43,6 +43,12 @@ export interface ConfigSchemaField {
   [key: string]: unknown;
 }
 
+export interface FilePreview {
+  fileId: string;
+  mimetype: string;
+  data: string;
+}
+
 export interface HostAdapterCapabilities {
   livePane?: boolean;
   autoCreateSession?: boolean;
@@ -230,7 +236,9 @@ export interface PanelPayload {
   publicChannels?: PublicChannelOption[];
   publicChannelsError?: string;
   joined?: boolean;
+  left?: boolean;
   missingScope?: boolean;
+  filePreview?: FilePreview | null;
   inviteCommand?: string;
   usedSlackApi?: boolean;
   apiError?: string;
@@ -320,6 +328,7 @@ export interface SearchResultMessage {
   reactions?: SlackReaction[];
   source?: string;
   raw_json?: string;
+  files?: SlackFile[];
   channel_name?: string;
   permalink?: string;
   [key: string]: unknown;
@@ -365,6 +374,20 @@ export interface SlackChannel {
   [key: string]: unknown;
 }
 
+export interface SlackFile {
+  id: string;
+  name: string;
+  mimetype: string;
+  filetype?: string;
+  size: number;
+  permalink?: string;
+  is_image?: boolean;
+  width?: number;
+  height?: number;
+  unavailable?: string;
+  [key: string]: unknown;
+}
+
 export interface SlackMessage {
   channel_id: string;
   ts: string;
@@ -376,6 +399,7 @@ export interface SlackMessage {
   reactions?: SlackReaction[];
   source?: string;
   raw_json?: string;
+  files?: SlackFile[];
   [key: string]: unknown;
 }
 
@@ -448,6 +472,11 @@ export interface PanelToolArgs {
   app_get_bot_manifest: {
     name?: string;
   };
+  app_get_file_preview: {
+    identityId: string;
+    fileId: string;
+    width?: number;
+  };
   app_get_handshake_prompt: {
     identityId: string;
   };
@@ -455,6 +484,11 @@ export interface PanelToolArgs {
     paneId?: string;
   };
   app_join_public_channel: {
+    paneId?: string;
+    identityId: string;
+    channelId: string;
+  };
+  app_leave_channel: {
     paneId?: string;
     identityId: string;
     channelId: string;

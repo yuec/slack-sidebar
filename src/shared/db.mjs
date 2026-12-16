@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { getDbPath } from './paths.mjs';
+import { filesFromRawJson } from './slack-files.mjs';
 
 let sharedDb = null;
 
@@ -391,7 +392,7 @@ function wrapDb(db) {
   }
 
   function mapMessageRow(r) {
-    return {
+    const row = {
       channel_id: r.channel_id,
       ts: r.ts,
       thread_ts: r.thread_ts,
@@ -403,6 +404,25 @@ function wrapDb(db) {
       source: r.source,
       created_at: r.created_at,
     };
+    // Slack sends the attached files' metadata with the message.
+    const files = filesFromRawJson(r.raw_json);
+    if (files.length > 0) row.files = files;
+    return row;
+  }
+
+  // The cached copy of a file's Slack metadata, from the message that shared it.
+  function findCachedFile(fileId) {
+    const id = String(fileId || '').trim();
+    if (!/^F[A-Z0-9]+$/.test(id)) return null;
+    const rows = db
+      .prepare('SELECT channel_id, ts, raw_json FROM messages WHERE raw_json LIKE ? ORDER BY ts DESC LIMIT 5')
+      .all(`%"id":"${id}"%`);
+    for (const row of rows) {
+      const raw = parseJsonSafe(row.raw_json, null);
+      const file = Array.isArray(raw?.files) ? raw.files.find((f) => f?.id === id) : null;
+      if (file) return { channel_id: row.channel_id, ts: row.ts, file };
+    }
+    return null;
   }
 
   function listMessages(channelId, { limit = 50, sinceTs = null } = {}) {
@@ -412,7 +432,7 @@ function wrapDb(db) {
     if (sinceTs) {
       rows = db
         .prepare(
-          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
            FROM messages
            WHERE channel_id = ? AND (thread_ts IS NULL OR thread_ts = ts) AND ts > ?
            ORDER BY ts ASC
@@ -422,7 +442,7 @@ function wrapDb(db) {
     } else {
       rows = db
         .prepare(
-          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+          `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
            FROM messages
            WHERE channel_id = ? AND (thread_ts IS NULL OR thread_ts = ts)
            ORDER BY ts DESC
@@ -439,7 +459,7 @@ function wrapDb(db) {
     const lim = Math.max(1, Math.min(200, Number(limit) || 100));
     const rows = db
       .prepare(
-        `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, created_at
+        `SELECT channel_id, ts, thread_ts, user_id, user_name, text, reply_count, reactions_json, source, raw_json, created_at
          FROM messages
          WHERE channel_id = ? AND (ts = ? OR thread_ts = ?)
          ORDER BY ts ASC
@@ -469,7 +489,7 @@ function wrapDb(db) {
     params.push(lim);
     const rows = db
       .prepare(
-        `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.created_at
+        `SELECT m.channel_id, c.name AS channel_name, m.ts, m.thread_ts, m.user_id, m.user_name, m.text, m.reply_count, m.reactions_json, m.source, m.raw_json, m.created_at
          FROM messages m
          LEFT JOIN channels c ON c.id = m.channel_id
          WHERE ${clauses.join(' AND ')}
@@ -841,6 +861,19 @@ function wrapDb(db) {
       bumpSyncSeq();
     }
     return { newlyJoined, removed, total: joinedList.length };
+  }
+
+  // Drops one channel from an identity after it left the channel.
+  function removeIdentityChannel(identityId, channelId) {
+    if (!identityId || !channelId) return false;
+    const res = db
+      .prepare('DELETE FROM identity_channels WHERE identity_id = ? AND channel_id = ?')
+      .run(String(identityId), String(channelId));
+    if (Number(res.changes) > 0) {
+      bumpSyncSeq();
+      return true;
+    }
+    return false;
   }
 
   function ensureIdentityChannel(
@@ -1524,6 +1557,7 @@ function wrapDb(db) {
     hasMessage,
     upsertMessages,
     listMessages,
+    findCachedFile,
     listThreadMessages,
     searchMessages,
     getMessage,
@@ -1539,6 +1573,7 @@ function wrapDb(db) {
     getLatestAnyChannelTs,
     reconcileIdentityChannels,
     ensureIdentityChannel,
+    removeIdentityChannel,
     listIdentityChannels,
     getIdentityChannel,
     findIdentityChannelByName,

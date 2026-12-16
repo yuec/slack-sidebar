@@ -2,6 +2,7 @@ import {
   Bell,
   BellOff,
   Bot,
+  LogOut,
   Paperclip,
   PanelLeft,
   RefreshCw,
@@ -35,6 +36,7 @@ interface TopBarProps {
   onToggleDrawer: () => void;
   onToggleMute: () => void;
   onToggleWatch: () => void;
+  onLeaveChannel: () => void;
   onRefresh: () => void;
   onToggleSearch: () => void;
   onAttachChannel: () => void;
@@ -54,6 +56,7 @@ export function TopBar({
   onToggleDrawer,
   onToggleMute,
   onToggleWatch,
+  onLeaveChannel,
   onRefresh,
   onToggleSearch,
   onAttachChannel,
@@ -193,6 +196,23 @@ export function TopBar({
           </TooltipTrigger>
           <TooltipContent>关注频道（置顶并在仅监听活跃频道模式下保持唤醒）</TooltipContent>
         </Tooltip>
+
+        {activeChannel && (activeChannel.kind === 'public_channel' || activeChannel.kind === 'private_channel') ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                id="btn-leave-channel"
+                variant="ghost"
+                size="icon-sm"
+                onClick={onLeaveChannel}
+                aria-label="退出频道"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>退出这个频道</TooltipContent>
+          </Tooltip>
+        ) : null}
       </div>
 
       <div className="flex shrink-0 items-center gap-1">

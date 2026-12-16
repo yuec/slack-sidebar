@@ -22,8 +22,12 @@ const PANE = {
 
 type Call = { name: string; args: Record<string, any> }
 
+// A 1x1 PNG, as app_get_file_preview sends a thumbnail.
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+const FILES_TS = '1700000002.000100'
+
 // A stand-in for src/server/mcp-server.mjs on the child's pipes.
-function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory?: boolean; pool?: any[]; boundAtStart?: boolean; twoChannels?: boolean } = {}) {
+function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory?: boolean; pool?: any[]; boundAtStart?: boolean; twoChannels?: boolean; files?: 'ok' | 'missing_scope'; botActive?: boolean; leave?: 'ok' | 'missing_scope' } = {}) {
   const calls: Call[] = []
   const prompts: string[] = []
   const queue: string[] = []
@@ -46,6 +50,20 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
   const messages: any[] = [
     { channel_id: 'C1', ts: '1700000000.000100', user_id: 'U9', user_name: 'bob', text: 'hello <@U1>', reply_count: 2 },
   ]
+  if (opts.files) {
+    // A screenshot and a PDF with no words: the cache's text is the placeholder.
+    messages.push({
+      channel_id: 'C1',
+      ts: FILES_TS,
+      user_id: 'U9',
+      user_name: 'bob',
+      text: '[File: shot.png] [File: report.pdf]',
+      files: [
+        { id: 'F1', name: 'shot.png', mimetype: 'image/png', size: 366587, is_image: true, width: 1600, height: 900, permalink: 'https://acme.slack.com/files/U9/F1/shot.png' },
+        { id: 'F2', name: 'report.pdf', mimetype: 'application/pdf', size: 1258291, is_image: false, permalink: 'https://acme.slack.com/files/U9/F2/report.pdf' },
+      ],
+    })
+  }
   const thread: any[] = [
     messages[0],
     { channel_id: 'C1', ts: '1700000001.000100', thread_ts: '1700000000.000100', user_id: 'U9', user_name: 'bob', text: 'in thread' },
@@ -53,6 +71,8 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
   ]
   const channels = [{ id: 'C1', name: 'general', kind: 'public', unread_count: 0 }]
   if (opts.boundAtStart) bound = alice
+  // A Bot already in its channels.
+  if (opts.botActive) bound = pmBot
   if (opts.twoChannels) (channels as any[]).push({ id: 'C2', name: 'random', kind: 'public', unread_count: 3 })
   let seq = 1
 
@@ -70,7 +90,7 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
   const answer = (name: string, args: Record<string, any>): any => {
     switch (name) {
       case 'app_get_bootstrap':
-        if (bound?.kind === 'bot') {
+        if (bound?.kind === 'bot' && !opts.botActive) {
           return { stage: 'wait_channel', boundIdentity: bound, identities: pool, channels: [], seq, appFactory: factorySummary() }
         }
         return bound
@@ -100,6 +120,20 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
       case 'app_join_public_channel':
         bound = alice.kind === 'user' && bound ? bound : bound
         return { joined: true, joinedChannelId: args.channelId, ...active(), stage: 'active', boundIdentity: bound }
+      case 'app_leave_channel': {
+        if (opts.leave === 'missing_scope') {
+          return { left: false, missingScope: true, apiError: '当前身份缺少退出频道的权限' }
+        }
+        const at = channels.findIndex((c) => c.id === args.channelId)
+        if (at >= 0) channels.splice(at, 1)
+        seq += 1
+        return {
+          left: true,
+          ...active(),
+          stage: channels.length ? 'active' : 'wait_channel',
+          activeView: { channelId: channels[0]?.id ?? null, threadTs: null },
+        }
+      }
       case 'app_bind_pane_identity':
         bound = alice
         return { bound: true, ...active() }
@@ -155,6 +189,10 @@ function fakeServer(on: On, opts: { wakeups?: any[]; clipboard?: string; factory
         return { oauthStatus: { status: 'waiting', authorizeUrl: 'https://slack.com/oauth/v2/authorize?x=1' } }
       case 'app_open_external_url':
         return { opened: true }
+      case 'app_get_file_preview':
+        return opts.files === 'missing_scope'
+          ? { filePreview: null, missingScope: true }
+          : { filePreview: { fileId: args.fileId, mimetype: 'image/png', data: PNG } }
       default:
         return {}
     }
@@ -255,6 +293,11 @@ test('bind an identity, read a channel, open a thread and reply', async ($, on) 
 
   await ui.press({ key: 'bind-U1' })
   expect(server.names()).toContain('app_bind_pane_identity')
+  // Binding goes to step 3 first: the channel opens once it is picked.
+  expect((await ui.find({ type: 'Text', text: /^3\. / }))?.text).toBe('3. 选择频道')
+  expect(await ui.find({ type: 'Text', text: /hello/ })).toBeUndefined()
+  await ui.press({ key: 'open-C1' })
+  expect(server.calls.at(-1)).toMatchObject({ name: 'app_select_view', args: { channelId: 'C1', threadTs: null } })
   expect((await ui.find({ type: 'Text', text: /hello/ }))?.text).toBe('hello @alice')
 
   await ui.press({ key: 'thread-1700000000.000100' })
@@ -372,6 +415,9 @@ test('a pasted token field is emptied after submit', async ($, on) => {
 
 test('create a Bot, authorize it in the system browser, then join a channel', async ($, on) => {
   const { clock, server, ui } = await openUnbound($, on, { factory: true })
+  // The pool holds an identity, so step 2 starts on import.
+  expect(await ui.find({ key: 'bot-name-0' })).toBeUndefined()
+  await ui.press({ key: 'mode-create' })
   await ui.input({ key: 'bot-name-0', text: 'Coder' })
   expect(server.calls.find((c) => c.name === 'app_create_bot_via_factory')?.args).toEqual({
     paneId: 'claude-code:sess-1', name: 'Coder', allowDuplicate: false,
@@ -385,6 +431,7 @@ test('create a Bot, authorize it in the system browser, then join a channel', as
   await clock.advance(1_500)
   await clock.settle()
   expect((await ui.find({ type: 'Text', text: /已授权并绑定 Bot/ }))?.text).toBe('✓ 已授权并绑定 Bot @PM')
+  expect((await ui.find({ type: 'Text', text: /^3\. / }))?.text).toBe('3. 选择频道')
   expect(await ui.find({ key: 'join-C1' })).toBeDefined()
   expect(await ui.find({ key: 'join-C2' })).toBeUndefined()
 
@@ -403,6 +450,7 @@ test('create a Bot, authorize it in the system browser, then join a channel', as
 test('a duplicate Bot name offers to reuse the one in the pool', async ($, on) => {
   const pm = { id: 'bot-pm', kind: 'bot', name: 'PM', hasClientCredentials: true }
   const { server, ui } = await openUnbound($, on, { factory: true, pool: [pm] })
+  await ui.press({ key: 'mode-create' })
   await ui.input({ key: 'bot-name-0', text: 'pm' })
   expect(await ui.find({ key: 'dup-reuse' })).toBeDefined()
   await ui.press({ key: 'dup-create' })
@@ -647,6 +695,209 @@ test('the channel switch sits in the header, and only when there is another chan
   expect(tree.indexOf('"key":"channel"')).toBeLessThan(tree.indexOf('"key":"refresh"'))
   await ui.select({ key: 'channel', value: 'C2' })
   expect(server.calls.at(-1)).toMatchObject({ name: 'app_select_view', args: { channelId: 'C2', threadTs: null } })
+
+  await ui.unmount()
+  server.close()
+})
+
+test('files show as a thumbnail and a chip, and open in the system browser', async ($, on) => {
+  const clock = mock.clock(on)
+  const server = fakeServer(on, { files: 'ok' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: OPEN_TOOL } as any)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'bind-U1' })
+  await ui.press({ key: 'open-C1' })
+  await clock.settle()
+
+  // Only the image is asked for, at the pane's width.
+  const previews = server.calls.filter((c) => c.name === 'app_get_file_preview')
+  expect(previews.map((c) => c.args)).toEqual([{ identityId: 'U1', fileId: 'F1', width: 360 }])
+  const image = await ui.find({ type: 'Image' })
+  expect(image?.props).toMatchObject({ source: { png: PNG }, columns: 30, rows: 8, alt: '[图片] shot.png · 358 KB' })
+  // The placeholder text gives way to the files themselves.
+  expect(await ui.find({ type: 'Text', text: /\[File:/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /report\.pdf/ }))?.text).toBe('report.pdf · 1.2 MB')
+
+  await ui.press({ key: 'file-open-' + FILES_TS + '-F2' })
+  const opened = server.calls.filter((c) => c.name === 'app_open_external_url').at(-1)
+  expect(opened?.args).toEqual({ url: 'https://acme.slack.com/files/U9/F2/report.pdf' })
+
+  await ui.unmount()
+  server.close()
+})
+
+test('a preview Slack refuses for want of files:read asks, under the message, to authorize again', async ($, on) => {
+  const clock = mock.clock(on)
+  const server = fakeServer(on, { files: 'missing_scope' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: OPEN_TOOL } as any)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'bind-U1' })
+  await ui.press({ key: 'open-C1' })
+  await clock.settle()
+
+  expect(await ui.find({ type: 'Image' })).toBeUndefined()
+  expect(await ui.find({ key: 'file-open-' + FILES_TS + '-F1' })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /预览附件/ }))?.text).toBe('预览附件需要重新授权一次')
+  await ui.press({ key: 'file-reauth-' + FILES_TS })
+  expect(server.names()).toContain('app_reauth_identity_oauth')
+
+  await ui.unmount()
+  server.close()
+})
+
+test('the terminal lists files as lines that open in the browser', async ($, on) => {
+  const clock = mock.clock(on)
+  const server = fakeServer(on, { files: 'ok' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: OPEN_TOOL } as any)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'bind-U1' })
+  await ui.press({ key: 'open-C1' })
+  await clock.settle()
+
+  expect(await ui.find({ type: 'Image' })).toBeUndefined()
+  expect((await ui.find({ key: 'file-' + FILES_TS + '-F1' }))?.props.label).toBe('📎 shot.png · 358 KB')
+  await ui.press({ key: 'file-' + FILES_TS + '-F2' })
+  const opened = server.calls.filter((c) => c.name === 'app_open_external_url').at(-1)
+  expect(opened?.args).toEqual({ url: 'https://acme.slack.com/files/U9/F2/report.pdf' })
+
+  await ui.unmount()
+  server.close()
+})
+
+test('settings: a Bot joins another public channel, and leaves one after confirming', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { botActive: true, twoChannels: true })
+  await ui.press({ key: 'settings' })
+
+  await ui.press({ key: 'settings-list-public' })
+  expect(server.calls.at(-1)).toEqual({ name: 'app_list_public_channels', args: { identityId: 'bot-pm' } })
+  expect(await ui.find({ key: 'settings-join-C1' })).toBeDefined()
+  expect(await ui.find({ key: 'settings-join-C2' })).toBeUndefined()
+  await ui.press({ key: 'settings-join-C1' })
+  expect(server.calls.at(-1)).toMatchObject({ name: 'app_join_public_channel', args: { identityId: 'bot-pm', channelId: 'C1' } })
+  expect(await ui.find({ key: 'settings-list-public' })).toBeDefined()
+
+  // The first press asks; nothing leaves until it is confirmed.
+  await ui.press({ key: 'leave-C2' })
+  expect(server.names()).not.toContain('app_leave_channel')
+  expect((await ui.find({ type: 'Text', text: /^退出 #random/ }))?.text).toBe('退出 #random？@PM 会离开这个频道，之后不再收到这里的消息。')
+  await ui.press({ key: 'leave-cancel' })
+  expect(await ui.find({ key: 'leave-confirm' })).toBeUndefined()
+
+  await ui.press({ key: 'leave-C2' })
+  await ui.press({ key: 'leave-confirm' })
+  expect(server.calls.at(-1)).toEqual({
+    name: 'app_leave_channel',
+    args: { paneId: 'claude-code:sess-1', identityId: 'bot-pm', channelId: 'C2' },
+  })
+  expect((await ui.find({ type: 'Text', text: /已退出/ }))?.text).toBe('✓ 已退出 #random')
+  expect(await ui.find({ key: 'leave-C2' })).toBeUndefined()
+  expect(await ui.find({ key: 'leave-C1' })).toBeDefined()
+
+  await ui.unmount()
+  server.close()
+})
+
+test('leaving without the scope offers to authorize again in the system browser', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { botActive: true, leave: 'missing_scope' })
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'leave-C1' })
+  await ui.press({ key: 'leave-confirm' })
+  expect((await ui.find({ type: 'Text', text: /重新授权一次/ }))?.text).toBe('退出频道需要新的权限。重新授权一次，再点退出。')
+  expect(await ui.find({ key: 'leave-confirm' })).toBeUndefined()
+  await ui.press({ key: 'leave-reauth' })
+  expect(server.calls.find((c) => c.name === 'app_reauth_identity_oauth')?.args).toEqual({ paneId: 'claude-code:sess-1', identityId: 'bot-pm' })
+  expect(server.calls.filter((c) => c.name === 'app_open_external_url').map((c) => c.args.url)).toContain(
+    'https://slack.com/oauth/v2/authorize?client_id=reauth',
+  )
+  await ui.unmount()
+  server.close()
+})
+
+test('a person is told to leave a channel in Slack, and gets no public channel list', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { boundAtStart: true })
+  await ui.press({ key: 'settings' })
+  expect(await ui.find({ key: 'settings-list-public' })).toBeUndefined()
+  await ui.press({ key: 'leave-C1' })
+  expect((await ui.find({ type: 'Text', text: /^真人账号/ }))?.text).toBe('真人账号要在 Slack 里退出：在 #general 里发送 /leave。')
+  expect(await ui.find({ key: 'leave-confirm' })).toBeUndefined()
+  await ui.press({ key: 'leave-cancel' })
+  expect(await ui.find({ type: 'Text', text: /^真人账号/ })).toBeUndefined()
+  expect(server.names()).not.toContain('app_leave_channel')
+  await ui.unmount()
+  server.close()
+})
+
+test('setup shows three steps, and creating waits for step 1', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { pool: [] })
+  for (const title of ['1. 授权配置令牌', '2. 新建或导入身份', '3. 选择频道']) {
+    expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
+  }
+  // An empty pool starts on create, which needs the token of step 1.
+  expect((await ui.find({ type: 'Text', text: /先完成第 1 步/ }))?.text).toBe('先完成第 1 步授权，才能新建 Bot。')
+  await ui.press({ key: 'mode-import' })
+  expect(await ui.find({ key: 'import-paste' })).toBeDefined()
+  expect(await ui.find({ key: 'login' })).toBeDefined()
+  await ui.unmount()
+  server.close()
+})
+
+test('a Bot Token imported in step 2 goes to step 3 to join a channel, which then opens', async ($, on) => {
+  const { server, ui } = await openUnbound($, on, { clipboard: 'xoxb-1-BOT' })
+  await ui.press({ key: 'import-paste' })
+  expect(server.savedTokens).toEqual(['xoxb-1-BOT'])
+  expect(await ui.find({ type: 'Text', text: /BOT/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^3\. / }))?.text).toBe('3. 选择频道')
+  expect((await ui.find({ type: 'Text', text: /还没有加入任何频道/ }))?.text).toContain('@PM')
+  await ui.press({ key: 'join-C1' })
+  expect(server.calls.find((c) => c.name === 'app_join_public_channel')?.args).toMatchObject({ identityId: 'bot-pm', channelId: 'C1' })
+  expect(server.calls.at(-1)).toMatchObject({ name: 'app_select_view', args: { channelId: 'C1' } })
+  expect(await ui.find({ type: 'Text', text: /^3\. / })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /hello/ }))?.text).toBe('hello @alice')
+  await ui.unmount()
+  server.close()
+})
+
+test('after unbinding, binding again asks for the channel, and any joined one can be picked', async ($, on) => {
+  const clock = mock.clock(on)
+  const server = fakeServer(on, { boundAtStart: true, twoChannels: true })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: OPEN_TOOL } as any)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Bound at session start: the last channel opens with no step 3.
+  expect((await ui.find({ type: 'Text', text: /hello/ }))?.text).toBe('hello @alice')
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'unbind' })
+  await ui.press({ key: 'unbind-confirm' })
+  expect((await ui.find({ type: 'Text', text: /还没有绑定/ }))?.text).toBe('这个对话还没有绑定 Slack 身份。')
+
+  await ui.press({ key: 'bind-U1' })
+  expect((await ui.find({ type: 'Text', text: /^3\. / }))?.text).toBe('3. 选择频道')
+  expect((await ui.find({ key: 'open-C2' }))?.props.label).toBe('#random（3 条未读）')
+  // A person joins channels in Slack: no public list to join from.
+  expect(await ui.find({ key: 'list-public' })).toBeUndefined()
+  await ui.press({ key: 'open-C2' })
+  expect(server.calls.at(-1)).toMatchObject({ name: 'app_select_view', args: { identityId: 'U1', channelId: 'C2', threadTs: null } })
+  expect(await ui.find({ key: 'channel' })).toBeDefined()
+
+  // Step 3 can also go back to step 2.
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'unbind' })
+  await ui.press({ key: 'unbind-confirm' })
+  await ui.press({ key: 'bind-U1' })
+  await ui.press({ key: 'switch-identity' })
+  expect(server.calls.at(-1)?.name).toBe('app_unbind_pane_identity')
+  expect((await ui.find({ type: 'Text', text: /还没有绑定/ }))?.text).toBe('这个对话还没有绑定 Slack 身份。')
 
   await ui.unmount()
   server.close()

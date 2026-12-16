@@ -10,6 +10,7 @@ import {
 } from '../shared/config.mjs';
 import { getJoinedChannel, inboxKinds, listJoinedChannels, supportsConversation } from '../shared/conversations.mjs';
 import { buildKnownMentionUsers } from '../shared/slack-api.mjs';
+import { describeFile, isFilePlaceholder } from '../shared/slack-files.mjs';
 import {
   ACTIVE_HOST,
   ACTIVE_POLL_MODE,
@@ -44,7 +45,11 @@ export function formatMessagesMarkdown(channel, messages, threadTs = null) {
   const lines = messages.map((m) => {
     const time = formatSlackTs(m.ts);
     const replyTag = m.reply_count > 0 ? ` [${m.reply_count} replies, thread_ts=${m.ts}]` : '';
-    return `- [${time}] ${m.user_name}: ${m.text}${replyTag} (ts=${m.ts})`;
+    const hasFiles = Array.isArray(m.files) && m.files.length > 0;
+    const files = hasFiles ? `[files: ${m.files.map(describeFile).join('; ')}]` : '';
+    const text = isFilePlaceholder(m.text, m.files) ? '' : m.text;
+    const body = [text, files].filter(Boolean).join(' ');
+    return `- [${time}] ${m.user_name}: ${body}${replyTag} (ts=${m.ts})`;
   });
   return `${header}\n\n${lines.join('\n')}`;
 }

@@ -4,8 +4,21 @@ import path from 'node:path';
 
 const directory = process.env.SLACK_SIDEBAR_DATA_DIR;
 if (!directory || !fs.existsSync(path.join(directory, 'mock-slack'))) throw new Error('Missing test profile');
+// The file each Bot's channel history carries, a text file only that Bot reads.
+const fileOf = (name) => ({
+  id: 'F' + name.toUpperCase() + '1', name: 'notes.txt', mimetype: 'text/plain', filetype: 'text', size: 10,
+  mode: 'hosted', permalink: 'https://mock.slack.com/files/' + name + '/notes.txt',
+  url_private_download: 'https://files.slack.com/files-pri/TTEST-' + name + '/notes.txt',
+});
+
 globalThis.fetch = async (input, options) => {
   const url = new URL(input);
+  if (url.hostname === 'files.slack.com') {
+    if (url.pathname !== '/files-pri/TTEST-' + options.headers.Authorization?.split('xoxb-test-')[1] + '/notes.txt') {
+      throw new Error('Unexpected file download ' + url);
+    }
+    return new Response('Local file', { headers: { 'Content-Type': 'text/plain' } });
+  }
   const method = url.pathname.split('/').pop();
   const name = options.headers.Authorization?.split('xoxb-test-')[1];
   const ok = (data) => Response.json({ ok: true, ...data });
@@ -38,7 +51,12 @@ globalThis.fetch = async (input, options) => {
     case 'conversations.history': {
       const file = path.join(directory, 'history-' + name);
       const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-      return ok({ messages: text ? [{ type: 'message', ts: '1790000000.000001', user: 'UOTHER', text }] : [] });
+      return ok({ messages: text ? [{ type: 'message', ts: '1790000000.000001', user: 'UOTHER', text, files: [fileOf(name)] }] : [] });
+    }
+    case 'files.info': {
+      const file = fileOf(name);
+      if (url.searchParams.get('file') !== file.id) return Response.json({ ok: false, error: 'file_not_found' });
+      return ok({ file });
     }
     case 'chat.postMessage': {
       const reply = JSON.parse(options.body);

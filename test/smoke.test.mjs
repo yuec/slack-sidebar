@@ -174,6 +174,23 @@ test('MCP stdio server full protocol, metadata, tools, resources, and secret hyg
     const appBootstrapTool = toolsList.tools.find((t) => t.name === 'app_get_bootstrap');
     assert.deepEqual(appBootstrapTool._meta?.ui?.visibility, ['app']);
     assert.equal(toolsList.tools.some((t) => t.name.includes('simulate')), false);
+    // Codex asks before any MCP tool that does not declare readOnlyHint. Read tools
+    // declare it so they run without a prompt; tools that change anything must not.
+    const modelTools = toolsList.tools.filter((t) => !t._meta?.ui?.visibility?.every((v) => v === 'app'));
+    assert.deepEqual(
+      modelTools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort(),
+      [
+        'slack_get_active_context', 'slack_get_config', 'slack_list_channels', 'slack_list_identities',
+        'slack_read_file', 'slack_read_messages', 'slack_read_thread', 'slack_search_messages',
+        'slack_sidecar_status',
+      ]
+    );
+    for (const name of ['slack_send_message', 'slack_delete_message', 'slack_update_config',
+      'slack_set_channel_mute', 'slack_set_watch_channel', 'slack_bind_conversation', 'open_slack_sidebar']) {
+      const tool = modelTools.find((t) => t.name === name);
+      assert.ok(tool, `${name} must be registered`);
+      assert.notEqual(tool.annotations?.readOnlyHint, true, `${name} changes state and must keep the approval prompt`);
+    }
     assert.equal(fs.existsSync(path.join(PLUGIN_ROOT, 'src', 'shared', 'oauth.mjs')), true);
 
     const appResource = await rpc.request('resources/read', { uri: 'ui://slack-sidebar/app.html' });
@@ -807,7 +824,6 @@ test('The plugin exposes pluginVersion across polls, multi-identity onboarding U
   assert.ok(html.includes('onboarding-view'));
   assert.ok(html.includes('wait-channel-view'));
   assert.ok(html.includes('identity-pool-card'));
-  assert.ok(html.includes('identity-add-card'));
   assert.ok(html.includes('btn-identity-pill'));
   assert.ok(html.includes('btn-mute'));
   assert.ok(html.includes('btn-copy-manifest'));
@@ -816,15 +832,24 @@ test('The plugin exposes pluginVersion across polls, multi-identity onboarding U
   assert.ok(html.includes('btn-unbind-clear-bg'));
   assert.ok(html.includes('inp-smart-token'));
   assert.ok(html.includes('btn-smart-token-submit'));
-  assert.ok(html.includes('btn-toggle-add-identity'));
   assert.ok(html.includes('wait-public-channels'));
   assert.ok(!html.includes('btn-wait-view-dms'));
   assert.ok(!html.includes('btn-return-wait-channel'));
   assert.ok(html.includes('btn-sidebar-browse-public'));
+  assert.ok(html.includes('btn-leave-channel'));
+  assert.ok(html.includes('leave-channel-bar'));
   assert.ok(html.includes('inp-factory-auth-token'));
   assert.ok(html.includes('btn-activate-factory'));
   assert.ok(html.includes('bot-name-error'));
-  assert.ok(html.includes('btn-toggle-more-methods'));
+  // Setup is three steps: authorize, create or import, pick the channel.
+  for (const id of ['onboarding-step-auth', 'onboarding-step-identity', 'onboarding-step-channel',
+    'tab-add-create', 'tab-add-import', 'create-needs-auth', 'btn-factory-change', 'import-bot-token',
+    'import-user-login', 'pick-joined-channels', 'btn-open-channel-']) {
+    assert.ok(html.includes(id), id);
+  }
+  for (const id of ['tab-add-token', 'tab-add-user', 'btn-toggle-add-identity', 'identity-add-card', 'btn-toggle-more-methods']) {
+    assert.ok(!html.includes(id), id);
+  }
   assert.ok(html.includes('btn-clear-logs'));
   assert.ok(html.includes('thread-progress'));
   assert.ok(html.includes('thread-sync-status'));
@@ -2964,6 +2989,69 @@ test('listPublicChannelsForIdentity & joinPublicChannelAsIdentity handle sorting
   }
 });
 
+test('leaveChannelAsIdentity leaves, counts not_in_channel as left, and keeps a channel Slack refuses', async () => {
+  const tmpData = makeTempDir('slack-sidebar-leave-');
+  process.env.SLACK_SIDEBAR_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { leaveChannelAsIdentity } = await import('../src/shared/slack-api.mjs');
+  const db = openDatabase();
+  const origFetch = globalThis.fetch;
+
+  try {
+    const identity = { id: 'bot-leave', kind: 'bot', name: 'Lead', teamId: 'T1', accessToken: 'xoxb-leave-test' };
+    const ids = ['C_GONE', 'C_STALE', 'C_GENERAL', 'C_SCOPE', 'C_ODD'];
+    db.upsertChannels(ids.map((id) => ({
+      id, name: id.toLowerCase(), kind: 'public_channel', topic: '', is_member: true, unread_count: 0, last_ts: '0', team_id: 'T1',
+    })));
+    db.reconcileIdentityChannels(identity.id, ids, { removeDeparted: false });
+
+    const answers = {
+      C_GONE: { ok: true },
+      // Slack's documented answer when the identity was not in the channel.
+      C_STALE: { ok: false, not_in_channel: true },
+      C_GENERAL: { ok: false, error: 'cant_leave_general' },
+      C_SCOPE: { ok: false, error: 'missing_scope' },
+      C_ODD: { ok: false, error: 'channel_not_found' },
+    };
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      if (!target.endsWith('/conversations.leave')) throw new Error(`Unexpected URL: ${target}`);
+      assert.equal(init?.method, 'POST');
+      assert.equal(init?.headers?.Authorization, 'Bearer xoxb-leave-test');
+      const { channel } = JSON.parse(String(init?.body || '{}'));
+      sent.push(channel);
+      return Response.json(answers[channel]);
+    };
+
+    assert.deepEqual(await leaveChannelAsIdentity(db, identity, 'C_GONE'), { ok: true, channelId: 'C_GONE' });
+    assert.deepEqual(await leaveChannelAsIdentity(db, identity, 'C_STALE'), { ok: true, channelId: 'C_STALE' });
+
+    const general = await leaveChannelAsIdentity(db, identity, 'C_GENERAL');
+    assert.equal(general.ok, false);
+    assert.equal(general.missingScope, false);
+    assert.equal(general.message, 'Slack 不允许退出全员频道。');
+
+    const scope = await leaveChannelAsIdentity(db, identity, 'C_SCOPE');
+    assert.equal(scope.ok, false);
+    assert.equal(scope.missingScope, true);
+
+    await assert.rejects(() => leaveChannelAsIdentity(db, identity, 'C_ODD'), /channel_not_found/);
+
+    assert.deepEqual(sent, ids);
+    assert.equal(db.getIdentityChannel(identity.id, 'C_GONE'), null);
+    assert.equal(db.getIdentityChannel(identity.id, 'C_STALE'), null);
+    for (const kept of ['C_GENERAL', 'C_SCOPE', 'C_ODD']) {
+      assert.ok(db.getIdentityChannel(identity.id, kept), kept);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    db.close();
+    delete process.env.SLACK_SIDEBAR_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
 test('Host Adapter UI metadata merging & custom adapter extensibility', async () => {
   const {
     buildMergedUiToolMeta,
@@ -3190,6 +3278,45 @@ test('Claude Code adapter resolves the newest bundle in any desktop profile, bui
     );
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('Codex resumes a thread in a folder Codex trusts without the Git repository check', async (t) => {
+  const { codexAdapter, isTrustedCodexDirectory } = await import('../src/hosts/codex.mjs');
+  const codexHome = makeTempDir('slack-sidebar-codex-home-');
+  const trusted = makeTempDir('slack-sidebar-trusted-');
+  const plain = makeTempDir('slack-sidebar-untrusted-');
+  t.after(() => {
+    for (const dir of [codexHome, trusted, plain]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  // Codex writes the folder's real path; a temp folder may sit behind a link.
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+    `[projects.${JSON.stringify(fs.realpathSync(trusted))}]`,
+    'trust_level = "trusted"',
+    `[projects.${JSON.stringify(fs.realpathSync(plain))}]`,
+    'trust_level = "untrusted"',
+  ].join('\n'));
+  const env = { CODEX_HOME: codexHome };
+  assert.equal(isTrustedCodexDirectory(trusted, { env }), true);
+  assert.equal(isTrustedCodexDirectory(plain, { env }), false);
+  assert.equal(isTrustedCodexDirectory('', { env }), false);
+  assert.equal(isTrustedCodexDirectory(trusted, { env: { CODEX_HOME: path.join(codexHome, 'missing') } }), false);
+
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    const resume = (cwd, extra = {}) => codexAdapter.buildInvocation(
+      { id: 'bot-test', target: { adapter: 'codex', sessionId: '01a279d1-2d2b-7d62-9025-f1880ba57820', cwd, ...extra } },
+      { prompt: 'hi' },
+      { bin: '/usr/local/bin/codex' }
+    ).args;
+    assert.ok(resume(trusted).includes('--skip-git-repo-check'));
+    assert.ok(!resume(plain).includes('--skip-git-repo-check'));
+    // The person's own switch still applies anywhere.
+    assert.ok(resume(plain, { skipGitRepoCheck: true }).includes('--skip-git-repo-check'));
+  } finally {
+    if (saved === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved;
   }
 });
 

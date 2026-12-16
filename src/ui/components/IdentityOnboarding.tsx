@@ -1,21 +1,16 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
-  Bot,
   Check,
   ChevronDown,
   Copy,
   ExternalLink,
   LogIn,
-  Plus,
   Settings,
   Trash2,
-  User,
   Wand2,
 } from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Collapsible,
   CollapsibleContent,
@@ -24,6 +19,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { avatarColor, avatarInitials, cn } from '@/lib/utils';
 import type {
   HostCapabilities,
@@ -66,6 +62,9 @@ interface IdentityOnboardingProps {
   onOpenSettings: () => void;
 }
 
+// Step 2: create a Bot, or bring in an identity that exists.
+type AddMode = 'create' | 'import';
+
 const ROLE_PRESETS = ['PM', 'Lead', 'Coder'] as const;
 
 const RESERVED_BOT_USERNAMES = new Set(['slack', 'slackbot', 'channel', 'here', 'everyone']);
@@ -98,6 +97,87 @@ function validateNewBotEnglishName(raw: string): { ok: boolean; name: string; er
   return { ok: true, name: trimmed, error: '' };
 }
 
+function SectionTitle({ children }: { children: ReactNode }) {
+  return <h2 className="text-[11px] font-medium text-muted-foreground">{children}</h2>;
+}
+
+function Hint({
+  tone = 'muted',
+  id,
+  children,
+}: {
+  tone?: 'muted' | 'ok' | 'warn' | 'error';
+  id?: string;
+  children: ReactNode;
+}) {
+  return (
+    <p
+      id={id}
+      className={cn(
+        'text-[11px] leading-relaxed',
+        tone === 'muted' && 'text-muted-foreground',
+        tone === 'ok' && 'text-[var(--status-ok)]',
+        tone === 'warn' && 'text-[var(--status-warn)]',
+        tone === 'error' && 'text-destructive'
+      )}
+    >
+      {children}
+    </p>
+  );
+}
+
+function StepNumber({ n, done = false }: { n: number; done?: boolean }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold',
+        done ? 'bg-[var(--status-ok)] text-white' : 'bg-foreground text-background'
+      )}
+    >
+      {done ? <Check className="h-3 w-3" /> : n}
+    </span>
+  );
+}
+
+// One setup step: its number (a check once done), its name, a quiet note on
+// the right, and what the step asks for. A step still ahead is drawn dashed.
+function StepCard({
+  id,
+  n,
+  title,
+  note,
+  done = false,
+  ahead = false,
+  children,
+}: {
+  id: string;
+  n: number;
+  title: string;
+  note?: string;
+  done?: boolean;
+  ahead?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <li
+      id={id}
+      className={cn(
+        'space-y-3 rounded-lg border p-3',
+        ahead ? 'border-dashed border-border' : 'border-border bg-card'
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <StepNumber n={n} done={done} />
+        <h2 className={cn('text-xs font-semibold', ahead ? 'text-muted-foreground' : 'text-foreground')}>
+          {title}
+        </h2>
+        {note ? <span className="ml-auto text-[11px] text-muted-foreground">{note}</span> : null}
+      </div>
+      {children}
+    </li>
+  );
+}
+
 export function IdentityOnboarding({
   identities,
   currentThreadId,
@@ -126,9 +206,9 @@ export function IdentityOnboarding({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const [addOpen, setAddOpen] = useState(() => identities.length === 0);
+  // null follows the pool: import when it holds an identity, create when not.
+  const [addModeChoice, setAddModeChoice] = useState<AddMode | null>(null);
   const [factoryAuthToken, setFactoryAuthToken] = useState('');
-  const [moreOpen, setMoreOpen] = useState(false);
   const [botName, setBotName] = useState('');
   const [serverDuplicateBot, setServerDuplicateBot] = useState<SafeIdentity | null>(null);
   const [confirmFactoryTakeover, setConfirmFactoryTakeover] = useState(false);
@@ -140,9 +220,11 @@ export function IdentityOnboarding({
   const [actionBusy, setActionBusy] = useState(false);
   const [userBusy, setUserBusy] = useState(false);
 
+  const hasIdentities = identities.length > 0;
   const oauthWaiting = isOAuthPending(oauthStatus?.status);
   const factoryReady = Boolean(appFactory?.configured);
-  const isAddExpanded = identities.length === 0 || addOpen || oauthWaiting;
+  const addMode: AddMode = addModeChoice ?? (hasIdentities ? 'import' : 'create');
+  const browserName = useSystemBrowser ? '系统默认浏览器' : '浏览器';
 
   const nameCheck = validateNewBotEnglishName(botName);
   const botNameKey = normalizeBotNameKey(botName);
@@ -160,6 +242,8 @@ export function IdentityOnboarding({
   const factoryAuthKind = !trimmedFactoryAuth ? 'empty' : classifySlackToken(trimmedFactoryAuth);
   const canActivateFactory =
     factoryAuthKind === 'refresh' || factoryAuthKind === 'access' || factoryAuthKind === 'bot';
+
+  const smartTokenIsBot = classifySlackToken(smartToken) === 'bot';
 
   function selectBotName(nextName: string) {
     setBotName(nextName);
@@ -230,8 +314,10 @@ export function IdentityOnboarding({
         await onAddBotToken('', clean);
       } else if (kind === 'refresh') {
         await onSaveAppFactory({ configRefreshToken: clean });
+        setAddModeChoice('create');
       } else {
         await onSaveAppFactory({ configToken: clean });
+        setAddModeChoice('create');
       }
       setFactoryAuthToken('');
     } finally {
@@ -266,22 +352,34 @@ export function IdentityOnboarding({
     }
   }
 
-  const renderOAuthWaitingBox = () => {
+  async function handleUserLogin() {
+    setUserBusy(true);
+    try {
+      await onStartUserOAuth();
+    } finally {
+      setUserBusy(false);
+    }
+  }
+
+  const renderOAuthWaiting = () => {
     if (!oauthWaiting) return null;
+    const title =
+      oauthStatus?.status === 'exchanging'
+        ? '已收到 Slack 回调，正在完成绑定'
+        : oauthStatus?.kind === 'bot'
+          ? `等待你在浏览器里授权 Bot「${oauthStatus.requestedName || 'Slack Bot'}」`
+          : '等待你在浏览器里授权 Slack 账号';
     return (
       <div
         id="onboarding-oauth-waiting"
-        className="space-y-2 rounded-md border border-border bg-secondary/50 p-2.5"
+        className="space-y-2.5 rounded-md border border-primary/25 bg-primary/5 p-3"
       >
         <div className="relative h-0.5 w-full overflow-hidden rounded-full bg-muted">
           <div className="thin-progress-bar h-full w-1/3 rounded-full bg-primary" />
         </div>
-        <div className="text-xs font-medium text-foreground">
-          {oauthStatus?.status === 'exchanging'
-            ? '已收到回调，正在换取 Slack 凭证并绑定当前会话...'
-            : oauthStatus?.kind === 'bot'
-              ? `正在等待浏览器完成 Bot「${oauthStatus.requestedName || 'Slack Bot'}」授权...`
-              : '正在等待浏览器完成 Slack 账号授权...'}
+        <div className="space-y-0.5">
+          <p className="text-xs font-medium text-foreground">{title}</p>
+          <Hint>在授权页点 Allow，这里会自动继续。</Hint>
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Button
@@ -290,7 +388,7 @@ export function IdentityOnboarding({
             onClick={() => oauthStatus?.authorizeUrl && onReopenOAuthUrl(oauthStatus.authorizeUrl)}
           >
             <ExternalLink className="h-3 w-3" />
-            <span>{useSystemBrowser ? '用系统浏览器打开' : '打开授权页'}</span>
+            <span>重新打开授权页</span>
           </Button>
           <Button
             variant="outline"
@@ -310,20 +408,404 @@ export function IdentityOnboarding({
     );
   };
 
+  const renderIdentityRow = (ident: SafeIdentity) => {
+    const isBusy = busyId === ident.id;
+    const isLeased = needsTakeover(ident);
+    const here = currentThreadId && !isLeased && ident.target.sessionId === currentThreadId;
+    const confirmingTakeover = confirmTakeoverId === ident.id;
+    const confirmingDelete = confirmDeleteId === ident.id;
+    const pending = ident.pendingInboxCount || 0;
+
+    return (
+      <div key={ident.id} data-identity-id={ident.id} className="px-3 py-2.5">
+        <div className="flex items-center gap-2.5">
+          <Avatar className="h-8 w-8 shrink-0">
+            <AvatarFallback
+              className="text-[11px] text-white"
+              style={{ backgroundColor: avatarColor(ident.userId || ident.id) }}
+            >
+              {avatarInitials(ident.name)}
+            </AvatarFallback>
+          </Avatar>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[13px] font-medium text-foreground">
+                {`@${ident.name}`}
+              </span>
+              {pending > 0 ? (
+                <span
+                  className="shrink-0 rounded-full bg-primary px-1.5 text-[10px] font-medium leading-4 text-primary-foreground"
+                  title={`${pending} 条待处理消息`}
+                >
+                  {pending}
+                </span>
+              ) : null}
+            </div>
+            <div className="truncate text-[11px] text-muted-foreground">
+              {`${ident.kind === 'bot' ? 'Bot' : '真人账号'}，${ident.teamName || ident.teamId || 'Slack'}，${ident.channelCount || 0} 个频道`}
+            </div>
+            {isLeased ? (
+              <div className="truncate text-[11px] text-[var(--status-warn)]">正在其他对话中使用</div>
+            ) : here ? (
+              <div className="truncate text-[11px] text-[var(--status-ok)]">已绑定到这个对话</div>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              size="sm"
+              variant={isLeased ? 'outline' : 'default'}
+              disabled={isBusy}
+              onClick={() => void handleBindClick(ident, false)}
+            >
+              {isLeased ? '接管' : '绑定'}
+            </Button>
+            <Button
+              size="icon-sm"
+              variant={confirmingDelete ? 'destructive' : 'ghost'}
+              className={cn(!confirmingDelete && 'text-muted-foreground')}
+              disabled={isBusy}
+              title={confirmingDelete ? '再点一次确认删除' : '删除该身份'}
+              aria-label="删除身份"
+              onClick={() => void handleDeleteClick(ident.id)}
+            >
+              {confirmingDelete ? <Check className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+            </Button>
+          </div>
+        </div>
+
+        {ident.authNotice?.message ? (
+          <p className="mt-1.5 pl-[2.625rem] text-[11px] leading-relaxed text-destructive">
+            {ident.authNotice.message}
+          </p>
+        ) : null}
+
+        {confirmingDelete ? (
+          <p className="mt-1.5 pl-[2.625rem] text-[11px] text-destructive">
+            再点一次删除按钮，会从本机移除这个身份。
+          </p>
+        ) : null}
+
+        {confirmingTakeover ? (
+          <div className="ml-[2.625rem] mt-2 space-y-2 rounded-md bg-muted px-2.5 py-2">
+            <p className="text-[11px] leading-relaxed text-foreground">
+              接管后，原来的对话会解除绑定，之后的提醒只送到这里。
+            </p>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                disabled={isBusy}
+                onClick={() => void handleBindClick(ident, true)}
+              >
+                确认接管
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setConfirmTakeoverId(null)}>
+                取消
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderFactorySetup = () => (
+    <div className="space-y-3">
+      <Hint>
+        授权一次 Slack 配置令牌，以后输入英文名就能新建 Bot。只导入已有身份或登录真人账号，可以跳过这一步。
+      </Hint>
+      <div className="space-y-1.5">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={actionBusy}
+          onClick={() => onOpenExternalUrl('https://api.slack.com/apps')}
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+          <span>打开 Slack 应用页</span>
+        </Button>
+        <Hint>在页面底部 Your App Configuration Tokens 点 Generate Token，复制 Refresh Token。</Hint>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="inp-factory-auth-token" className="block text-xs">
+          粘贴令牌
+        </Label>
+        <Input
+          id="inp-factory-auth-token"
+          type="password"
+          value={factoryAuthToken}
+          onChange={(e) => setFactoryAuthToken(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              e.key === 'Enter' &&
+              (factoryAuthKind === 'refresh' || factoryAuthKind === 'access') &&
+              !actionBusy
+            ) {
+              e.preventDefault();
+              void handleActivateFactory();
+            }
+          }}
+          placeholder="xoxe-1-..."
+        />
+        {factoryAuthKind === 'refresh' || factoryAuthKind === 'access' ? (
+          <Hint tone="ok">令牌格式正确。</Hint>
+        ) : factoryAuthKind === 'bot' ? (
+          <Hint tone="warn">这是一个 Bot Token（xoxb-），可以直接绑定这个 Bot。</Hint>
+        ) : factoryAuthKind === 'invalid' ? (
+          <Hint tone="warn">请粘贴以 xoxe-1- 开头的 Refresh Token。</Hint>
+        ) : null}
+      </div>
+      <Button
+        id="btn-activate-factory"
+        className="w-full"
+        disabled={actionBusy || !canActivateFactory}
+        onClick={() => void handleActivateFactory()}
+      >
+        {actionBusy ? '正在校验...' : factoryAuthKind === 'bot' ? '直接绑定该 Bot' : '保存令牌'}
+      </Button>
+    </div>
+  );
+
+  // Step 1 once done: the masked token, and a way to change it.
+  const renderFactoryDone = () => (
+    <div className="flex items-center justify-between gap-2">
+      <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+        {`已授权，配置令牌 ${appFactory?.refreshTokenMasked || appFactory?.configTokenMasked || ''}`}
+      </span>
+      <Button
+        id="btn-factory-change"
+        variant="ghost"
+        size="xs"
+        className="text-muted-foreground"
+        disabled={actionBusy}
+        onClick={() => void onSaveAppFactory({ clear: true })}
+      >
+        更换
+      </Button>
+    </div>
+  );
+
+  const renderFactoryCreate = () => (
+    <div className="space-y-3">
+      {appFactory?.authNotice?.message ? (
+        <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+          {appFactory.authNotice.message}
+        </div>
+      ) : null}
+
+      <div className="space-y-1.5">
+        <Label htmlFor="inp-factory-bot-name" className="block">
+          Bot 名称
+        </Label>
+        <Input
+          id="inp-factory-bot-name"
+          value={botName}
+          onChange={(e) => selectBotName(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              e.key === 'Enter' &&
+              nameCheck.ok &&
+              !matchedFactoryBot &&
+              !actionBusy &&
+              !oauthWaiting
+            ) {
+              e.preventDefault();
+              void handleCreateViaFactory(false);
+            }
+          }}
+          placeholder="英文名，例如 PM"
+        />
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ROLE_PRESETS.map((preset) => {
+            const presetKey = normalizeBotNameKey(preset);
+            const selected = botNameKey === presetKey;
+            const exists = identities.some(
+              (ident) =>
+                ident.kind === 'bot' &&
+                (normalizeBotNameKey(ident.name) === presetKey ||
+                  normalizeBotNameKey(ident.handle || '') === presetKey)
+            );
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => selectBotName(preset)}
+                className={cn(
+                  'h-6 cursor-pointer rounded-full border px-2.5 text-[11px] transition-colors',
+                  selected
+                    ? 'border-foreground bg-foreground text-background'
+                    : 'border-border text-foreground hover:bg-accent'
+                )}
+              >
+                {preset}
+                {exists ? <span className="ml-1 opacity-60">已有</span> : null}
+              </button>
+            );
+          })}
+        </div>
+        {botName.trim().length > 0 && !nameCheck.ok ? (
+          <Hint tone="error" id="bot-name-error">
+            {nameCheck.error}
+          </Hint>
+        ) : null}
+      </div>
+
+      {matchedFactoryBot ? (
+        <div
+          id="factory-duplicate-warning"
+          className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5"
+        >
+          <p className="text-[11px] leading-relaxed text-foreground">
+            {`已经有一个叫 @${matchedFactoryBot.name} 的 Bot，直接用它就行，不必在 Slack 里再建一个。`}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              id="btn-factory-reuse-bot"
+              size="xs"
+              disabled={busyId === matchedFactoryBot.id || actionBusy}
+              onClick={() => {
+                if (!needsTakeover(matchedFactoryBot)) {
+                  void handleBindClick(matchedFactoryBot, false);
+                } else if (!confirmFactoryTakeover) {
+                  setConfirmFactoryTakeover(true);
+                } else {
+                  setConfirmFactoryTakeover(false);
+                  void handleBindClick(matchedFactoryBot, true);
+                }
+              }}
+            >
+              {!needsTakeover(matchedFactoryBot)
+                ? '绑定这个 Bot'
+                : confirmFactoryTakeover
+                  ? '确认接管'
+                  : '接管这个 Bot'}
+            </Button>
+            <Button
+              id="btn-factory-force-create"
+              size="xs"
+              variant="ghost"
+              disabled={!nameCheck.ok || actionBusy || oauthWaiting}
+              onClick={() => void handleCreateViaFactory(true)}
+            >
+              仍然新建
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="space-y-1.5">
+        <Button
+          id="btn-factory-create-bot"
+          className="w-full"
+          disabled={actionBusy || oauthWaiting || !nameCheck.ok || Boolean(matchedFactoryBot)}
+          onClick={() => void handleCreateViaFactory(false)}
+        >
+          <Wand2 className="h-3.5 w-3.5" />
+          <span>{actionBusy ? '正在创建...' : '创建 Bot'}</span>
+        </Button>
+        <Hint>{`会在${browserName}打开 Slack 授权页，点 Allow 即完成。`}</Hint>
+      </div>
+    </div>
+  );
+
+  const renderBotToken = () => (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <Label htmlFor="inp-smart-token" className="sr-only">
+          Bot Token
+        </Label>
+        <Input
+          id="inp-smart-token"
+          type="password"
+          value={smartToken}
+          onChange={(e) => setSmartToken(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && smartTokenIsBot && !actionBusy) {
+              e.preventDefault();
+              void handleSubmitExistingBotToken();
+            }
+          }}
+          placeholder="xoxb-..."
+        />
+        {smartToken.trim() && !smartTokenIsBot ? (
+          <Hint tone="warn">Bot Token 以 xoxb- 开头。</Hint>
+        ) : (
+          <Hint>在 Slack 应用的 OAuth &amp; Permissions 页复制 Bot User OAuth Token。</Hint>
+        )}
+      </div>
+      <Button
+        id="btn-smart-token-submit"
+        className="w-full"
+        disabled={actionBusy || !smartTokenIsBot}
+        onClick={() => void handleSubmitExistingBotToken()}
+      >
+        {actionBusy ? '正在验证...' : '验证并绑定'}
+      </Button>
+
+      <div className="space-y-1.5 border-t border-border pt-2">
+        <button
+          id="btn-copy-manifest"
+          type="button"
+          disabled={actionBusy}
+          onClick={() => void handleOpenPrefilledCreate()}
+          className="block cursor-pointer text-left text-[11px] text-[var(--slack-link)] underline-offset-2 hover:underline"
+        >
+          还没有 Bot？复制配置，去 Slack 手动创建
+        </button>
+        {manifestYaml ? (
+          <Collapsible open={manifestOpen} onOpenChange={setManifestOpen}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="flex w-full cursor-pointer items-center justify-between text-[11px] text-muted-foreground hover:text-foreground"
+              >
+                <span>查看已复制的 YAML</span>
+                <ChevronDown
+                  className={cn('h-3 w-3 transition-transform', manifestOpen && 'rotate-180')}
+                />
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-1.5">
+              <pre className="msg-code-block max-h-40 text-[10px]">{manifestYaml}</pre>
+            </CollapsibleContent>
+          </Collapsible>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  const renderUserLogin = () => (
+    <div className="space-y-3">
+      <Hint>用你自己的 Slack 账号登录。真人账号还能读私信和群聊。</Hint>
+      <div className="space-y-1.5">
+        <Button
+          id="btn-user-oauth-login"
+          variant="outline"
+          className="w-full"
+          disabled={userBusy || oauthWaiting}
+          onClick={() => void handleUserLogin()}
+        >
+          <LogIn className="h-3.5 w-3.5" />
+          <span>{userBusy ? '正在打开授权页...' : '用 Slack 账号登录'}</span>
+        </Button>
+        {!oauthWaiting ? <Hint>{`会在${browserName}打开 Slack 授权页。`}</Hint> : null}
+      </div>
+    </div>
+  );
+
   return (
     <div id="onboarding-view" className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
           <span
+            title={sidecar?.running ? '后台监听运行中' : '后台监听未运行'}
             className={cn(
               'h-2 w-2 shrink-0 rounded-full',
               sidecar?.running ? 'bg-emerald-500' : 'bg-amber-500'
             )}
           />
-          <span className="truncate text-[13px] font-semibold">Slack 会话绑定</span>
-          <Badge variant="outline" className="text-[10px]">
-            {currentThreadId ? '按对话独立绑定' : '对等单活模式'}
-          </Badge>
+          <span className="truncate text-[13px] font-semibold">接入 Slack</span>
         </div>
         <Button
           id="btn-onboarding-settings"
@@ -337,556 +819,85 @@ export function IdentityOnboarding({
         </Button>
       </header>
 
-      <div className="flex-1 space-y-3 overflow-y-auto p-3">
-        {identities.length === 0 ? (
-          <div className="rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
-            新建或选择 Slack Bot，自动授权拿到 Token 后选群加入，在群里{' '}
-            <code className="msg-inline-code">@它</code> 即可唤醒本会话。
-          </div>
-        ) : null}
-
-        {currentThreadId ? (
-          <p className="text-[11px] text-muted-foreground">
-            授权后自动绑定到此对话。切走后继续监听，返回时恢复原来的频道。
+      <div className="flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-md space-y-5 px-4 py-4">
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {`给${currentThreadId ? '这个对话' : '这个面板'}绑定一个 Slack 身份。把它拉进频道后，在 Slack 里 `}
+            <code className="msg-inline-code">@它</code>
+            {'，这里就会收到。'}
           </p>
-        ) : capabilities?.message ? (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-            <div className="min-w-0">
-              <Label htmlFor="chk-auto-handshake" className="text-xs font-medium cursor-pointer">
-                绑定时自动同步对话 ID（支持后台唤醒）
-              </Label>
-              <p className="text-[11px] text-muted-foreground">
-                切走标签页后，后台唤醒仍能把消息送进本对话
-              </p>
-            </div>
-            <Switch
-              id="chk-auto-handshake"
-              checked={autoHandshake}
-              onCheckedChange={onToggleAutoHandshake}
-            />
-          </div>
-        ) : null}
 
-        {/* Existing Identity Pool */}
-        <Card id="identity-pool-card">
-          <CardHeader>
-            <CardTitle>{`本地身份池 (${identities.length})`}</CardTitle>
-            <CardDescription>点击绑定即可接管到当前侧边栏</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {identities.length === 0 ? (
-              <p className="rounded-md border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-                暂无已保存的 Slack Bot 或账号，请在下方创建一个身份开始使用。
-              </p>
-            ) : (
-              identities.map((ident) => {
-                const isBusy = busyId === ident.id;
-                const isLeased = needsTakeover(ident);
-                const here = currentThreadId && !isLeased && ident.target.sessionId === currentThreadId;
-                const confirmingTakeover = confirmTakeoverId === ident.id;
-                const confirmingDelete = confirmDeleteId === ident.id;
-
-                return (
-                  <div
-                    key={ident.id}
-                    data-identity-id={ident.id}
-                    className="space-y-2 rounded-lg border border-border bg-background p-2.5"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Avatar className="h-8 w-8 shrink-0">
-                        <AvatarFallback
-                          className="text-[11px] text-white"
-                          style={{ backgroundColor: avatarColor(ident.userId || ident.id) }}
-                        >
-                          {avatarInitials(ident.name)}
-                        </AvatarFallback>
-                      </Avatar>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-foreground">
-                            {`@${ident.name}`}
-                          </span>
-                          <Badge variant={ident.kind === 'bot' ? 'accent' : 'secondary'} className="text-[10px]">
-                            {ident.kind === 'bot' ? 'Bot' : '真人'}
-                          </Badge>
-                          <Badge variant={isLeased ? 'warning' : 'success'} className="text-[10px]">
-                            {here ? '当前对话' : isLeased ? '其他对话使用中' : '空闲'}
-                          </Badge>
-                          {ident.target.sessionId ? (
-                            <Badge variant="outline" className="text-[10px]">
-                              后台就绪
-                            </Badge>
-                          ) : null}
-                          {(ident.pendingInboxCount || 0) > 0 ? (
-                            <Badge variant="default" className="text-[10px]">
-                              {`待处理 ${ident.pendingInboxCount}`}
-                            </Badge>
-                          ) : null}
-                        </div>
-                        <div className="truncate text-[11px] text-muted-foreground">
-                          {`${ident.teamName || ident.teamId || 'Slack'} / 已入群 ${ident.channelCount || 0} 个频道`}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        <Button
-                          size="xs"
-                          variant={isLeased ? 'outline' : 'default'}
-                          disabled={isBusy}
-                          onClick={() => void handleBindClick(ident, false)}
-                        >
-                          {isLeased ? '接管' : '绑定'}
-                        </Button>
-                        <Button
-                          size="icon-xs"
-                          variant={confirmingDelete ? 'destructive' : 'ghost'}
-                          disabled={isBusy}
-                          title={confirmingDelete ? '再次点击确认删除' : '删除该身份'}
-                          aria-label="删除身份"
-                          onClick={() => void handleDeleteClick(ident.id)}
-                        >
-                          {confirmingDelete ? <Check className="h-3 w-3" /> : <Trash2 className="h-3 w-3" />}
-                        </Button>
-                      </div>
-                    </div>
-
-                    {confirmingTakeover ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px]">
-                        <span className="text-foreground">
-                          接管后，原对话将失去该身份的绑定。确认转到当前对话？
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <Button
-                            size="xs"
-                            variant="default"
-                            disabled={isBusy}
-                            onClick={() => void handleBindClick(ident, true)}
-                          >
-                            确认接管
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setConfirmTakeoverId(null)}
-                          >
-                            取消
-                          </Button>
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {ident.authNotice?.message ? (
-                      <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
-                        {ident.authNotice.message}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Add / Authorize New Bot Wizard */}
-        <Card id="identity-add-card">
-          {identities.length > 0 ? (
-            <button
-              id="btn-toggle-add-identity"
-              type="button"
-              aria-expanded={isAddExpanded}
-              onClick={() => setAddOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
+          <ol className="space-y-3">
+            <StepCard
+              id="onboarding-step-auth"
+              n={1}
+              title="授权配置令牌"
+              note={factoryReady ? '已完成' : '新建 Bot 才需要'}
+              done={factoryReady}
             >
-              <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                <Plus className="h-3.5 w-3.5" />
-                <span>新建 Bot</span>
-              </span>
-              <span className="flex items-center gap-2 text-[10px] text-muted-foreground">
-                <span>已有可直接点上方绑定</span>
-                <ChevronDown
-                  className={cn('h-3.5 w-3.5 transition-transform', isAddExpanded && 'rotate-180')}
-                />
-              </span>
-            </button>
-          ) : (
-            <CardHeader>
-              <CardTitle>新建 Slack Bot</CardTitle>
-              <CardDescription>一次授权后，后续只需填英文名即可自动创建并拿 Token</CardDescription>
-            </CardHeader>
-          )}
+              {factoryReady ? renderFactoryDone() : renderFactorySetup()}
+            </StepCard>
 
-          {isAddExpanded ? (
-            <CardContent className={cn('space-y-3', identities.length > 0 && 'pt-0')}>
-              {/* 3-Step Indicator Bar */}
-              <div className="flex items-center justify-between gap-1 rounded-md border border-border bg-secondary/35 px-2.5 py-1.5 text-[11px]">
-                <span
-                  className={cn(
-                    'flex items-center gap-1 font-medium',
-                    factoryReady ? 'text-emerald-600 dark:text-emerald-400' : 'text-foreground'
-                  )}
-                >
+            <StepCard id="onboarding-step-identity" n={2} title="新建或导入身份">
+              {renderOAuthWaiting()}
+              <Tabs value={addMode} onValueChange={(value) => setAddModeChoice(value as AddMode)}>
+                <TabsList className="w-full">
+                  <TabsTrigger id="tab-add-create" value="create">
+                    新建 Bot
+                  </TabsTrigger>
+                  <TabsTrigger id="tab-add-import" value="import">
+                    导入已有
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="create" className="mt-3">
                   {factoryReady ? (
-                    <Check className="h-3 w-3" />
+                    renderFactoryCreate()
                   ) : (
-                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-primary text-[10px] text-primary-foreground">
-                      1
-                    </span>
+                    <Hint id="create-needs-auth">先完成第 1 步授权，才能新建 Bot。</Hint>
                   )}
-                  <span>一次性授权</span>
-                </span>
-                <span className="text-muted-foreground">{'->'}</span>
-                <span
-                  className={cn(
-                    'flex items-center gap-1',
-                    factoryReady ? 'font-medium text-foreground' : 'text-muted-foreground'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px]',
-                      factoryReady
-                        ? 'bg-primary text-primary-foreground'
-                        : 'bg-muted text-muted-foreground'
-                    )}
-                  >
-                    2
-                  </span>
-                  <span>填英文名创建</span>
-                </span>
-                <span className="text-muted-foreground">{'->'}</span>
-                <span className="flex items-center gap-1 text-muted-foreground">
-                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-muted text-[10px]">
-                    3
-                  </span>
-                  <span>选群加入</span>
-                </span>
-              </div>
-
-              {!factoryReady ? (
-                <div className="space-y-2.5">
-                  <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    首次需授权开启自动建 Bot（Slack 不支持回调获取此凭证，仅需粘 1 次；后续新建 Bot 均由本地回调自动拿 Token）。
-                  </p>
-                  <Button
-                    variant="outline"
-                    className="w-full"
-                    disabled={actionBusy}
-                    onClick={() => onOpenExternalUrl('https://api.slack.com/apps')}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>1. 打开 Slack 获取配置凭证</span>
-                  </Button>
-                  <p className="text-[10px] leading-relaxed text-muted-foreground">
-                    {'滑到页面底部 Your App Configuration Tokens -> Generate Token -> 复制 Refresh Token (xoxe-1-...)'}
-                  </p>
-                  <div className="space-y-1.5">
-                    <Input
-                      id="inp-factory-auth-token"
-                      type="password"
-                      value={factoryAuthToken}
-                      onChange={(e) => setFactoryAuthToken(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (
-                          e.key === 'Enter' &&
-                          (factoryAuthKind === 'refresh' || factoryAuthKind === 'access') &&
-                          !actionBusy
-                        ) {
-                          e.preventDefault();
-                          void handleActivateFactory();
-                        }
-                      }}
-                      placeholder="2. 粘贴 Refresh Token (xoxe-1-...)"
-                    />
-                    {factoryAuthKind === 'refresh' || factoryAuthKind === 'access' ? (
-                      <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                        已识别为工厂配置凭证，点击下方完成授权
-                      </p>
-                    ) : factoryAuthKind === 'bot' ? (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                        这是已有 Bot Token (xoxb-)，可直接点下方「直接绑定该 Bot」或展开「已有 Bot 或其他接入方式」
-                      </p>
-                    ) : factoryAuthKind === 'invalid' ? (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                        请粘贴以 xoxe-1- 开头的 Refresh Token
-                      </p>
-                    ) : null}
-                  </div>
-                  <Button
-                    id="btn-activate-factory"
-                    className="w-full"
-                    disabled={actionBusy || !canActivateFactory}
-                    onClick={() => void handleActivateFactory()}
-                  >
-                    <Wand2 className="h-3.5 w-3.5" />
-                    <span>
-                      {actionBusy
-                        ? '校验授权中...'
-                        : factoryAuthKind === 'bot'
-                          ? '直接绑定该 Bot'
-                          : '完成授权，下一步'}
-                    </span>
-                  </Button>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-[11px]">
-                    <span className="truncate font-medium text-foreground">
-                      {`已授权自动创建 (${appFactory?.refreshTokenMasked || appFactory?.configTokenMasked})`}
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      disabled={actionBusy}
-                      onClick={() => void onSaveAppFactory({ clear: true })}
-                    >
-                      更换
-                    </Button>
-                  </div>
-
-                  {appFactory?.authNotice?.message ? (
-                    <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-                      {appFactory.authNotice.message}
-                    </div>
-                  ) : null}
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="inp-factory-bot-name">Bot 英文名称</Label>
-                    <Input
-                      id="inp-factory-bot-name"
-                      value={botName}
-                      onChange={(e) => selectBotName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (
-                          e.key === 'Enter' &&
-                          nameCheck.ok &&
-                          !matchedFactoryBot &&
-                          !actionBusy &&
-                          !oauthWaiting
-                        ) {
-                          e.preventDefault();
-                          void handleCreateViaFactory(false);
-                        }
-                      }}
-                      placeholder="例如：PM、Lead、Coder"
-                    />
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      {ROLE_PRESETS.map((preset) => {
-                        const presetKey = normalizeBotNameKey(preset);
-                        const selected = botNameKey === presetKey;
-                        const exists = identities.some((ident) => {
-                          if (ident.kind !== 'bot') return false;
-                          return (
-                            normalizeBotNameKey(ident.name) === presetKey ||
-                            normalizeBotNameKey(ident.handle || '') === presetKey
-                          );
-                        });
-                        return (
-                          <Button
-                            key={preset}
-                            type="button"
-                            size="xs"
-                            variant={selected ? 'default' : 'outline'}
-                            onClick={() => selectBotName(preset)}
-                          >
-                            <span>{preset}</span>
-                            {exists ? (
-                              <span className="ml-1 text-[10px] opacity-75">(已有)</span>
-                            ) : null}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                    {botName.trim().length > 0 && !nameCheck.ok ? (
-                      <p id="bot-name-error" className="text-[11px] text-destructive">
-                        {nameCheck.error}
-                      </p>
-                    ) : botName.trim().length === 0 ? (
-                      <p className="text-[11px] text-muted-foreground">
-                        仅支持英文、数字、空格及 - _ .（2 到 35 位），避免 Slack 校验报错。
-                      </p>
-                    ) : null}
-                  </div>
-
-                  {matchedFactoryBot ? (
-                    <div
-                      id="factory-duplicate-warning"
-                      className="space-y-2 rounded-md border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px]"
-                    >
-                      <div className="text-foreground">
-                        {`本地身份池已存在同名 Bot「@${matchedFactoryBot.name}」，建议直接复用，避免在 Slack 重复创建 App。`}
+                </TabsContent>
+                <TabsContent value="import" className="mt-3 space-y-4">
+                  {hasIdentities ? (
+                    <section id="identity-pool-card" className="space-y-2">
+                      <SectionTitle>{`已接入的身份（${identities.length}）`}</SectionTitle>
+                      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+                        {identities.map(renderIdentityRow)}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button
-                          id="btn-factory-reuse-bot"
-                          size="xs"
-                          variant="default"
-                          disabled={busyId === matchedFactoryBot.id || actionBusy}
-                          onClick={() => {
-                            if (!needsTakeover(matchedFactoryBot)) {
-                              void handleBindClick(matchedFactoryBot, false);
-                            } else if (!confirmFactoryTakeover) {
-                              setConfirmFactoryTakeover(true);
-                            } else {
-                              setConfirmFactoryTakeover(false);
-                              void handleBindClick(matchedFactoryBot, true);
-                            }
-                          }}
-                        >
-                          {!needsTakeover(matchedFactoryBot)
-                            ? '直接复用并绑定'
-                            : confirmFactoryTakeover
-                              ? '确认接管已有 Bot'
-                              : '接管已有 Bot'}
-                        </Button>
-                        <Button
-                          id="btn-factory-force-create"
-                          size="xs"
-                          variant="outline"
-                          disabled={!nameCheck.ok || actionBusy || oauthWaiting}
-                          onClick={() => void handleCreateViaFactory(true)}
-                        >
-                          仍要新建同名 Bot
-                        </Button>
-                      </div>
-                    </div>
+                    </section>
                   ) : null}
+                  <section id="import-bot-token" className="space-y-2">
+                    <SectionTitle>用 Bot Token 导入</SectionTitle>
+                    {renderBotToken()}
+                  </section>
+                  <section id="import-user-login" className="space-y-2 border-t border-border pt-3">
+                    <SectionTitle>真人账号</SectionTitle>
+                    {renderUserLogin()}
+                  </section>
+                </TabsContent>
+              </Tabs>
+            </StepCard>
 
-                  <Button
-                    id="btn-factory-create-bot"
-                    className="w-full"
-                    disabled={
-                      actionBusy ||
-                      oauthWaiting ||
-                      !nameCheck.ok ||
-                      Boolean(matchedFactoryBot)
-                    }
-                    onClick={() => void handleCreateViaFactory(false)}
-                  >
-                    <Wand2 className="h-3.5 w-3.5" />
-                    <span>{actionBusy ? '正在创建 Slack App...' : '立即创建并授权 Bot'}</span>
-                  </Button>
-                  <p className="text-[11px] text-muted-foreground">
-                    点击后会在{useSystemBrowser ? '系统默认浏览器' : '浏览器'}中打开 Slack 授权页，点 Allow 后即可选群。
-                  </p>
+            <StepCard id="onboarding-step-channel" n={3} title="选择频道" ahead>
+              <Hint>绑定身份后，在这里选择要进入或加入的频道。</Hint>
+            </StepCard>
+          </ol>
 
-                  {renderOAuthWaitingBox()}
-                </div>
-              )}
-
-              {/* Existing Bot xoxb- & Human PKCE Login */}
-              <div className="space-y-2 border-t border-border pt-2">
-                <button
-                  id="btn-toggle-more-methods"
-                  type="button"
-                  onClick={() => setMoreOpen((v) => !v)}
-                  className="flex w-full items-center justify-between text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                >
-                  <span>已有 Bot 或其他接入方式</span>
-                  <ChevronDown
-                    className={cn('h-3 w-3 transition-transform', moreOpen && 'rotate-180')}
-                  />
-                </button>
-
-                {moreOpen ? (
-                  <div className="space-y-3 rounded-md border border-border bg-secondary/25 p-2.5">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="inp-smart-token">导入已有 Bot (xoxb-...)</Label>
-                      <Input
-                        id="inp-smart-token"
-                        type="password"
-                        value={smartToken}
-                        onChange={(e) => setSmartToken(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (
-                            e.key === 'Enter' &&
-                            classifySlackToken(smartToken) === 'bot' &&
-                            !actionBusy
-                          ) {
-                            e.preventDefault();
-                            void handleSubmitExistingBotToken();
-                          }
-                        }}
-                        placeholder="粘贴已有 Bot Token (xoxb-...)"
-                      />
-                      {smartToken.trim() && classifySlackToken(smartToken) !== 'bot' ? (
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                          Bot Token 需以 xoxb- 开头
-                        </p>
-                      ) : null}
-                      <Button
-                        id="btn-smart-token-submit"
-                        variant="outline"
-                        className="w-full"
-                        disabled={actionBusy || classifySlackToken(smartToken) !== 'bot'}
-                        onClick={() => void handleSubmitExistingBotToken()}
-                      >
-                        <Bot className="h-3.5 w-3.5" />
-                        <span>{actionBusy ? '处理中...' : '验证并绑定已有 Bot'}</span>
-                      </Button>
-
-                      <button
-                        id="btn-copy-manifest"
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleOpenPrefilledCreate()}
-                        className="block text-[11px] text-[var(--slack-link)] underline-offset-2 hover:underline cursor-pointer"
-                      >
-                        手动用 Slack 预填页创建并复制 YAML
-                      </button>
-
-                      {manifestYaml ? (
-                        <Collapsible open={manifestOpen} onOpenChange={setManifestOpen}>
-                          <CollapsibleTrigger asChild>
-                            <button
-                              type="button"
-                              className="flex w-full items-center justify-between text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                            >
-                              <span>查看已生成的 YAML Manifest</span>
-                              <ChevronDown
-                                className={cn(
-                                  'h-3 w-3 transition-transform',
-                                  manifestOpen && 'rotate-180'
-                                )}
-                              />
-                            </button>
-                          </CollapsibleTrigger>
-                          <CollapsibleContent className="pt-1.5">
-                            <pre className="msg-code-block max-h-40 text-[10px]">{manifestYaml}</pre>
-                          </CollapsibleContent>
-                        </Collapsible>
-                      ) : null}
-                    </div>
-
-                    <div className="space-y-1.5 border-t border-border pt-2">
-                      <Button
-                        id="btn-user-oauth-login"
-                        variant="outline"
-                        className="w-full"
-                        disabled={userBusy || oauthWaiting}
-                        onClick={async () => {
-                          setUserBusy(true);
-                          try {
-                            await onStartUserOAuth();
-                          } finally {
-                            setUserBusy(false);
-                          }
-                        }}
-                      >
-                        <LogIn className="h-3.5 w-3.5" />
-                        <span>{userBusy ? '正在拉起授权...' : '使用 Slack 真人账号一键登录'}</span>
-                      </Button>
-                      {useSystemBrowser && !oauthWaiting && (
-                        <p className="text-[11px] text-muted-foreground">授权页将在系统默认浏览器中打开。</p>
-                      )}
-                      {!factoryReady ? renderOAuthWaitingBox() : null}
-                    </div>
-                  </div>
-                ) : null}
+          {!currentThreadId && capabilities?.message ? (
+            <div className="flex items-center justify-between gap-3 border-t border-border pt-4">
+              <div className="min-w-0 space-y-0.5">
+                <Label htmlFor="chk-auto-handshake" className="block cursor-pointer text-xs">
+                  绑定时同步对话 ID
+                </Label>
+                <Hint>切走标签页后，后台唤醒仍能送进这个对话。</Hint>
               </div>
-            </CardContent>
+              <Switch
+                id="chk-auto-handshake"
+                checked={autoHandshake}
+                onCheckedChange={onToggleAutoHandshake}
+              />
+            </div>
           ) : null}
-        </Card>
+        </div>
       </div>
     </div>
   );
